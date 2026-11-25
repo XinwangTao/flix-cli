@@ -268,15 +268,21 @@ def catalog_sync(cfg: dict, timeout: float = 4.0) -> dict:
 
 
 async def catalog_async(cfg: dict, session: aiohttp.ClientSession,
-                        timeout: float = 3.0) -> dict:
-    """Catalog for a request handler: cached, failure-tolerant, never blocks."""
+                        timeout: float = 3.0, *, force: bool = False) -> dict:
+    """Catalog for a request handler: cached, failure-tolerant, never blocks.
+
+    orce=True 跳过 TTL 与失败退避，重新向上游要一次。只在「请求的模型不在
+    缓存里」时用：用户在 cc-switch 刚加了模型，手机上立刻用会拿到 400「未知模型」，
+    而目录其实几秒后就更新了 —— 这种「刚加完却说不存在」很让人困惑。
+    """
     upstream = cfg["upstream"].rstrip("/")
-    if _catalog_is_fresh(MODEL_CACHE_TTL):
-        return _cached_catalog(upstream) or _empty_catalog()
-    failed_at = float(_CATALOG_CACHE["fail_at"] or 0.0)
-    if (_CATALOG_CACHE["upstream"] == upstream and failed_at
-            and time.monotonic() - failed_at < MODEL_CACHE_RETRY):
-        return _cached_catalog(upstream) or _empty_catalog()
+    if not force:
+        if _catalog_is_fresh(MODEL_CACHE_TTL):
+            return _cached_catalog(upstream) or _empty_catalog()
+        failed_at = float(_CATALOG_CACHE["fail_at"] or 0.0)
+        if (_CATALOG_CACHE["upstream"] == upstream and failed_at
+                and time.monotonic() - failed_at < MODEL_CACHE_RETRY):
+            return _cached_catalog(upstream) or _empty_catalog()
     try:
         async with session.get(
                 upstream + "/v1/models",
@@ -1385,6 +1391,13 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
             catalog = await catalog_async(cfg, request.app[SESSION])
             if catalog.get("ids") and not catalog_matches(entry["model"],
                                                           catalog):
+                # 可能是用户刚在 cc-switch 里加了这个模型：强制重取一次再判，
+                # 否则「刚加完就说不存在」会让人以为共享坏了。
+                fresh = await catalog_async(cfg, request.app[SESSION], force=True)
+                if fresh.get("ids"):
+                    catalog = fresh
+            if catalog.get("ids") and not catalog_matches(entry["model"],
+                                                          catalog):
                 # cc-switch would silently fall back to a default model here
                 # (that is how `glm-5.3-flash` used to answer as `dsv41`), so
                 # answering 400 with the real list is both honest and faster.
@@ -2181,6 +2194,11 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         stats["requests"] += 1
         stats["last"] = int(time.time())
         catalog = await catalog_async(cfg, request.app[SESSION])
+        if catalog.get("ids") and not catalog_matches(requested, catalog):
+            # 可能是刚新增的模型：强制重取一次再判（同上）
+            fresh = await catalog_async(cfg, request.app[SESSION], force=True)
+            if fresh.get("ids"):
+                catalog = fresh
         if catalog.get("ids") and not catalog_matches(requested, catalog):
             stats["failed"] += 1
             stats["last_error"] = f"unknown model {requested}"
