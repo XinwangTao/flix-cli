@@ -1,0 +1,201 @@
+<#
+.SYNOPSIS
+    Saturday release: merge the feature branch into main (squash), tag, push.
+
+.DESCRIPTION
+    Turns the six manual steps in the release checklist (docs/*checklist*.md)
+    into one command.
+
+    Default is DRY RUN: it only prints what would happen and checks the
+    preconditions. Nothing is merged, tagged or pushed until you pass -Execute.
+
+    Squash mode is deliberate. This repository is public and the feature
+    branch's history contains real LAN gateway tokens (9 commits) - see the
+    warning section at the top of the checklist). A squash merge gives the
+    public repo a
+    single commit whose tree is already scrubbed, and no commit in main's
+    history ever contains the tokens.
+
+    Kept ASCII-only on purpose: PowerShell 5.1 reads a BOM-less .ps1 as ANSI.
+
+.PARAMETER Execute
+    Actually perform the merge, tag and push.
+
+.PARAMETER Version
+    Version to tag, e.g. v2.6.6. Defaults to the version in pyproject.toml.
+
+.PARAMETER SkipTests
+    Skip the pre-flight test run (not recommended).
+
+.EXAMPLE
+    .\release_saturday.ps1
+    # dry run: show the plan and check preconditions
+
+.EXAMPLE
+    .\release_saturday.ps1 -Execute
+    # do it for real
+#>
+[CmdletBinding()]
+param(
+    [switch]$Execute,
+    [string]$Version = "",
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$repo = Split-Path -Parent $PSScriptRoot
+Set-Location $repo
+
+function Step($msg) { Write-Host "`n== $msg" -ForegroundColor Cyan }
+function Ok($msg) { Write-Host "   OK   $msg" -ForegroundColor Green }
+function Warn($msg) { Write-Host "   WARN $msg" -ForegroundColor Yellow }
+function Die($msg) { Write-Host "   FAIL $msg" -ForegroundColor Red; exit 1 }
+function Dry($msg) { Write-Host "   DRY  $msg" -ForegroundColor DarkGray }
+
+function Invoke-Git {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args)
+    $out = & git @Args 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ($out | Out-String) -ForegroundColor Red
+        Die ("git " + ($Args -join " ") + " failed")
+    }
+    return $out
+}
+
+# ---------------------------------------------------------------- preconditions
+Step "1/6 preconditions"
+$first = (git status --porcelain | Measure-Object -Line).Lines
+if ($first -gt 0) { Die "working tree is not clean; commit or stash first" }
+Ok "working tree clean"
+
+$branch = (git branch --show-current).Trim()
+if ($branch -eq "main") { Die "already on main; switch to the feature branch first" }
+Ok "on branch $branch"
+
+$pyproject = Get-Content pyproject.toml -Raw
+if ($pyproject -notmatch 'version\s*=\s*"([^"]+)"') { Die "cannot read version from pyproject.toml" }
+$projVersion = $Matches[1]
+if (-not $Version) { $Version = "v$projVersion" }
+if ($Version -notmatch '^v') { $Version = "v$Version" }
+Ok "project version $projVersion -> tag $Version"
+
+$tagExists = (git tag --list $Version)
+if ($tagExists) { Die "tag $Version already exists" }
+Ok "tag $Version does not exist yet"
+
+$ahead = [int](git rev-list --count "main..HEAD")
+if ($ahead -le 0) { Die "no commits ahead of main" }
+Ok "$ahead commits ahead of main"
+
+if (-not $SkipTests) {
+    Step "2/6 unit tests (a few minutes)"
+    $env:PYTHONPATH = "src"
+    $log = Join-Path $env:TEMP "relaydesk-release-tests.log"
+    & python -m pytest tests -q --ignore=tests/e2e.py --ignore=tests/test_autoupdate_macos.py *> $log
+    $code = $LASTEXITCODE
+    $tail = Get-Content $log -Tail 12
+    Write-Host ($tail | Out-String)
+    # These two fail on Windows in pristine main as well; Linux CI is unaffected.
+    $knownFailures = @(
+        "test_prefs_file_holding_the_token_is_owner_only",
+        "test_late_approval_confirms_peer"
+    )
+    $failedLines = @(Select-String -Path $log -Pattern "^FAILED " | ForEach-Object { $_.Line })
+    $unexpected = @($failedLines | Where-Object {
+        $line = $_
+        -not ($knownFailures | Where-Object { $line -like "*$_*" })
+    })
+    if ($unexpected.Count -gt 0) {
+        Write-Host ($unexpected | Out-String) -ForegroundColor Red
+        Die "unexpected test failures (see $log)"
+    }
+    if ($code -ne 0 -and $failedLines.Count -eq 0) {
+        Die "pytest exited $code but reported no FAILED lines (see $log)"
+    }
+    Ok "tests passed (only the 2 known Windows failures)"
+} else {
+    Warn "2/6 tests skipped (-SkipTests)"
+}
+
+# ---------------------------------------------------------------- tokens in history
+Step "3/6 token leak check on the branch history"
+$knownTokens = @(
+    "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN",
+    "rd-wzP3a9-bWQuQEkTj3_082ffL2NULIuzx"
+)
+$worktreeHits = @()
+foreach ($token in $knownTokens) {
+    $hit = (git grep -l -e $token 2>$null)
+    if ($hit) { $worktreeHits += $hit }
+}
+if ($worktreeHits.Count -gt 0) {
+    $worktreeHits | Sort-Object -Unique | ForEach-Object { Write-Host "   $_" }
+    Die "the working tree still contains a real token; scrub it first"
+}
+Ok "working tree has no known tokens"
+
+$historyHits = @(git log main..HEAD -S "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN" --oneline)
+if ($historyHits.Count -gt 0) {
+    Warn "$($historyHits.Count) commit(s) in the branch history still contain a token"
+    Warn "squash merge keeps them out of main -> this is exactly why we squash"
+} else {
+    Ok "branch history looks clean too"
+}
+
+# ---------------------------------------------------------------- plan
+Step "4/6 plan"
+Write-Host "   1) git checkout main"
+Write-Host "   2) git merge --squash $branch"
+Write-Host "   3) git commit -m <message from scripts/release_message.txt>"
+Write-Host "   4) git tag -a $Version -m 'RelayDesk $Version'"
+Write-Host "   5) git push origin main"
+Write-Host "   6) git push origin $Version    # triggers release.yml"
+
+if (-not $Execute) {
+    Write-Host ""
+    Dry "dry run only - nothing changed"
+    Write-Host "   re-run with -Execute to actually release" -ForegroundColor Yellow
+    exit 0
+}
+
+# ---------------------------------------------------------------- execute
+Step "5/6 merge + tag"
+Invoke-Git checkout main | Out-Null
+Ok "on main"
+Invoke-Git merge --squash $branch | Out-Null
+Ok "squash-merged $branch"
+$msgFile = Join-Path $PSScriptRoot "release_message.txt"
+    if (Test-Path $msgFile) {
+        $msg = (Get-Content $msgFile -Raw -Encoding UTF8).Trim() -replace "\{VERSION\}", $Version
+    } else {
+        $msg = "feat: $Version LAN model sharing hardening"
+    }
+    $msgTmp = Join-Path $env:TEMP "relaydesk-commit-msg.txt"
+    [IO.File]::WriteAllText($msgTmp, $msg, (New-Object System.Text.UTF8Encoding($false)))
+    Invoke-Git commit -F $msgTmp | Out-Null
+Ok "committed"
+$merged = (git log --oneline -1)
+Write-Host "   $merged"
+Invoke-Git tag -a $Version -m "RelayDesk $Version" | Out-Null
+Ok "tagged $Version"
+
+# Verify the merged tree really carries no token before pushing.
+$leak = ""
+foreach ($token in $knownTokens) {
+    $hit = (git grep -l -e $token 2>$null)
+    if ($hit) { $leak += $hit }
+}
+if ($leak) { Die "merged tree contains a token; not pushing (run: git reset --hard ORIG_HEAD)" }
+Ok "merged tree carries no known token"
+
+Step "6/6 push"
+$env:GIT_TERMINAL_PROMPT = "0"
+Invoke-Git push origin main | Out-Null
+Ok "pushed main"
+Invoke-Git push origin $Version | Out-Null
+Ok "pushed $Version"
+
+Write-Host ""
+Write-Host "Done. release.yml is now building 6 platforms." -ForegroundColor Green
+Write-Host "  watch:  gh run watch -R XinwangTao/flix-cli" -ForegroundColor Green
+Write-Host "  verify: python -m flixcli.cli update --check --json" -ForegroundColor Green
