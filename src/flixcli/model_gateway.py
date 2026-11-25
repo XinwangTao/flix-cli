@@ -841,6 +841,24 @@ FORWARD_HEADERS = ("content-type", "accept", "anthropic-version",
                    "anthropic-beta", "anthropic-dangerous-direct-browser-access")
 
 
+def _declared_ctype(raw: str) -> str:
+    """Pass the upstream media type through, but always declare UTF-8 for JSON.
+
+    cc-switch answers ``application/json`` with no charset. JSON is UTF-8 by
+    RFC 8259, so the bytes were right, but strict/legacy clients (Windows
+    PowerShell 5.1's `Invoke-WebRequest` is one) fall back to Latin-1 and show
+    Chinese answers as mojibake. Declaring the charset fixes every such client
+    without changing a byte of the payload.
+    """
+    base = (raw or "").split(";")[0].strip() or "application/json"
+    rest = (raw or "")[len(base):].strip()
+    if "charset=" in rest.lower():
+        return raw
+    if base.lower() in ("application/json", "text/event-stream"):
+        return f"{base}; charset=utf-8"
+    return base
+
+
 def _new_stats() -> dict:
     return {"requests": 0, "ok": 0, "rejected": 0, "failed": 0,
             "aborted": 0, "too_large": 0, "active": 0, "last": 0,
@@ -1247,9 +1265,11 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                                            _parse_catalog(json.loads(payload)))
                     out_headers.pop("content-type", None)
                     entry["status"] = upstream.status
+                    # aiohttp rejects a charset inside `content_type`, so the
+                    # media type (with UTF-8 declared) goes in as a header.
+                    out_headers["Content-Type"] = _declared_ctype(ctype)
                     return web.Response(status=upstream.status, body=payload,
-                                        headers=out_headers,
-                                        content_type=ctype.split(";")[0].strip())
+                                        headers=out_headers)
             except asyncio.TimeoutError:
                 last_error = f"upstream timed out after {int(timeout_s)}s"
                 stats["last_error"] = (

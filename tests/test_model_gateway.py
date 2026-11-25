@@ -1898,6 +1898,56 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class ContentTypeTests(unittest.TestCase):
+    """JSON must declare UTF-8: cc-switch omits it, and legacy clients then
+    decode Chinese answers as Latin-1 (mojibake)."""
+
+    def test_json_and_sse_declare_utf8(self):
+        from flixcli.model_gateway import _declared_ctype
+        self.assertEqual(_declared_ctype("application/json"),
+                         "application/json; charset=utf-8")
+        self.assertEqual(_declared_ctype("text/event-stream"),
+                         "text/event-stream; charset=utf-8")
+        # An upstream that already declares a charset is passed through.
+        self.assertEqual(_declared_ctype("application/json; charset=gbk"),
+                         "application/json; charset=gbk")
+        # Other media types keep their exact upstream value.
+        self.assertEqual(_declared_ctype("text/html"), "text/html")
+
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def test_proxied_reply_declares_utf8(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertIn("charset=utf-8",
+                                      resp.headers.get("content-type", ""))
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class LanAddressTests(unittest.TestCase):
     """The phone must be told *which* NIC each address belongs to."""
 
