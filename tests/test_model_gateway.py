@@ -1032,6 +1032,30 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertIn("当前不通", rows["ccs-claude-openai--glm-5.3"])
         self.assertNotIn("当前不通", rows["ccs-claude-openai--kimi-k2.7-code"])
 
+    def test_models_list_puts_healthy_direct_routes_first(self):
+        """A phone preselects the first entry; the relay that hangs must not
+        be it."""
+        relay = "ccs-claude-peer--ccs-claude-x--glm-5.3"
+        direct = "ccs-claude-openai--glm-5.3"
+        dead = "ccs-claude-dead--kimi-k2.7-code"
+        model_gateway._route_mark(dead, False)
+        payload = model_gateway._normalize_models_payload(json.dumps(
+            {"data": [{"id": relay, "display_name": "relay"},
+                      {"id": dead, "display_name": "dead"},
+                      {"id": direct, "display_name": "direct"}]}).encode())
+        ids = [row["id"] for row in json.loads(payload)["data"]]
+        self.assertEqual(ids[0], direct)
+        self.assertEqual(ids[-1], dead)
+        # Same order the page picker uses.
+        self.assertLess(model_gateway._model_options(
+            model_gateway._parse_catalog({"data": [
+                {"id": relay, "display_name": "r"},
+                {"id": direct, "display_name": "d"}]})).index(direct),
+            model_gateway._model_options(
+                model_gateway._parse_catalog({"data": [
+                    {"id": relay, "display_name": "r"},
+                    {"id": direct, "display_name": "d"}]})).index(relay))
+
     def test_upstream_timeout_is_configurable_and_clamped(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
@@ -1721,6 +1745,60 @@ class LanAddressTests(unittest.TestCase):
                 self.assertIn("interface", payload["urls_named"][0])
             finally:
                 store.close()
+
+
+class BodyReadTests(unittest.TestCase):
+    """Body reading must tolerate slow (but flowing) uploads and reject big ones
+    without buffering them first."""
+
+    class _Content:
+        def __init__(self, chunks, stall_after=None):
+            self.chunks = list(chunks)
+            self.stall_after = stall_after
+            self.used = 0
+
+        def iter_chunked(self, size):
+            return self
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.stall_after is not None and self.used >= self.stall_after:
+                await asyncio.sleep(5)
+                raise StopAsyncIteration
+            if self.used >= len(self.chunks):
+                raise StopAsyncIteration
+            self.used += 1
+            return self.chunks[self.used - 1]
+
+    class _Request:
+        def __init__(self, content, content_length=None):
+            self.content = content
+            self.content_length = content_length
+
+    def test_declared_oversized_body_is_rejected_before_reading(self):
+        request = self._Request(self._Content([b"x"]), content_length=2 * 1024 * 1024)
+        with self.assertRaises(model_gateway.BodyTooLarge):
+            asyncio.run(model_gateway._read_body(request, {"max_body_mb": 1}))
+
+    def test_streamed_oversized_body_is_rejected_while_reading(self):
+        chunk = b"y" * (512 * 1024)
+        request = self._Request(self._Content([chunk, chunk, chunk]))
+        with self.assertRaises(model_gateway.BodyTooLarge):
+            asyncio.run(model_gateway._read_body(request, {"max_body_mb": 1}))
+
+    def test_stalled_upload_raises_body_timeout(self):
+        request = self._Request(self._Content([b"hello"], stall_after=1))
+        with self.assertRaises(model_gateway.BodyTimeout):
+            asyncio.run(model_gateway._read_body(request, {"max_body_mb": 1},
+                                                 idle_timeout=0.1))
+
+    def test_slow_but_flowing_upload_within_limit_is_read(self):
+        chunks = [b"a" * 1024 for _ in range(5)]
+        request = self._Request(self._Content(chunks))
+        body = asyncio.run(model_gateway._read_body(request, {"max_body_mb": 1}))
+        self.assertEqual(len(body), 5 * 1024)
 
 
 class AuthThrottleTests(unittest.TestCase):

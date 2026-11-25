@@ -197,6 +197,9 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   CORS 预检与 `Access-Control-Allow-*` 已放行，手机浏览器/WebView 可直接调用。
 - **并发不设上限（默认）**：网关照单全收，不再回 429；上游 cc-switch 自己排队。需要给
   单个令牌限流时显式设 `--max-concurrent 1..32`（`flix models start --max-concurrent N`）。
+- **请求体**：上限 `max_body_mb`（默认 32 MiB，可配 1–128）；读取按块+空闲超时
+  （20s 没数据才算停滞），慢速链路传大图不会被总超时误杀；超过上限立即回 413
+  （带 Content-Length 的直接拒，不先缓冲）。
 - GUI：设置页「模型共享」开关 + 扫码/复制配置（复制内容含实时模型短名）；
   `serve --model-port 18993` 供无界面部署。
 - 状态与诊断：`flix models status`（监听、地址、令牌、上游链路、模型数、最近请求的

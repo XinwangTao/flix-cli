@@ -60,7 +60,11 @@ MAX_CONCURRENT_CAP = 32
 DEFAULT_UPSTREAM_TIMEOUT_S = 180
 UPSTREAM_TIMEOUT_MIN = 10
 UPSTREAM_TIMEOUT_MAX = 900
-BODY_READ_TIMEOUT = 30.0
+# Reading the request body is bounded per chunk (a stalled phone), not in
+# total: a 20 MB image over a slow Wi-Fi segment is legitimate, it just must
+# keep flowing. A fixed total timeout used to turn those into 408s.
+BODY_IDLE_TIMEOUT = 20.0
+BODY_CHUNK = 256 * 1024
 # cc-switch routes by protocol: this header (not the path) decides whether
 # /v1/models answers the Claude catalog or the Codex one.
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
@@ -755,6 +759,24 @@ def _model_entry(model_id: str, display: str) -> dict:
             "created": MODEL_CREATED}
 
 
+def _order_model_ids(model_ids: list[str]) -> list[str]:
+    """Best-first ordering for a phone picker: healthy, then direct, dead last.
+
+    The upstream lists routes in stack order, and the relay route is often
+    first while also being the one that hangs. A phone client preselects the
+    first entry, so order is a behaviour, not cosmetics.
+    """
+    index_of = {model_id: i for i, model_id in enumerate(model_ids)}
+
+    def score(model_id: str) -> tuple[int, int, int]:
+        state = _route_state(model_id)
+        health_rank = 0 if state is True else (2 if state is False else 1)
+        route_rank = 0 if _is_direct_route(model_id) else 1
+        return (health_rank, route_rank, index_of.get(model_id, 0))
+
+    return sorted(model_ids, key=score)
+
+
 def _normalize_models_payload(payload: bytes) -> bytes:
     """Guarantee the catalog shape a phone picker can read.
 
@@ -776,26 +798,31 @@ def _normalize_models_payload(payload: bytes) -> bytes:
         needs_oai = not all("object" in row for row in rows)
         if not marked and not needs_oai:
             return payload
+        by_id = {row["id"]: row for row in rows}
+        ordered = _order_model_ids([row["id"] for row in rows])
         out = dict(data)
         out["object"] = "list"
         out["data"] = [
-            {**row,
-             "object": row.get("object", "model"),
-             "owned_by": row.get("owned_by", "cc-switch"),
+            {**by_id[model_id],
+             "object": by_id[model_id].get("object", "model"),
+             "owned_by": by_id[model_id].get("owned_by", "cc-switch"),
+             "created": by_id[model_id].get("created", MODEL_CREATED),
              "display_name": _display_with_health(
-                 row["id"], None, row.get("display_name") or row["id"])}
-            for row in rows]
+                 model_id, None,
+                 by_id[model_id].get("display_name") or model_id)}
+            for model_id in ordered]
         return json.dumps(out, ensure_ascii=False).encode("utf-8")
     catalog = _parse_catalog(data)
     if not catalog["ids"]:
         return payload
+    ordered = _order_model_ids(list(catalog["ids"]))
     out = {
         "object": "list",
         "data": [_model_entry(model_id,
                               _display_with_health(model_id, catalog))
-                 for model_id in catalog["ids"]],
-        "first_id": catalog["ids"][0],
-        "last_id": catalog["ids"][-1],
+                 for model_id in ordered],
+        "first_id": ordered[0],
+        "last_id": ordered[-1],
         "has_more": False,
     }
     return json.dumps(out, ensure_ascii=False).encode("utf-8")
@@ -827,6 +854,54 @@ def _note_reject(stats: dict, kind: str, remote: str) -> None:
     recent = stats.setdefault("recent", [])
     recent.append({"t": int(time.time()), "kind": kind, "remote": remote or ""})
     del recent[:-RECENT_LIMIT]
+
+
+class BodyTooLarge(Exception):
+    """The request body exceeds max_body_mb."""
+
+
+class BodyTimeout(Exception):
+    """The client stopped sending the body mid-upload."""
+
+
+def _body_limit_bytes(cfg: dict) -> int:
+    try:
+        mib = int(cfg.get("max_body_mb") or DEFAULT_MAX_BODY_MB)
+    except (TypeError, ValueError):
+        mib = DEFAULT_MAX_BODY_MB
+    return max(1, mib) * 1024 * 1024
+
+
+async def _read_body(request: web.Request, cfg: dict,
+                     idle_timeout: float = BODY_IDLE_TIMEOUT) -> bytes:
+    """Read the body with an idle timeout and a streaming size limit.
+
+    `request.read()` applies one total timeout, so a large-but-healthy upload
+    on a slow phone link used to fail as 408. Reading chunk by chunk means
+    only a *stall* fails; a declared Content-Length over the limit is rejected
+    before a single byte is buffered.
+    """
+    limit = _body_limit_bytes(cfg)
+    declared = request.content_length
+    if declared is not None and declared > limit:
+        raise BodyTooLarge()
+    chunks: list[bytes] = []
+    total = 0
+    stream = request.content.iter_chunked(BODY_CHUNK)
+    while True:
+        try:
+            chunk = await asyncio.wait_for(stream.__anext__(), idle_timeout)
+        except StopAsyncIteration:
+            break
+        except asyncio.TimeoutError as exc:
+            raise BodyTimeout() from exc
+        except (ConnectionResetError, aiohttp.ClientError) as exc:
+            raise BodyTimeout() from exc
+        total += len(chunk)
+        if total > limit:
+            raise BodyTooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def _proxy(request: web.Request) -> web.StreamResponse:
@@ -877,10 +952,16 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         stats["active"] += 1
         reserved = True
         try:
-            body = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT)
-        except asyncio.TimeoutError:
+            body = await _read_body(request, cfg)
+        except BodyTooLarge:
+            stats["too_large"] += 1
+            return fail(413, "request_too_large",
+                        "request body exceeds max_body_mb in RelayDesk settings")
+        except BodyTimeout:
             stats["failed"] += 1
-            return fail(408, "timeout_error", "request body read timed out")
+            return fail(408, "timeout_error",
+                        "request body stalled (no data within "
+                        f"{int(BODY_IDLE_TIMEOUT)}s)")
         headers = {h: request.headers[h] for h in FORWARD_HEADERS
                    if h in request.headers}
         # cc-switch picks the protocol by this header: without it /v1/models
@@ -1606,10 +1687,14 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         stats["active"] += 1
         reserved = True
         try:
-            body = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT)
-        except asyncio.TimeoutError:
+            body = await _read_body(request, cfg)
+        except BodyTooLarge:
             stats["failed"] += 1
-            return fail(408, "request body read timed out", "api_error")
+            return fail(413, "请求体超过 max_body_mb", "invalid_request_error")
+        except BodyTimeout:
+            stats["failed"] += 1
+            return fail(408, "请求体传输停滞（手机端没有继续发送）",
+                        "api_error")
         try:
             payload = json.loads(body) if body else None
         except (ValueError, UnicodeDecodeError):
@@ -2057,23 +2142,9 @@ min-height:20px}
 
 
 def _model_options(catalog: dict) -> str:
-    """Phone picker entries: reachable routes first, dead ones marked.
-
-    The upstream order lists the LAN relays first, and in this environment the
-    relay peer can be hung; a user picking the top entry would sit through a
-    timeout. Direct local routes answer, so they come first.
-    """
-    ids = list(catalog.get("ids") or [])
-    index_of = {model_id: i for i, model_id in enumerate(ids)}
-
-    def score(model_id: str) -> tuple[int, int, int]:
-        state = _route_state(model_id)
-        health_rank = 0 if state is True else (2 if state is False else 1)
-        route_rank = 0 if _is_direct_route(model_id) else 1
-        return (health_rank, route_rank, index_of.get(model_id, 0))
-
+    """Phone picker entries: reachable routes first, dead ones marked."""
     rows = []
-    for model_id in sorted(ids, key=score):
+    for model_id in _order_model_ids(list(catalog.get("ids") or [])):
         display = _display_with_health(model_id, catalog)
         rows.append(
             f'<option value="{html.escape(model_id)}">'
