@@ -77,6 +77,53 @@ class ModelsDoctorTests(unittest.TestCase):
         self.assertIn("hint", switch)
 
 
+class DoctorPrefsIntegrityTests(unittest.TestCase):
+    """prefs 损坏会备份成 *.bad-<ts> 并**轮换令牌**，后果是手机突然全部 401。
+
+    以前这条信息只在 stderr 出现一次、GUI 里完全看不到。doctor 要能回答
+    「为什么手机全掉了」。
+    """
+
+    def test_missing_recovery_is_reported_as_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, upstream="http://127.0.0.1:1",
+                            port=RD_TEST_PORT, enabled=True)
+                args = mock.Mock(json=True, model="glm-5.3-flash")
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    cli._models_doctor(store, args)
+            finally:
+                store.close()
+        payload = json.loads(buffer.getvalue())
+        row = next(r for r in payload["checks"] if r["name"] == "配置完整性")
+        self.assertTrue(row["ok"])
+
+    def test_damaged_prefs_backup_is_surfaced_with_a_hint(self):
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, upstream="http://127.0.0.1:1",
+                            port=RD_TEST_PORT, enabled=True)
+                bad = store.prefs_path.with_name(
+                    f"{store.prefs_path.name}.bad-{int(_time.time())}")
+                bad.write_text("{ broken json", encoding="utf-8")
+                args = mock.Mock(json=True, model="glm-5.3-flash")
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    cli._models_doctor(store, args)
+            finally:
+                store.close()
+        payload = json.loads(buffer.getvalue())
+        row = next(r for r in payload["checks"] if r["name"] == "配置完整性")
+        # 提示级（None）而不是失败，因为网关本身可能是好的
+        self.assertIsNone(row["ok"])
+        self.assertIn("401", row["detail"] + row.get("hint", ""))
+
+
 class DoctorProtocolCoverageTests(unittest.TestCase):
     """doctor 必须同时验 Anthropic 与 OpenAI 两条协议。
 

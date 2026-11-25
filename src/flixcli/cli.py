@@ -1552,6 +1552,21 @@ def _models_doctor(store, args) -> int:
     add("共享开关", bool(cfg.get("enabled")),
         "已开启" if cfg.get("enabled") else "未开启",
         "flix models start 或设置页「模型共享」")
+    # prefs 损坏会被备份成 *.bad-<时间戳> 并**轮换令牌**（配置本身救不回来）。
+    # 后果是「手机突然全部 401」，而这条信息以前只在 stderr 出现一次、GUI 里看不到。
+    # 这里把它变成一条可查的诊断，直接回答「为什么手机全掉了」。
+    damaged = sorted(store.prefs_path.parent.glob(
+        store.prefs_path.name + ".bad-*"), key=lambda q: q.stat().st_mtime)
+    if damaged:
+        newest = damaged[-1]
+        when = time.strftime("%Y-%m-%d %H:%M",
+                             time.localtime(newest.stat().st_mtime))
+        add("配置完整性", None,
+            f"{when} 的配置曾无法解析，已备份为 {newest.name}"
+            "（当时令牌被重新生成，手机需重新填新令牌）",
+            "如果手机突然全部 401，多半就是这个原因；旧文件留作取证")
+    else:
+        add("配置完整性", True, "配置文件可正常解析")
 
     # 2. 端口监听 + 谁在听
     listening = False
