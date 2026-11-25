@@ -222,6 +222,46 @@ class MainActivity : Activity() {
     /** Notification taps arrive as `peer` (or `group`) extras and open that chat. */
     private fun handleDeepLink(intent: Intent?) {
         if (intent == null) return
+        // 自动化/排障入口：`am start -e rdProbe gateway`
+        // 只读地跑一次「模型网关测试补全」并把结果打进 logcat + toast。
+        // 该机 HyperOS 禁止 adb 注入输入事件（INJECT_EVENTS 被拒、无 root），
+        // 没有这个入口就无法在 CI/远程验证手机端网络代码。
+        val probe = intent.getStringExtra("rdProbe")?.takeIf { it.isNotEmpty() }
+        if (probe != null) {
+            intent.removeExtra("rdProbe")
+            when (probe) {
+                "gateway" -> {
+                    val base = prefs.getString("model_base", "").orEmpty()
+                    val token = prefs.getString("model_token", "").orEmpty()
+                    if (base.isEmpty()) {
+                        android.util.Log.i("RelayDeskProbe", "gateway: 未配置 model_base")
+                        toast("probe: 未配置网关")
+                    } else {
+                        Thread {
+                            val models = fetchGatewayModels(base, token)
+                            android.util.Log.i("RelayDeskProbe",
+                                "models(${models.size}): ${models.take(6)}")
+                            mainHandler.post {
+                                toast("probe: 模型 ${models.size} 个")
+                                testModelGateway(base, token)
+                            }
+                        }.start()
+                    }
+                }
+                "models" -> {
+                    val base = prefs.getString("model_base", "").orEmpty()
+                    val token = prefs.getString("model_token", "").orEmpty()
+                    Thread {
+                        val models = fetchGatewayModels(base, token)
+                        android.util.Log.i("RelayDeskProbe",
+                            "models(${models.size}): $models")
+                        mainHandler.post { toast("probe: 模型 ${models.size} 个") }
+                    }.start()
+                }
+                else -> android.util.Log.i("RelayDeskProbe", "未知 probe: $probe")
+            }
+            return
+        }
         val peer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() }
         val group = intent.getStringExtra("group")?.takeIf { it.isNotEmpty() }
         if (peer == null && group == null) return
@@ -2800,6 +2840,9 @@ class MainActivity : Activity() {
                     }
                 }
             }.getOrElse { "连接失败：${it.message ?: it.javaClass.simpleName}" }
+            // 同时写 logcat：远程/CI 没有界面时也能自证（HyperOS 禁输入注入）。
+            android.util.Log.i("RelayDeskProbe", "completion: " +
+                result.replace("\n", " | "))
             mainHandler.post { toast(result) }
         }.start()
     }
