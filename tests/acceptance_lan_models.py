@@ -37,7 +37,7 @@ results: list[tuple[str, bool, str]] = []
 
 def record(name: str, ok: bool, detail: str = "") -> None:
     results.append((name, ok, detail))
-    mark = "PASS" if ok else "FAIL"
+    mark = "PASS" if ok is True else ("SKIP" if ok is None else "FAIL")
     print(f"[{mark}] {name:<22} {detail}", flush=True)
 
 
@@ -272,6 +272,98 @@ def check_page() -> None:
         record("自检页", False, f"{type(exc).__name__}: {exc}")
 
 
+def check_page_consistency(health: dict | None, served: list[str]) -> None:
+    """自检页上显示的模型数，必须和网关真正服务的条数一致。
+
+    只校验 HTML/JS 语法是不够的——实测出现过「页面显示 39 个、网关只服务 11 个」
+    的冷启动窗口问题，那种偏差只有真的把页面读出来才看得见。
+
+    需要手机上的浏览器开着自检页，且已做端口转发：
+        adb forward tcp:9333 localabstract:chrome_devtools_remote
+    没有 CDP 时本项跳过（不算失败），这样 CI 里也能跑。
+    """
+    if not served:
+        record("页面与后端一致", None, "跳过（没有模型列表）")
+        return
+    try:
+        import aiohttp  # noqa: F401  仅在可用时才做这层校验
+    except ImportError:
+        record("页面与后端一致", None, "跳过（未安装 aiohttp）")
+        return
+
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9333/json", timeout=5) as resp:
+            targets = json.loads(resp.read())
+    except Exception:  # noqa: BLE001 - 没有 CDP 转发是正常情况
+        record("页面与后端一致", None,
+               "跳过（没有 CDP；adb forward tcp:9333 localabstract:"
+               "chrome_devtools_remote 后可校验）")
+        return
+
+    page = None
+    for target in targets:
+        if target.get("type") == "page" and str(PORT) in (target.get("url") or ""):
+            page = target
+    if page is None:
+        record("页面与后端一致", None, "跳过（浏览器里没开着自检页）")
+        return
+
+    async def read_page_state(ws_url: str) -> tuple[str, int]:
+        import aiohttp
+        import asyncio
+
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(ws_url, timeout=30) as ws:
+                # 先刷新：浏览器里可能还挂着旧构建渲染的页面（实测就是这样，
+                # 页面说 39 个、后端只服务 11 个）。这里要校验的是**服务端当前
+                # 输出**与后端是否一致，不是某个标签页缓存了什么。
+                await ws.send_json({"id": 90, "method": "Page.reload",
+                                    "params": {"ignoreCache": True}})
+                await asyncio.sleep(3.0)
+
+                async def evaluate(expr: str, msg_id: int):
+                    await ws.send_json({"id": msg_id,
+                                        "method": "Runtime.evaluate",
+                                        "params": {"expression": expr,
+                                                   "returnByValue": True}})
+                    while True:
+                        message = await ws.receive()
+                        if message.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        reply = json.loads(message.data)
+                        if reply.get("id") == msg_id:
+                            value = (reply.get("result", {})
+                                     .get("result", {}).get("value"))
+                            return value
+
+                stats_text = await evaluate(
+                    "document.getElementById('stats').textContent", 1) or ""
+                options = await evaluate(
+                    "document.getElementById('model').options.length", 2) or 0
+                return str(stats_text), int(options)
+
+    try:
+        import asyncio
+        stats_text, options = asyncio.run(
+            read_page_state(page["webSocketDebuggerUrl"]))
+    except Exception as exc:  # noqa: BLE001
+        record("页面与后端一致", False, f"读取页面失败 {type(exc).__name__}")
+        return
+
+    expected = len(served)
+    problems = []
+    match = re.search(r"模型\s*(\d+)\s*个", stats_text)
+    if not match:
+        problems.append("状态卡里没有模型数")
+    elif int(match.group(1)) != expected:
+        problems.append(f"页面状态卡说 {match.group(1)} 个，实际 {expected} 个")
+    if options != expected:
+        problems.append(f"下拉 {options} 个选项，实际 {expected} 个")
+    record("页面与后端一致", not problems,
+           "；".join(problems) if problems
+           else f"状态卡与下拉都是 {expected} 个")
+
+
 def check_concurrency(model: str, clients: int = 3) -> None:
     import threading
     outcomes: list[bool] = []
@@ -399,11 +491,16 @@ def main() -> int:
     check_auth()
     check_unknown_model()
     check_page()
+    check_page_consistency(health, ids)
     check_concurrency(model)
     check_abort_cleanup()
 
-    failed = [name for name, ok, _ in results if not ok]
-    print(f"\n{len(results) - len(failed)}/{len(results)} 通过")
+    # ok=None 表示「跳过」，不能算失败（之前用 not ok 会把跳过判成 FAIL）
+    failed = [name for name, ok, _ in results if ok is False]
+    skipped = [name for name, ok, _ in results if ok is None]
+    judged = len(results) - len(skipped)
+    print(f"\n{judged - len(failed)}/{judged} 通过"
+          + (f"（跳过 {len(skipped)} 项）" if skipped else ""))
     if failed:
         print("失败项: " + ", ".join(failed))
         return 1
