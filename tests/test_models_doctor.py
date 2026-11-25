@@ -17,11 +17,15 @@ from flixcli import cli
 from flixcli.config import Store
 from flixcli.model_gateway import save_config
 
+# 一个确定没人监听的端口：doctor 的「端口未监听」路径应可确定复现，
+# 绝不能打本机真实的 18993（会污染线上 /health 的拒绝记录）。
+RD_TEST_PORT = 1
+
 
 class ModelsDoctorTests(unittest.TestCase):
     def _store(self, tmp: str, **cfg):
         store = Store(Path(tmp) / "db.sqlite")
-        save_config(store, upstream="http://127.0.0.1:1", port=18993, **cfg)
+        save_config(store, upstream="http://127.0.0.1:1", port=RD_TEST_PORT, **cfg)
         return store
 
     def test_reports_failure_and_exit_code_when_gateway_is_down(self):
@@ -89,8 +93,8 @@ class DoctorSeverityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
             try:
-                save_config(store, upstream="http://127.0.0.1:1", port=18993,
-                            enabled=True)
+                save_config(store, upstream="http://127.0.0.1:1",
+                            port=RD_TEST_PORT, enabled=True)
                 args = mock.Mock(json=True, model=None)
                 buffer = io.StringIO()
                 with redirect_stdout(buffer):
