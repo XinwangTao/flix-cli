@@ -138,6 +138,15 @@ async def cmd_send_text(args) -> int:
     return 0 if result.get("ok") else 3
 
 
+def _sibling_device_port(port: int) -> int | None:
+    """RelayDesk 的两个常规设备端口：8891（首选）与 18991（8891 被占用时）。"""
+    if port == DEVICE_PORT:
+        return 18991
+    if port == 18991:
+        return DEVICE_PORT
+    return None
+
+
 async def cmd_shell(args) -> int:
     """Run one command on a paired peer (exec only, no PTY, no streaming).
 
@@ -168,18 +177,43 @@ async def cmd_shell(args) -> int:
                                      ident["fingerprint"], args.shell)
         intent = shell_intent(ident["fingerprint"], fp, uuid.uuid4().hex,
                               command, args.timeout)
-        try:
-            result = await post_json(ip, "/intent", intent,
-                                     port=port or args.port,
-                                     timeout=args.timeout + 15)
-        except PeerError as e:
+        # GUI 启动 `serve` 时优先用 8891，只有 8891 被占用才退回 18991
+        # （见 gui.py 的 device_port 选择）。所以「另一台机器到底开在哪个端口」
+        # 是随机器而定的：同一个人在两台机器上敲同一条命令，可能一个通一个不通。
+        # 这里在连不上时自动再试另一个候选端口，并把实际用到的端口告诉用户。
+        candidates = [port or args.port]
+        sibling = _sibling_device_port(candidates[0])
+        if sibling:
+            candidates.append(sibling)
+        result = None
+        last_error = None
+        used_port = candidates[0]
+        for index, candidate_port in enumerate(candidates):
+            try:
+                result = await post_json(ip, "/intent", intent,
+                                         port=candidate_port,
+                                         timeout=args.timeout + 15)
+                used_port = candidate_port
+                if index:
+                    emit({"note": "device-port-fallback",
+                          "detail": f"端口 {candidates[0]} 连不上，已自动改用 "
+                                    f"{candidate_port}", "to": fp}, True)
+                break
+            except PeerError as e:
+                last_error = e
+                if e.kind not in ("timeout", "unreachable") or index + 1 == len(candidates):
+                    break
+                continue
+        if result is None:
+            e = last_error
             code = {"timeout": 3, "unreachable": 3, "rejected": 4}.get(e.kind, 3)
-            emit({"error": e.kind, "detail": e.detail, "to": fp, "ip": ip}, True)
+            emit({"error": e.kind, "detail": e.detail, "to": fp, "ip": ip,
+                  "tried_ports": candidates}, True)
             return code
     finally:
         store.close()
     if args.json:
-        emit({"ok": True, "to": fp, "ip": ip, **result}, True)
+        emit({"ok": True, "to": fp, "ip": ip, "port": used_port, **result}, True)
     else:
         out = result.get("stdout") or ""
         err = result.get("stderr") or ""

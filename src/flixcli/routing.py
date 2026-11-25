@@ -40,8 +40,16 @@ def resolve_target(store, to: str) -> tuple[str | None, int | None, str]:
     if port is not None:
         exact = [row for row in same_ip
                  if int(row.get("port") or 0) == int(port)]
-        if exact:
-            chosen = _prefer_paired(store, exact)
+        # 同一 IP 上往往同时躺着一堆「发现」留下的占位行（fingerprint 形如
+        # ``ip:192.168.0.9:18991``）和真正配对的设备。占位行也占着端口号，
+        # 于是 `flix shell <ip>:<那个端口>` 会匹配到占位行、报 not-paired ——
+        # 明明这台机器就在同一个 IP 上配对过。所以只有「端口对上且真的配对」
+        # 才用它；否则落到下面按 IP 的兜底（并保留请求的端口，
+        # `_sibling_device_port` 会再试另一个候选端口）。
+        paired_exact = [row for row in exact
+                        if store.is_paired(row["fingerprint"])]
+        if paired_exact:
+            chosen = _prefer_paired(store, paired_exact)
             return chosen["ip"], int(port), chosen["fingerprint"]
     if same_ip:
         chosen = _prefer_paired(store, same_ip)
