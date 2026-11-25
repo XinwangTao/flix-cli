@@ -1898,6 +1898,140 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class UpstreamGateTests(unittest.TestCase):
+    """cc-switch 只接受约 5 路并发（实测 429 "Limit: 5 concurrent requests"），
+    网关要把多设备突发排队而不是让上游把它拒掉。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str, **extra) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0, **extra)
+        finally:
+            store.close()
+
+    def test_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp, "http://127.0.0.1:15721")
+            self.assertEqual(cfg["upstream_concurrency"], 5)
+            self.assertEqual(cfg["queue_wait_s"], 120)
+            # 0 = 不限流，合法
+            self.assertEqual(
+                self._cfg(tmp, "http://127.0.0.1:15721",
+                          upstream_concurrency=0)["upstream_concurrency"], 0)
+            # 越界被夹住
+            self.assertEqual(
+                self._cfg(tmp, "http://127.0.0.1:15721",
+                          upstream_concurrency=999)["upstream_concurrency"], 64)
+            self.assertEqual(
+                self._cfg(tmp, "http://127.0.0.1:15721",
+                          queue_wait_s=1)["queue_wait_s"], 5)
+
+    def test_burst_is_queued_not_rejected(self):
+        """8 路并发、上游并发上限 2：全部 200，且上游同时最多 2 路。"""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                state = {"active": 0, "peak": 0, "calls": 0}
+                gate = asyncio.Lock()
+
+                async def slow(request):
+                    async with gate:
+                        state["active"] += 1
+                        state["calls"] += 1
+                        state["peak"] = max(state["peak"], state["active"])
+                    try:
+                        await asyncio.sleep(0.15)
+                        return web.json_response(ANTHROPIC_REPLY)
+                    finally:
+                        async with gate:
+                            state["active"] -= 1
+
+                app = web.Application()
+                app.router.add_get(
+                    "/v1/models",
+                    lambda r: web.json_response({"data": [{"id": "m"}]}))
+                app.router.add_post("/v1/messages", slow)
+                upstream = TestServer(app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"),
+                                    upstream_concurrency=2)
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        responses = await asyncio.gather(*(
+                            client.post("/v1/messages", json={"model": "m",
+                                                               "messages": []},
+                                        headers=headers)
+                            for _ in range(8)))
+                        codes = [r.status for r in responses]
+                        self.assertEqual(codes, [200] * 8)
+                        self.assertEqual(state["calls"], 8)
+                        self.assertLessEqual(state["peak"], 2,
+                                             f"上游并发峰值 {state['peak']} 超过闸门")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_queue_wait_timeout_answers_429(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                async def never(request):
+                    await asyncio.sleep(5)
+                    return web.json_response(ANTHROPIC_REPLY)
+
+                app = web.Application()
+                app.router.add_get(
+                    "/v1/models",
+                    lambda r: web.json_response({"data": [{"id": "m"}]}))
+                app.router.add_post("/v1/messages", never)
+                upstream = TestServer(app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"),
+                                    upstream_concurrency=1, queue_wait_s=5)
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        first = asyncio.create_task(client.post(
+                            "/v1/messages", json={"model": "m",
+                                                  "messages": []},
+                            headers=headers))
+                        for _ in range(200):
+                            if client.app[model_gateway.STATS]["active"] >= 1:
+                                break
+                            await asyncio.sleep(0.01)
+                        cfg["queue_wait_s"] = 5          # 已被 clamp 到 5
+                        started = asyncio.get_event_loop().time()
+                        second = await client.post(
+                            "/v1/messages", json={"model": "m",
+                                                  "messages": []},
+                            headers=headers)
+                        # 5s 之后排队超时
+                        self.assertGreaterEqual(
+                            asyncio.get_event_loop().time() - started, 4.5)
+                        self.assertEqual(second.status, 429)
+                        self.assertEqual(second.headers.get("retry-after"), "5")
+                        first.cancel()
+                        with contextlib.suppress(Exception):
+                            await first
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class CascadeUpstreamTests(unittest.TestCase):
     """A gateway whose upstream is *another* RelayDesk gateway (LAN cascade).
 

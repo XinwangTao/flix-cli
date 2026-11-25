@@ -54,6 +54,14 @@ MAX_BODY_MB_CAP = 128
 # queues, and a client that streams several long requests is normal.
 DEFAULT_MAX_CONCURRENT = 0
 MAX_CONCURRENT_CAP = 32
+# The upstream (cc-switch) has its own small concurrency budget — measured:
+# "Limit: 5 concurrent requests, queue: 15", answering 429 with an HTML page
+# beyond that. Firing every phone/peer request straight through therefore
+# breaks as soon as a few devices chat at once. We throttle *ourselves* to what
+# the upstream accepts and let the rest wait in our queue instead of failing.
+DEFAULT_UPSTREAM_CONCURRENCY = 5
+UPSTREAM_CONCURRENCY_CAP = 64
+DEFAULT_QUEUE_WAIT_S = 120
 # A dead route (peer relay hung, provider unreachable) otherwise leaves the
 # phone spinning until its own client gives up. Bounded here, so the gateway
 # answers with a clear 504 and tries the next route for the same model name.
@@ -120,6 +128,11 @@ CONFIG_TEMPLATE = {
     # 0 keeps the gateway from ever answering 429; set 1-32 to bound what one
     # token holder can occupy on the local cc-switch.
     "max_concurrent": DEFAULT_MAX_CONCURRENT,
+    # In-flight calls we allow against the upstream at once (0 = unlimited).
+    # Extra requests queue here for up to queue_wait_s instead of the upstream
+    # rejecting them.
+    "upstream_concurrency": DEFAULT_UPSTREAM_CONCURRENCY,
+    "queue_wait_s": DEFAULT_QUEUE_WAIT_S,
     # Off by default: a reachable gateway that can be pointed anywhere is an
     # SSRF pivot for anyone holding the token.
     "allow_remote_upstream": False,
@@ -136,6 +149,9 @@ CFG = web.AppKey("cfg", dict)
 STATS = web.AppKey("stats", dict)
 SESSION = web.AppKey("session", aiohttp.ClientSession)
 WARM = web.AppKey("warm", object)
+# Throttles in-flight upstream calls to what cc-switch can take; requests wait
+# here instead of being rejected by the upstream.
+UPSTREAM_GATE = web.AppKey("upstream_gate", object)
 
 PASS_HEADERS = ("content-type", "request-id", "retry-after",
                 "anthropic-ratelimit-requests-limit",
@@ -597,6 +613,17 @@ def _merged(raw: dict | None) -> dict:
     # 0 is meaningful here ("no cap"); only a positive value is an actual limit.
     cfg["max_concurrent"] = min(MAX_CONCURRENT_CAP, max(0, slots))
     try:
+        upstream_slots = int(cfg["upstream_concurrency"])
+    except (TypeError, ValueError):
+        upstream_slots = DEFAULT_UPSTREAM_CONCURRENCY
+    cfg["upstream_concurrency"] = min(UPSTREAM_CONCURRENCY_CAP,
+                                      max(0, upstream_slots))
+    try:
+        queue_wait = int(cfg.get("queue_wait_s") or DEFAULT_QUEUE_WAIT_S)
+    except (TypeError, ValueError):
+        queue_wait = DEFAULT_QUEUE_WAIT_S
+    cfg["queue_wait_s"] = max(5, min(900, queue_wait))
+    try:
         timeout_s = int(cfg["upstream_timeout_s"])
     except (TypeError, ValueError):
         timeout_s = DEFAULT_UPSTREAM_TIMEOUT_S
@@ -1020,6 +1047,33 @@ class BodyTimeout(Exception):
     """The client stopped sending the body mid-upload."""
 
 
+class QueueFull(Exception):
+    """Waiting for an upstream slot exceeded queue_wait_s."""
+
+
+@contextlib.asynccontextmanager
+async def _upstream_slot(request: web.Request, cfg: dict):
+    """Hold one upstream concurrency slot, or fail after the queue budget.
+
+    cc-switch accepts only ~5 concurrent requests and answers 429 (HTML) beyond
+    that, which is exactly what breaks when several phones chat at once. Queuing
+    here turns that burst into a short wait instead of a failed request.
+    """
+    gate = request.app.get(UPSTREAM_GATE)
+    if gate is None:
+        yield
+        return
+    wait_s = float(cfg.get("queue_wait_s") or DEFAULT_QUEUE_WAIT_S)
+    try:
+        await asyncio.wait_for(gate.acquire(), timeout=wait_s)
+    except asyncio.TimeoutError as exc:
+        raise QueueFull() from exc
+    try:
+        yield
+    finally:
+        gate.release()
+
+
 def _body_limit_bytes(cfg: dict) -> int:
     try:
         mib = int(cfg.get("max_body_mb") or DEFAULT_MAX_BODY_MB)
@@ -1207,81 +1261,89 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
             entry["attempts"] = attempt + 1
             stream = None  # set once response headers are on the wire
             try:
-                async with request.app[SESSION].request(
-                        request.method, url, data=attempt_body or None,
-                        headers=headers, timeout=call_timeout) as upstream:
-                    stats["upstream_ok"] = True
-                    call_ms = int((time.monotonic() - started) * 1000)
-                    # A 5xx from a route means this route cannot serve the
-                    # model (dead relay, no quota); try the next candidate
-                    # before the phone ever sees a byte.
-                    if (upstream.status >= 500 and target
-                            and attempt + 1 < len(targets)):
-                        last_status = upstream.status
-                        _route_mark(target, False, call_ms)
+                async with _upstream_slot(request, cfg):
+                    async with request.app[SESSION].request(
+                            request.method, url, data=attempt_body or None,
+                            headers=headers, timeout=call_timeout) as upstream:
+                        stats["upstream_ok"] = True
+                        call_ms = int((time.monotonic() - started) * 1000)
+                        # A 5xx from a route means this route cannot serve the
+                        # model (dead relay, no quota); try the next candidate
+                        # before the phone ever sees a byte.
+                        if (upstream.status >= 500 and target
+                                and attempt + 1 < len(targets)):
+                            last_status = upstream.status
+                            _route_mark(target, False, call_ms)
+                            stats["last_error"] = (
+                                f"route {target} HTTP {upstream.status}; "
+                                "retrying another route")
+                            continue
+                        if target:
+                            _route_mark(target, True, call_ms)
                         stats["last_error"] = (
-                            f"route {target} HTTP {upstream.status}; "
-                            "retrying another route")
-                        continue
-                    if target:
-                        _route_mark(target, True, call_ms)
-                    stats["last_error"] = (
-                        "" if upstream.status < 400 else
-                        f"upstream HTTP {upstream.status} on {request.path}")
-                    ctype = upstream.headers.get("content-type",
-                                                 "application/json")
-                    out_headers = {h: upstream.headers[h] for h in PASS_HEADERS
-                                   if h in upstream.headers}
-                    out_headers.update(CORS_HEADERS)
-                    if target:
-                        # Which route actually answered, and whether a
-                        # fallback happened: the phone-side debugging trail
-                        # without reading gateway logs.
-                        out_headers["x-relaydesk-route"] = target
-                        if attempt:
-                            out_headers["x-relaydesk-attempts"] = str(
-                                attempt + 1)
-                    if "text/event-stream" in ctype:
-                        entry["stream"] = True
-                        entry["status"] = upstream.status
-                        resp = web.StreamResponse(status=upstream.status,
-                                                  headers=out_headers)
-                        resp.headers.setdefault("Cache-Control", "no-cache")
-                        resp.headers.setdefault("X-Accel-Buffering", "no")
-                        await resp.prepare(request)
-                        stream = resp  # from here: never return another Response
-                        try:
-                            async for chunk in upstream.content.iter_any():
-                                await resp.write(chunk)
-                            await resp.write_eof()
-                        except (ConnectionResetError, BrokenPipeError):
-                            # The phone locked or closed the app mid-stream; the
-                            # upstream call is cancelled by the context manager.
-                            stats["aborted"] += 1
+                            "" if upstream.status < 400 else
+                            f"upstream HTTP {upstream.status} on {request.path}")
+                        ctype = upstream.headers.get("content-type",
+                                                     "application/json")
+                        out_headers = {h: upstream.headers[h] for h in PASS_HEADERS
+                                       if h in upstream.headers}
+                        out_headers.update(CORS_HEADERS)
+                        if target:
+                            # Which route actually answered, and whether a
+                            # fallback happened: the phone-side debugging trail
+                            # without reading gateway logs.
+                            out_headers["x-relaydesk-route"] = target
+                            if attempt:
+                                out_headers["x-relaydesk-attempts"] = str(
+                                    attempt + 1)
+                        if "text/event-stream" in ctype:
+                            entry["stream"] = True
+                            entry["status"] = upstream.status
+                            resp = web.StreamResponse(status=upstream.status,
+                                                      headers=out_headers)
+                            resp.headers.setdefault("Cache-Control", "no-cache")
+                            resp.headers.setdefault("X-Accel-Buffering", "no")
+                            await resp.prepare(request)
+                            stream = resp  # from here: never return another Response
+                            try:
+                                async for chunk in upstream.content.iter_any():
+                                    await resp.write(chunk)
+                                await resp.write_eof()
+                            except (ConnectionResetError, BrokenPipeError):
+                                # The phone locked or closed the app mid-stream; the
+                                # upstream call is cancelled by the context manager.
+                                stats["aborted"] += 1
+                                return resp
+                            stats["ok"] += 1
                             return resp
-                        stats["ok"] += 1
-                        return resp
-                    payload = await upstream.read()
-                    if upstream.status >= 400:
-                        stats["failed"] += 1
-                    else:
-                        stats["ok"] += 1
-                    if (request.path.rstrip("/") == "/v1/models"
-                            and upstream.status < 400):
-                        payload = _normalize_models_payload(payload)
-                        # Keep the last good catalog: when cc-switch restarts
-                        # the phone picker still has model ids to offer.
-                        with contextlib.suppress(ValueError,
-                                                 UnicodeDecodeError):
-                            _store_catalog(cfg["upstream"].rstrip("/"),
-                                           _parse_catalog(json.loads(payload)))
-                    out_headers.pop("content-type", None)
-                    entry["status"] = upstream.status
-                    # aiohttp rejects a charset inside `content_type`, so the
-                    # media type (with UTF-8 declared) goes in as a header.
-                    out_headers["Content-Type"] = _declared_ctype(ctype)
-                    return web.Response(status=upstream.status, body=payload,
-                                        headers=out_headers)
+                        payload = await upstream.read()
+                        if upstream.status >= 400:
+                            stats["failed"] += 1
+                        else:
+                            stats["ok"] += 1
+                        if (request.path.rstrip("/") == "/v1/models"
+                                and upstream.status < 400):
+                            payload = _normalize_models_payload(payload)
+                            # Keep the last good catalog: when cc-switch restarts
+                            # the phone picker still has model ids to offer.
+                            with contextlib.suppress(ValueError,
+                                                     UnicodeDecodeError):
+                                _store_catalog(cfg["upstream"].rstrip("/"),
+                                               _parse_catalog(json.loads(payload)))
+                        out_headers.pop("content-type", None)
+                        entry["status"] = upstream.status
+                        # aiohttp rejects a charset inside `content_type`, so the
+                        # media type (with UTF-8 declared) goes in as a header.
+                        out_headers["Content-Type"] = _declared_ctype(ctype)
+                        return web.Response(status=upstream.status, body=payload,
+                                            headers=out_headers)
+            except QueueFull:
+                stats["rejected"] += 1
+                stats["last_error"] = ("queue full while waiting for an "
+                                       "upstream slot")
+                return fail(429, "overloaded_error",
+                            "上游并发已满且排队超时（cc-switch 只接受约 5 路并发），"
+                            "请稍后重试", headers={"Retry-After": "5"})
             except asyncio.TimeoutError:
                 last_error = f"upstream timed out after {int(timeout_s)}s"
                 stats["last_error"] = (
@@ -1961,54 +2023,60 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                     connect=min(10.0, max(1.0, remaining)),
                     sock_read=max(1.0, remaining))
             try:
-                async with request.app[SESSION].post(
-                        cfg["upstream"] + "/v1/messages",
-                        json=anth_body, headers=headers,
-                        timeout=call_timeout) as upstream:
-                    stats["upstream_ok"] = True
-                    ctype = upstream.headers.get("content-type",
-                                                 "application/json")
-                    if upstream.status >= 400:
-                        err_payload = await upstream.read()
-                        last_message, _kind = oai_error_from_upstream(
-                            err_payload)
-                        last_status = upstream.status
-                        _route_mark(target, upstream.status < 500)
-                        if upstream.status >= 500 and attempt + 1 < len(targets):
-                            stats["last_error"] = (f"route {target} HTTP "
-                                                   f"{upstream.status}; retrying")
-                            continue
-                        stats["failed"] += 1
-                        stats["last_error"] = (f"upstream HTTP {upstream.status}"
-                                               f" on {request.path}")
-                        kind = {401: "authentication_error",
-                                429: "rate_limit_error"}.get(upstream.status,
-                                                             "api_error")
-                        return fail(upstream.status,
-                                    last_message or "upstream error", kind,
-                                    str(upstream.status))
-                    _route_mark(target, True)
-                    stats["last_error"] = ""
-                    if wants_stream and "text/event-stream" in ctype:
-                        return await _pipe_oai_stream(
-                            request, upstream, target, requested, stats, entry,
-                            include_usage)
-                    data = await upstream.json(content_type=None)
-                    if not isinstance(data, dict):
-                        data = {}
-                    if wants_stream:
-                        return await _oai_one_shot_stream(
-                            request, data, target, requested, stats, entry,
-                            include_usage)
-                    stats["ok"] += 1
-                    payload_out = anthropic_to_oai_response(
-                        data, str(data.get("model") or target))
-                    resp_headers = {**CORS_HEADERS,
-                                    "x-relaydesk-route": target}
-                    if attempt:
-                        resp_headers["x-relaydesk-attempts"] = str(attempt + 1)
-                    return web.json_response(payload_out,
-                                             headers=resp_headers)
+                async with _upstream_slot(request, cfg):
+                    async with request.app[SESSION].post(
+                            cfg["upstream"] + "/v1/messages",
+                            json=anth_body, headers=headers,
+                            timeout=call_timeout) as upstream:
+                        stats["upstream_ok"] = True
+                        ctype = upstream.headers.get("content-type",
+                                                     "application/json")
+                        if upstream.status >= 400:
+                            err_payload = await upstream.read()
+                            last_message, _kind = oai_error_from_upstream(
+                                err_payload)
+                            last_status = upstream.status
+                            _route_mark(target, upstream.status < 500)
+                            if upstream.status >= 500 and attempt + 1 < len(targets):
+                                stats["last_error"] = (f"route {target} HTTP "
+                                                       f"{upstream.status}; retrying")
+                                continue
+                            stats["failed"] += 1
+                            stats["last_error"] = (f"upstream HTTP {upstream.status}"
+                                                   f" on {request.path}")
+                            kind = {401: "authentication_error",
+                                    429: "rate_limit_error"}.get(upstream.status,
+                                                                 "api_error")
+                            return fail(upstream.status,
+                                        last_message or "upstream error", kind,
+                                        str(upstream.status))
+                        _route_mark(target, True)
+                        stats["last_error"] = ""
+                        if wants_stream and "text/event-stream" in ctype:
+                            return await _pipe_oai_stream(
+                                request, upstream, target, requested, stats, entry,
+                                include_usage)
+                        data = await upstream.json(content_type=None)
+                        if not isinstance(data, dict):
+                            data = {}
+                        if wants_stream:
+                            return await _oai_one_shot_stream(
+                                request, data, target, requested, stats, entry,
+                                include_usage)
+                        stats["ok"] += 1
+                        payload_out = anthropic_to_oai_response(
+                            data, str(data.get("model") or target))
+                        resp_headers = {**CORS_HEADERS,
+                                        "x-relaydesk-route": target}
+                        if attempt:
+                            resp_headers["x-relaydesk-attempts"] = str(attempt + 1)
+                        return web.json_response(payload_out,
+                                                 headers=resp_headers)
+            except QueueFull:
+                stats["rejected"] += 1
+                stats["last_error"] = "queue full waiting for upstream slot"
+                return fail(429, "上游并发已满且排队超时，请稍后重试",
+                            "rate_limit_error", headers={"Retry-After": "5"})
             except asyncio.TimeoutError:
                 last_message = f"upstream timed out after {int(timeout_s)}s"
                 stats["last_error"] = last_message
@@ -2507,6 +2575,9 @@ def make_model_app(store, cfg: dict | None = None) -> web.Application:
         app[SESSION] = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None, connect=10,
                                           sock_read=900))
+        slots = int(cfg.get("upstream_concurrency") or 0)
+        # 0 means "do not throttle"; a Semaphore(0) would deadlock.
+        app[UPSTREAM_GATE] = (asyncio.Semaphore(slots) if slots > 0 else None)
         if cfg.get("enabled"):
             # Warm the catalog in the background: right after a restart
             # /health and the phone page then show real models instead of
