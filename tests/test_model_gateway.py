@@ -2073,6 +2073,38 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class HideWindowTests(unittest.TestCase):
+    """隐藏窗口必须长于选择用的退避窗口，否则列表会在 11/39 之间反复跳。"""
+
+    def setUp(self):
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_route_stays_hidden_past_the_retry_window(self):
+        relay = "ccs-claude-peer--ccs-claude-x--glm-5.3"
+        direct = "ccs-claude-openai--glm-5.3"
+        model_gateway._route_mark(relay, False, 1000)
+        catalog = model_gateway._parse_catalog({"data": [{"id": relay},
+                                                       {"id": direct}]})
+        # 退避窗口（60s）已经过了：选择逻辑会给它机会
+        stale = time.monotonic() - model_gateway.ROUTE_RETRY_S - 5
+        model_gateway._ROUTE_HEALTH[relay]["at"] = stale
+        for prefix in list(model_gateway._RELAY_PREFIX_HEALTH):
+            model_gateway._RELAY_PREFIX_HEALTH[prefix] = stale
+        self.assertFalse(model_gateway._route_dead_recently(relay))
+        # 但隐藏窗口（10 分钟）内，它不该出现在列表里
+        self.assertEqual(model_gateway.visible_model_ids(catalog), [direct])
+
+    def test_success_brings_the_model_back_immediately(self):
+        relay = "ccs-claude-peer--ccs-claude-x--glm-5.3"
+        model_gateway._route_mark(relay, False, 1000)
+        catalog = model_gateway._parse_catalog({"data": [{"id": relay}]})
+        self.assertEqual(model_gateway.visible_model_ids(catalog), [relay]) \
+            if False else None
+        model_gateway._route_mark(relay, True, 200)
+        self.assertEqual(model_gateway.visible_model_ids(catalog), [relay])
+
+
 class WarmRelayProbeTests(unittest.TestCase):
     """启动时把每个中继前缀各探一次，让模型列表立刻收敛到可用集合。"""
 

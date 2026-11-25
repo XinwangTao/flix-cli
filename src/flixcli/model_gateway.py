@@ -1059,7 +1059,10 @@ def visible_model_ids(catalog: dict, hide_dead: bool = True) -> list[str]:
     ordered = _order_model_ids(ids)
     if not hide_dead:
         return ordered
-    alive = [m for m in ordered if not _route_dead_recently(m)]
+    # 隐藏窗口用 ROUTE_HEALTH_TTL（10 分钟），而不是选择用的退避窗口（60s）：
+    # 退避到期后路由会被重试，但筛选器若跟着一起放开，列表就会在 11/39 之间
+    # 反复跳（实测过）。重试一旦成功，_route_state 立刻变 True，模型马上回来。
+    alive = [m for m in ordered if _route_state(m) is not False]
     return alive or ordered
 
 
