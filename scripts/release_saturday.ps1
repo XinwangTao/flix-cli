@@ -27,6 +27,10 @@
 .PARAMETER SkipTests
     Skip the pre-flight test run (not recommended).
 
+.PARAMETER SkipPush
+    Do the merge and tag but stop before pushing. Used to rehearse the whole
+    flow safely, and by anyone who wants to inspect the merge before shipping.
+
 .EXAMPLE
     .\release_saturday.ps1
     # dry run: show the plan and check preconditions
@@ -39,7 +43,8 @@
 param(
     [switch]$Execute,
     [string]$Version = "",
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipPush
 )
 
 $ErrorActionPreference = "Stop"
@@ -211,6 +216,14 @@ foreach ($token in $knownTokens) {
 }
 if ($leak) { Die "merged tree contains a token; not pushing (run: git reset --hard ORIG_HEAD)" }
 Ok "merged tree carries no known token"
+
+if ($SkipPush) {
+    Write-Host ""
+    Warn "6/6 push skipped (-SkipPush)"
+    Warn "merged and tagged locally. inspect: git log --oneline -1 ; git show $Version"
+    Warn "undo:    git tag -d $Version ; git reset --hard ORIG_HEAD ; git checkout $branch"
+    exit 0
+}
 
 Step "6/6 push"
 $env:GIT_TERMINAL_PROMPT = "0"
