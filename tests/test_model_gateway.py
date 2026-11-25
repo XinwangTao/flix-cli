@@ -1964,6 +1964,85 @@ class ActiveAccountingTests(unittest.TestCase):
         self.assertEqual(stats["active"], 1)
 
 
+class RequestAccountingTests(unittest.TestCase):
+    """每条请求结束都要落下 status：否则 recent_requests 里是 status=0，
+    看诊时误以为请求没走完（实测在 OpenAI 通道踩过）。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def test_openai_success_path_records_status(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3", "max_tokens": 32,
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        health = await (await client.get(
+                            "/health", headers={"x-api-key": cfg["token"]})).json()
+                        last = health["stats"]["recent_requests"][-1]
+                        self.assertEqual(last["status"], 200,
+                                         f"成功请求没记 status: {last}")
+                        self.assertEqual(last["path"], "/v1/chat/completions")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_streaming_path_records_status(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen, stream=True))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3", "stream": True,
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        await resp.text()
+                        health = await (await client.get(
+                            "/health", headers={"x-api-key": cfg["token"]})).json()
+                        last = health["stats"]["recent_requests"][-1]
+                        self.assertEqual(last["status"], 200, last)
+                        self.assertTrue(last["stream"])
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class NoRetryOn504Tests(unittest.TestCase):
     """504 是上游网关等首包超时，请求可能已被受理；换路由重试=重复计费。"""
 

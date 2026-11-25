@@ -2213,12 +2213,17 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                                 request, data, target, requested, stats, entry,
                                 include_usage)
                         stats["ok"] += 1
+                        stats["last_error"] = ""
                         payload_out = anthropic_to_oai_response(
                             data, str(data.get("model") or target))
                         resp_headers = {**CORS_HEADERS,
                                         "x-relaydesk-route": target}
                         if attempt:
                             resp_headers["x-relaydesk-attempts"] = str(attempt + 1)
+                        # 记账：不写这一行 recent_requests 里就是 status=0，
+                        # 看诊时误以为请求没走完（实测踩过）。
+                        entry["status"] = 200
+                        _route_mark(target, True)
                         return web.json_response(payload_out,
                                                  headers=resp_headers)
             except QueueFull:
