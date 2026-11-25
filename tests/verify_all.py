@@ -70,6 +70,7 @@ def main() -> int:
     step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)
     step("配置文件语法自检", ["scripts/check_config_syntax.py"], env_local)
     step("exe 与源码新鲜度", ["scripts/check_dist_fresh.py"], env_local)
+    step("APK 与 Kotlin 新鲜度", ["scripts/check_apk_fresh.py"], env_local)
     step("模型验收（本机 16 项）", ["tests/acceptance_lan_models.py"], env_local)
     step("README 声明核对", ["tests/check_readme_claims.py"], env_local)
 
