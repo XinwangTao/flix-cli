@@ -1935,6 +1935,118 @@ class ActiveAccountingTests(unittest.TestCase):
         self.assertEqual(stats["active"], 1)
 
 
+class NoRetryOn504Tests(unittest.TestCase):
+    """504 是上游网关等首包超时，请求可能已被受理；换路由重试=重复计费。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_504_is_returned_without_trying_the_next_route(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            calls = []
+
+            async def models(request):
+                return web.json_response({"data": [
+                    {"id": "ccs-claude-a--glm-5.3"},
+                    {"id": "ccs-claude-b--glm-5.3"}]})
+
+            async def gateway_timeout(request):
+                await request.read()
+                calls.append(1)
+                return web.Response(
+                    status=504,
+                    text="<html><title>504 Gateway Time-out</title></html>",
+                    content_type="text/html")
+
+            app = web.Application()
+            app.router.add_get("/v1/models", models)
+            app.router.add_post("/v1/messages", gateway_timeout)
+            upstream = TestServer(app)
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3", "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 504)
+                        self.assertEqual(len(calls), 1,
+                                         f"504 被重试了 {len(calls)} 次")
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+    def test_502_still_falls_back(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            calls = []
+
+            async def models(request):
+                return web.json_response({"data": [
+                    {"id": "ccs-claude-a--glm-5.3"},
+                    {"id": "ccs-claude-b--glm-5.3"}]})
+
+            async def handler(request):
+                body = json.loads(await request.read() or b"{}")
+                calls.append(body.get("model"))
+                if body.get("model", "").endswith("a--glm-5.3"):
+                    return web.json_response({"type": "error"}, status=502)
+                return web.json_response(ANTHROPIC_REPLY)
+
+            app = web.Application()
+            app.router.add_get("/v1/models", models)
+            app.router.add_post("/v1/messages", handler)
+            upstream = TestServer(app)
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3", "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(len(calls), 2)
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+
 class RoutePoisoningTests(unittest.TestCase):
     """整机压测后出现过「所有请求 503 没有可用路由」：上游偶发 5xx 把本来好好的
     直连路由标成死亡，熔断窗口 10 分钟内所有人都用不了。"""
@@ -2021,7 +2133,7 @@ class UpstreamGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = self._cfg(tmp, "http://127.0.0.1:15721")
             self.assertEqual(cfg["upstream_concurrency"], 5)
-            self.assertEqual(cfg["queue_wait_s"], 120)
+            self.assertEqual(cfg["queue_wait_s"], 60)
             # 0 = 不限流，合法
             self.assertEqual(
                 self._cfg(tmp, "http://127.0.0.1:15721",

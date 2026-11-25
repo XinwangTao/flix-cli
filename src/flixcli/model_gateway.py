@@ -61,7 +61,7 @@ MAX_CONCURRENT_CAP = 32
 # the upstream accepts and let the rest wait in our queue instead of failing.
 DEFAULT_UPSTREAM_CONCURRENCY = 5
 UPSTREAM_CONCURRENCY_CAP = 64
-DEFAULT_QUEUE_WAIT_S = 120
+DEFAULT_QUEUE_WAIT_S = 60
 # A dead route (peer relay hung, provider unreachable) otherwise leaves the
 # phone spinning until its own client gives up. Bounded here, so the gateway
 # answers with a clear 504 and tries the next route for the same model name.
@@ -1320,7 +1320,11 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                         # A 5xx from a route means this route cannot serve the
                         # model (dead relay, no quota); try the next candidate
                         # before the phone ever sees a byte.
-                        if (upstream.status >= 500 and target
+                        # 504 = 上游网关等首包超时（实测 jlcops 的 LB 是 60s 墙）。
+                        # 它可能已经把请求交给模型了，换路由重试等于重复计费/重复
+                        # 执行，所以 504 直接回给调用方；只有 502/503 才换下一条。
+                        retryable = upstream.status in (502, 503)
+                        if (retryable and target
                                 and attempt + 1 < len(targets)):
                             last_status = upstream.status
                             # 直连路由的上游 5xx 多半是 provider 过载，别标死它
