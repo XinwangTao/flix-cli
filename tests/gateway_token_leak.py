@@ -14,6 +14,7 @@ Release Notes 里写的是：「`--upstream-token` 只用于第二跳鉴权，�
 """
 from __future__ import annotations
 
+import os
 import json
 import urllib.error
 import urllib.request
