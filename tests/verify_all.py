@@ -60,6 +60,7 @@ def main() -> int:
     step("文档环境变量自检", ["scripts/check_doc_env_vars.py"], env_local)
     step("控制字符自检", ["scripts/check_control_chars.py"], env_local)
     step("模型验收（本机 16 项）", ["tests/acceptance_lan_models.py"], env_local)
+    step("README 声明核对", ["tests/check_readme_claims.py"], env_local)
 
     peer_url = os.environ.get("RD_PEER_URL", "")
     peer_token = os.environ.get("RD_PEER_TOKEN", "")
