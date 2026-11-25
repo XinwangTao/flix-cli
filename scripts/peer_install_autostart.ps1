@@ -82,17 +82,57 @@ switch ($Action) {
     "Watch" {
         $path = Find-Exe
         if (-not $path) { Log "WATCH: 找不到 RelayDesk.exe"; exit 2 }
+
+        function Probe-Gateway {
+            try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$GatewayPort/health" `
+                    -TimeoutSec 8 -UseBasicParsing
+                return ($r.StatusCode -eq 200)
+            } catch { return $false }
+        }
+
+        $strikeFile = Join-Path $env:TEMP "relaydesk-watchdog.strikes"
+        $strikes = 0
+        if (Test-Path -LiteralPath $strikeFile) {
+            $strikes = [int]((Get-Content -LiteralPath $strikeFile -ErrorAction SilentlyContinue) -as [string])
+        }
+
         $procs = Get-ServeProcesses
-        if ($procs.Count -gt 0) { exit 0 }        # 安静：正常时不写日志
-        Log "WATCH: 没有 serve 进程，拉起 $path"
+        $healthy = Probe-Gateway
+
+        if ($healthy) {
+            # 健康：清掉连续失败计数，安静退出（不写日志，避免每 5 分钟刷一条）
+            if ($strikes -gt 0) { Remove-Item -LiteralPath $strikeFile -Force -ErrorAction SilentlyContinue }
+            exit 0
+        }
+
+        if ($procs.Count -eq 0) {
+            Log "WATCH: 没有 serve 进程，拉起 $path"
+            Remove-Item -LiteralPath $strikeFile -Force -ErrorAction SilentlyContinue
+        } else {
+            # 进程活着但网关不应答 —— 就是「卡死」的样子。连续 2 次才动手，
+            # 避免一次慢启动/瞬断就杀进程。
+            $strikes++
+            Set-Content -LiteralPath $strikeFile -Value "$strikes" -Encoding ASCII
+            if ($strikes -lt 2) {
+                Log ("WATCH: serve 进程在但网关无响应（连续 {0} 次），下次仍无响应则重启" -f $strikes)
+                exit 0
+            }
+            Log ("WATCH: serve 进程在但网关连续 {0} 次无响应，强制重启" -f $strikes)
+            foreach ($p in $procs) { & taskkill /PID $p.ProcessId /T /F *> $null }
+            Start-Sleep -Seconds 4
+            Remove-Item -LiteralPath $strikeFile -Force -ErrorAction SilentlyContinue
+        }
+
         Start-Serve $path
         Start-Sleep -Seconds 12
         $after = Get-ServeProcesses
         Log ("WATCH: 拉起后 serve 进程 {0}" -f $after.Count)
-        try {
-            $h = Invoke-WebRequest -Uri "http://127.0.0.1:$GatewayPort/health" -TimeoutSec 8 -UseBasicParsing
-            Log ("WATCH: 网关 {0} {1}" -f $h.StatusCode, $h.Content)
-        } catch { Log ("WATCH: 网关仍不可用 ({0})" -f $_.Exception.Message) }
+        if (Probe-Gateway) {
+            Log "WATCH: 网关 200，已恢复"
+        } else {
+            Log "WATCH: 网关仍不可用（可能整机卡死，需人工介入）"
+        }
         exit 0
     }
     "Remove" {
