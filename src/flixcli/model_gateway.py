@@ -425,6 +425,8 @@ ROUTE_HEALTH_TTL = 600.0
 # 失败的路由不能一棍子打死 10 分钟：上游偶发过载/限流会把「好的」直连路由也标死，
 # 之后所有人都收到 503（实测压测后就是如此）。过了这个窗口允许再试一次。
 ROUTE_RETRY_S = 60.0
+# 唯一候选刚失败过时的重试预算：短一点，既给自愈机会又不让手机久等。
+DEGRADED_RETRY_S = 30.0
 MAX_ROUTE_ATTEMPTS = 3
 # A hung relay can eat the whole 180 s budget before it is judged dead. A
 # 1-token probe reaches the same verdict in seconds, and its result is cached
@@ -1355,9 +1357,16 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         if (entry["model"] and targets
                 and any(_relay_prefix(target) for target in targets)):
             targets = await _usable_targets(cfg, request.app[SESSION], targets)
+        # 只剩一个候选、而它刚失败过时，**不能**快失败：快失败等于必定失败，
+        # 而它可能只是抖了一下。给一次短预算的重试，自愈就不必等退避窗口。
+        # （多个候选都死时仍然快失败——那说明模型本身此刻不可用，早说早换。）
+        degraded = False
         if (entry["model"] and targets
                 and all(_route_dead_recently(x) for x in targets)):
-            targets = []
+            if len(targets) > 1:
+                targets = []
+            else:
+                degraded = True
         if entry["model"] and not targets:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {entry['model']} known "
@@ -1367,6 +1376,8 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                         "等中继恢复后自动重试（10 分钟窗口）")
         timeout_s = float(cfg.get("upstream_timeout_s")
                           or DEFAULT_UPSTREAM_TIMEOUT_S)
+        if degraded:
+            timeout_s = min(timeout_s, DEGRADED_RETRY_S)
         # One budget for the whole call, shared by every route attempt: the
         # phone must not wait 3 × 25 s just because one relay is hung.
         deadline = time.monotonic() + timeout_s

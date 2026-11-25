@@ -2155,6 +2155,97 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class DegradedRetryTests(unittest.TestCase):
+    """只剩一个候选、而它刚失败过时，不能快失败。
+
+    快失败等于必定失败；它可能只是抖了一下。给一次短预算重试，
+    自愈就不必等 60s 退避窗口（实测：单条直连路由一次抖动会让所有人 503）。
+    """
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_single_dead_route_is_still_tried(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            upstream = TestServer(_catalog_app([]))
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    # 目录里只有一个模型 -> 单候选；把它标成刚失败过
+                    model_gateway._route_mark("ccs-claude-openai--glm-5.3",
+                                              False, 500)
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3", "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200,
+                                         "唯一候选被快失败了")
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+    def test_multiple_dead_routes_still_fail_fast(self):
+        """多个候选都死 -> 仍然快失败（模型此刻不可用，早说早换）。"""
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            relay_a = "ccs-claude-cn222--ccs-claude-openai-2--kimi-k2.7-code"
+            relay_b = "ccs-claude-cn222k3--ccs-claude-openai-2--kimi-k2.7-code"
+            upstream = TestServer(_catalog_app(
+                [], {"data": [{"id": relay_a}, {"id": relay_b}]}))
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    model_gateway._route_mark(relay_a, False, 500)
+                    model_gateway._route_mark(relay_b, False, 500)
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        began = asyncio.get_event_loop().time()
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "kimi-k2.7-code", "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        elapsed = asyncio.get_event_loop().time() - began
+                        self.assertEqual(resp.status, 503)
+                        self.assertLess(elapsed, 2.0, "快失败变成了慢失败")
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+
 class SelfTestPageTests(unittest.TestCase):
     """自检页是用户第一眼看到的东西：它只该列出当前真能用的模型。
 
