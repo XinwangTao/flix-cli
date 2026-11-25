@@ -2276,11 +2276,16 @@ async def _health(request: web.Request) -> web.Response:
     _sweep_active(stats, max(60.0, 2 * float(cfg.get("upstream_timeout_s") or 180)))
     catalog = _cached_catalog(cfg["upstream"].rstrip("/")) or {}
     health = route_health()
+    # 对外口径：models 是客户端真正能选的（已过滤死路由），
+    # catalog_models 是上游目录原始条数，便于诊断「为什么少了几个」。
+    visible = len(visible_model_ids(catalog)) if catalog else 0
+    raw_count = len(catalog.get("ids") or [])
     resp = web.json_response(
         {"ok": True, "upstream": cfg["upstream"], "port": cfg["port"],
          # What the phone picker last saw, and whether the last proxied call
          # actually reached the upstream: one glance explains "手机连不上".
-         "models": len(catalog.get("ids") or []),
+         "models": visible,
+         "catalog_models": raw_count,
          "upstream_ok": stats.get("upstream_ok"),
          "last_error": stats.get("last_error", ""),
          "upstream_timeout_s": cfg.get("upstream_timeout_s"),

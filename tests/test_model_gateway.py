@@ -2073,6 +2073,56 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class HealthModelCountTests(unittest.TestCase):
+    """/health 的 models 必须是客户端真正能选的条数，否则会出现
+    「health 说 39、/v1/models 只给 11」这种自相矛盾（实测踩过）。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_health_reports_visible_count_and_raw_catalog(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            upstream = TestServer(_catalog_app([]))
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        # 先让目录进来
+                        await client.get("/v1/models", headers=headers)
+                        model_gateway._route_mark(
+                            "ccs-claude-openai--glm-5.3", False, 100)
+                        health = await (await client.get("/health",
+                                                         headers=headers)).json()
+                        served = await (await client.get("/v1/models",
+                                                         headers=headers)).json()
+                        self.assertEqual(health["models"],
+                                         len(served["data"]))
+                        self.assertEqual(health["catalog_models"], 3)
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+
 class HideWindowTests(unittest.TestCase):
     """隐藏窗口必须长于选择用的退避窗口，否则列表会在 11/39 之间反复跳。"""
 
