@@ -274,14 +274,22 @@ def resolve_model(model: str, catalog: dict) -> str:
 
 
 async def _warm_catalog(app: web.Application) -> None:
-    """Fill the catalog cache once at startup; failures are harmless."""
+    """Fill the catalog cache once at startup; failures are harmless.
+
+    A successful catalog proves the upstream answers, so /health can say
+    "上游正常" before the first phone request arrives.
+    """
     await asyncio.sleep(0)  # let the server finish binding first
     try:
-        await catalog_async(app[CFG], app[SESSION])
+        catalog = await catalog_async(app[CFG], app[SESSION])
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 - warm-up is best effort
-        pass
+        return
+    stats = app.get(STATS)
+    if isinstance(stats, dict) and catalog and catalog.get("ids"):
+        stats["upstream_ok"] = True
+        stats["last_error"] = ""
 
 
 # -- route health ------------------------------------------------------------

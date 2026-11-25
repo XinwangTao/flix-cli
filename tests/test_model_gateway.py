@@ -1675,6 +1675,8 @@ class OpenAIToolTests(unittest.TestCase):
                             "/health",
                             headers={"x-api-key": cfg["token"]})).json()
                         self.assertEqual(health["models"], 3)
+                        # A successful catalog already proves reachability.
+                        self.assertTrue(health["upstream_ok"])
                     finally:
                         await client.close()
                 finally:
