@@ -1269,6 +1269,22 @@ def cmd_models(args) -> int:
                     print(f"中继: {len(prefixes)} 个前缀近期失败，"
                           f"这些路由暂不尝试（对端 VPN/服务未连？）："
                           f"{', '.join(prefixes)}")
+            # 一行健康摘要：本机是否可用只看这一条就够（对端中继不算本机故障）
+            if payload["listening"]:
+                direct_dead = [
+                    m for m, v in (payload.get("routes") or {}).items()
+                    if not v.get("ok", True) and m.count("--") <= 1]
+                visible = payload.get("models", 0)
+                if direct_dead:
+                    print(f"健康: 本机直连有 {len(direct_dead)} 条路由不可用"
+                          f"（检查 cc-switch）")
+                elif not visible:
+                    print("健康: 没有可用模型（上游目录为空？）")
+                else:
+                    peer = payload.get("relay_prefixes") or {}
+                    extra = (f"；{len(peer)} 个对端中继暂时不通（已从列表隐藏）"
+                             if peer else "")
+                    print(f"健康: 可用（{visible} 个模型）{extra}")
             stats = payload.get("stats") or {}
             if stats:
                 mins = int(stats.get("uptime", 0)) // 60

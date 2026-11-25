@@ -111,7 +111,10 @@ class ModelGatewayTests(unittest.TestCase):
                             "/health", headers={"x-api-key": cfg["token"]})
                         body = await resp.json()
                         recent = body["stats"]["recent"]
-                        self.assertEqual(recent[-1]["kind"], "401 token")
+                        # 现在会带出「没带令牌」还是「带了哪个错的」前缀
+                        self.assertTrue(recent[-1]["kind"].startswith("401 token"),
+                                        recent[-1]["kind"])
+                        self.assertIn("stale", recent[-1]["kind"])
                         self.assertIn("remote", recent[-1])
                     finally:
                         await client.close()

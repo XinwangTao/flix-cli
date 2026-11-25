@@ -971,6 +971,18 @@ def _declared_ctype(raw: str) -> str:
     return base
 
 
+def _reject_kind(request: web.Request, stats: dict, remote: str) -> str:
+    """`401 token` 太笼统：区分「压根没带」和「带了个错的/过期的」。
+
+    现场排查时这两种的处置完全不同（客户端根本没配 vs 令牌轮换过期了）。
+    这里只记前 6 位，足够分辨，也不至于把完整令牌写进日志。
+    """
+    presented = _token_from(request)
+    if not presented:
+        return "401 token(missing)"
+    return f"401 token({presented[:6]}…)"
+
+
 def _new_stats() -> dict:
     return {"requests": 0, "ok": 0, "rejected": 0, "failed": 0,
             "aborted": 0, "too_large": 0, "active": 0, "last": 0,
@@ -1262,7 +1274,8 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         if not _authorized(request, cfg["token"]):
             stats["rejected"] += 1
             _auth_note_fail(stats, request.remote or "")
-            _note_reject(stats, "401 token", request.remote)
+            _note_reject(stats, _reject_kind(request, stats, request.remote),
+                         request.remote)
             return fail(401, "authentication_error",
                         "invalid gateway token; set x-api-key to the token "
                         "shown in RelayDesk settings")
@@ -2066,7 +2079,8 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         if not _authorized(request, cfg["token"]):
             stats["rejected"] += 1
             _auth_note_fail(stats, request.remote or "")
-            _note_reject(stats, "401 token", request.remote)
+            _note_reject(stats, _reject_kind(request, stats, request.remote),
+                         request.remote)
             return fail(401, "invalid gateway token", "authentication_error")
         _auth_clear(stats, request.remote or "")
         limit = int(cfg.get("max_concurrent") or 0)
