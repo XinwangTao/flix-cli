@@ -115,6 +115,33 @@ class ModelStatusSeverityTests(unittest.TestCase):
         self.assertIn("11 个模型", text)
 
 
+class TokenMaskTests(unittest.TestCase):
+    """面板不能明文显示网关令牌。
+
+    这个软件本身就是拿来共享屏幕的，面板一旦出现在共享画面里，等于把凭据
+    直接给了看的人。手机端 App 早就做了首 6 位 + 末 4 位的掩码，两端口径一致。
+    """
+
+    def test_long_token_keeps_only_head_and_tail(self):
+        masked = gui._mask_token("rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN")
+        self.assertEqual(masked, "rd-cSl…ECr1")
+        self.assertNotIn("S4hDkTsknlTnMvg_fmTBg6", masked)
+
+    def test_short_or_empty_token_is_fully_hidden(self):
+        self.assertEqual(gui._mask_token("rd-short"), "…")
+        self.assertEqual(gui._mask_token(""), "")
+        self.assertEqual(gui._mask_token(None), "")
+
+    def test_status_line_no_longer_contains_the_raw_token(self):
+        import inspect
+
+        source = inspect.getsource(gui.MainWindow._refresh_model_status)
+        self.assertIn("_mask_token", source,
+                      "面板状态行必须经过掩码")
+        self.assertNotIn('令牌 {token}', source,
+                         "仍在用未掩码的 token 变量拼状态行")
+
+
 class CascadeToggleTests(unittest.TestCase):
     """级联（上游指向局域网内另一台 RelayDesk）必须能在 GUI 里配。
 

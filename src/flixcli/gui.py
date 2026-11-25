@@ -814,6 +814,14 @@ class TitleBar(QFrame):
         self._toggle_max()
 
 
+def _mask_token(token: str) -> str:
+    """首 6 位 + … + 末 4 位；太短就整体掩掉。和 Android 端口径一致。"""
+    text = str(token or "")
+    if len(text) <= 12:
+        return "…" if text else ""
+    return f"{text[:6]}…{text[-4:]}"
+
+
 class MainWindow(QMainWindow):
     HOT_MARGIN = 6
     SIDEBAR_WIDE = 320
@@ -2038,7 +2046,16 @@ class MainWindow(QMainWindow):
             state = "已开启但未运行（重启本机服务或再点一次开关）" if live else "已开启"
         else:
             state = "未开启"
-        self.model_status.setText(f"{state}｜{urls}｜令牌 {token}")
+        # 令牌不能明文挂在面板上：这个软件本身就是拿来共享屏幕的，
+        # 面板一旦出现在共享画面里，等于把网关凭据直接给了看的人。
+        # 手机端 App 早就做了同样的掩码，两边保持一致。
+        # 要完整值请用「复制手机配置」或「显示连接二维码」。
+        shown = (token if token.startswith("（")
+                 else _mask_token(token))
+        self.model_status.setText(f"{state}｜{urls}｜令牌 {shown}")
+        self.model_status.setToolTip(
+            "完整令牌请用「复制手机配置」或「显示连接二维码」获取；"
+            "面板只显示首尾，避免共享屏幕时泄露。")
         if running:
             self._fetch_model_stats(cfg["port"], cfg["token"])
 
