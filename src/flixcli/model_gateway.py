@@ -133,6 +133,9 @@ CONFIG_TEMPLATE = {
     # rejecting them.
     "upstream_concurrency": DEFAULT_UPSTREAM_CONCURRENCY,
     "queue_wait_s": DEFAULT_QUEUE_WAIT_S,
+    # 已知不通的中继路由默认不出现在模型列表里：手机/对端的模型选择器只该看到
+    # 现在真能用的。10 分钟窗口过后会重新出现并被探测一次，仍是死路再隐藏。
+    "hide_dead_relays": True,
     # Off by default: a reachable gateway that can be pointed anywhere is an
     # SSRF pivot for anyone holding the token.
     "allow_remote_upstream": False,
@@ -313,7 +316,7 @@ def catalog_matches(model: str, catalog: dict) -> bool:
 def model_hint(catalog: dict, limit: int = 8) -> str:
     """Comma-separated short names for an error message, direct routes first."""
     seen: list[str] = []
-    for model_id in _order_model_ids(list((catalog or {}).get("ids") or [])):
+    for model_id in visible_model_ids(catalog):
         short = _short_model(model_id)
         if short and short not in seen:
             seen.append(short)
@@ -644,6 +647,7 @@ def _merged(raw: dict | None) -> dict:
     except (TypeError, ValueError):
         queue_wait = DEFAULT_QUEUE_WAIT_S
     cfg["queue_wait_s"] = max(5, min(900, queue_wait))
+    cfg["hide_dead_relays"] = bool(cfg.get("hide_dead_relays", True))
     try:
         timeout_s = int(cfg["upstream_timeout_s"])
     except (TypeError, ValueError):
@@ -992,6 +996,21 @@ def _model_entry(model_id: str, display: str) -> dict:
             "created": MODEL_CREATED}
 
 
+def visible_model_ids(catalog: dict, hide_dead: bool = True) -> list[str]:
+    """要给客户端看的模型 id：排序后，可选地剔掉已知不通的中继路由。
+
+    一个栈里几条 LAN 中继全挂时，列表里 39 个有 28 个用不了——手机选择器里
+    全是坑。默认隐藏它们；如果隐藏后一个不剩（极端情况），就全部保留，
+    绝不返回空列表。
+    """
+    ids = list((catalog or {}).get("ids") or [])
+    ordered = _order_model_ids(ids)
+    if not hide_dead:
+        return ordered
+    alive = [m for m in ordered if not _route_dead_recently(m)]
+    return alive or ordered
+
+
 def _order_model_ids(model_ids: list[str]) -> list[str]:
     """Best-first ordering for a phone picker: local routes, then relays, dead last.
 
@@ -1029,7 +1048,7 @@ def _normalize_models_payload(payload: bytes) -> bytes:
         if not marked and not needs_oai:
             return payload
         by_id = {row["id"]: row for row in rows}
-        ordered = _order_model_ids([row["id"] for row in rows])
+        ordered = visible_model_ids(_parse_catalog({"data": rows}))
         out = dict(data)
         out["object"] = "list"
         out["data"] = [
@@ -1045,7 +1064,7 @@ def _normalize_models_payload(payload: bytes) -> bytes:
     catalog = _parse_catalog(data)
     if not catalog["ids"]:
         return payload
-    ordered = _order_model_ids(list(catalog["ids"]))
+    ordered = visible_model_ids(catalog)
     out = {
         "object": "list",
         "data": [_model_entry(model_id,
@@ -2555,7 +2574,7 @@ min-height:20px}
 def _model_options(catalog: dict) -> str:
     """Phone picker entries: reachable routes first, dead ones marked."""
     rows = []
-    for model_id in _order_model_ids(list(catalog.get("ids") or [])):
+    for model_id in visible_model_ids(catalog):
         display = _display_with_health(model_id, catalog)
         rows.append(
             f'<option value="{html.escape(model_id)}">'
@@ -2847,7 +2866,7 @@ def _catalog_for(cfg: dict) -> dict:
 
 def _rows_from_catalog(catalog: dict) -> list[dict]:
     rows = []
-    for model_id in catalog.get("ids") or []:
+    for model_id in visible_model_ids(catalog):
         rows.append({"id": model_id,
                      "short": _short_model(model_id),
                      "display": catalog.get("display", {}).get(model_id,

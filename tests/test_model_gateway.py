@@ -1178,14 +1178,35 @@ class ModelCatalogTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_models_display_marks_a_route_that_last_failed(self):
+    def test_models_hide_dead_routes_by_default(self):
+        """已知不通的路由默认不出现在列表里（手机选择器不该全是坑）。"""
         model_gateway._route_mark("ccs-claude-openai--glm-5.3", False)
         payload = model_gateway._normalize_models_payload(
             json.dumps(CATALOG).encode("utf-8"))
-        rows = {row["id"]: row["display_name"]
-                for row in json.loads(payload)["data"]}
-        self.assertIn("当前不通", rows["ccs-claude-openai--glm-5.3"])
-        self.assertNotIn("当前不通", rows["ccs-claude-openai--kimi-k2.7-code"])
+        ids = [row["id"] for row in json.loads(payload)["data"]]
+        self.assertNotIn("ccs-claude-openai--glm-5.3", ids)
+        self.assertIn("ccs-claude-openai--kimi-k2.7-code", ids)
+
+    def test_hide_can_be_disabled_so_dead_routes_stay_marked(self):
+        """关掉隐藏后仍要能看到并标注「当前不通」，便于诊断。"""
+        model_gateway._route_mark("ccs-claude-openai--glm-5.3", False)
+        catalog = model_gateway._parse_catalog(CATALOG)
+        ids = model_gateway.visible_model_ids(catalog, hide_dead=False)
+        self.assertIn("ccs-claude-openai--glm-5.3", ids)
+        self.assertEqual(
+            model_gateway._display_with_health("ccs-claude-openai--glm-5.3",
+                                              catalog),
+            "glm-5.3（jlc-cn）（当前不通）")
+
+    def test_never_returns_an_empty_list_even_if_everything_is_dead(self):
+        catalog = model_gateway._parse_catalog({"data": [
+            {"id": "ccs-claude-openai--glm-5.3"},
+            {"id": "ccs-claude-openai--kimi-k2.7-code"},
+        ]})
+        for model_id in list(catalog["ids"]):
+            model_gateway._route_mark(model_id, False)
+        ids = model_gateway.visible_model_ids(catalog)
+        self.assertEqual(len(ids), 2, "全死时也不能返回空列表")
 
     def test_models_list_puts_healthy_direct_routes_first(self):
         """A phone preselects the first entry; the relay that hangs must not
@@ -1194,13 +1215,18 @@ class ModelCatalogTests(unittest.TestCase):
         direct = "ccs-claude-openai--glm-5.3"
         dead = "ccs-claude-dead--kimi-k2.7-code"
         model_gateway._route_mark(dead, False)
-        payload = model_gateway._normalize_models_payload(json.dumps(
-            {"data": [{"id": relay, "display_name": "relay"},
-                      {"id": dead, "display_name": "dead"},
-                      {"id": direct, "display_name": "direct"}]}).encode())
-        ids = [row["id"] for row in json.loads(payload)["data"]]
+        catalog = model_gateway._parse_catalog({"data": [
+            {"id": relay, "display_name": "relay"},
+            {"id": dead, "display_name": "dead"},
+            {"id": direct, "display_name": "direct"}]})
+        # 默认：死的直接隐藏，直连排第一
+        ids = model_gateway.visible_model_ids(catalog)
         self.assertEqual(ids[0], direct)
-        self.assertEqual(ids[-1], dead)
+        self.assertNotIn(dead, ids)
+        # 关掉隐藏：死的排最后，仍不抢第一位
+        ids_all = model_gateway.visible_model_ids(catalog, hide_dead=False)
+        self.assertEqual(ids_all[0], direct)
+        self.assertEqual(ids_all[-1], dead)
         # Same order the page picker uses.
         self.assertLess(model_gateway._model_options(
             model_gateway._parse_catalog({"data": [
