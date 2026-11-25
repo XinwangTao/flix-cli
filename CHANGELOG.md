@@ -3,11 +3,11 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
 可执行产物见 [Releases](https://github.com/XinwangTao/flix-cli/releases)。
 
-## [未发布]
+## [2.6.6] - 2026-11-26
 
 ### 新增
 - **模型列表自动收敛**：某个 LAN 中继前缀不通时，它名下的模型默认不出现在
-  /v1/models、手机下拉与 lix models list（hide_dead_relays，默认开）。
+  /v1/models、手机下拉与 flix models list（hide_dead_relays，默认开）。
   网关每 90 秒复探一次，恢复后模型立刻回到列表；全死时退回完整列表，绝不返回空。
   本机实测：39 个模型里 28 个属于 4 条已死中继，列表自动收敛为 **11 个**并保持稳定。
   隐藏窗口用 10 分钟、选择用的退避仍是 60 秒——两者混用会让列表在 11/39 之间跳变。
@@ -15,7 +15,7 @@
   —— cc-switch 自己只接受约 **5 路并发**（超出回 `429 Concurrency queue full,
   Limit: 5 concurrent requests, queue: 15`），还会吐 HTML 504。现在网关用信号量把
   同时在途的上游调用压到 cc-switch 能接受的程度（默认 5，0=不限），其余请求在本地
-  排队（`queue_wait_s`，默认 120s），只有排队超时才回 429 + `Retry-After`。
+  排队（`queue_wait_s`，默认 60s，与上游 60s 首包墙对齐），只有排队超时才回 429 + `Retry-After`。
   效果：16 路并发从 14/16 提升到 15/16，剩下的失败是上游 provider 自己超时（HTML 504）。
 - **级联中继 `upstream_token`**：一台没有 VPN / 没有 cc-switch 的机器，可以把网关上游
   指向局域网另一台 RelayDesk 网关，由它用它的 VPN 转发——本机完全不碰外网。
