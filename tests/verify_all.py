@@ -69,6 +69,8 @@ def main() -> int:
     step("缺失 import 自检", ["scripts/check_missing_imports.py"], env_local)
     step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)
     step("配置文件语法自检", ["scripts/check_config_syntax.py"], env_local)
+    # 元检查：给每个检查器注入已知错误，确认它真的会失败（恒绿的网比没有更糟）
+    step("检查器有效性", ["scripts/check_checkers.py"], env_local)
     step("exe 与源码新鲜度", ["scripts/check_dist_fresh.py"], env_local)
     step("APK 与 Kotlin 新鲜度", ["scripts/check_apk_fresh.py"], env_local)
     step("模型验收（本机 16 项）", ["tests/acceptance_lan_models.py"], env_local)
