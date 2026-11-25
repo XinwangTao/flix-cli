@@ -1132,5 +1132,323 @@ class ModelCatalogTests(unittest.TestCase):
         asyncio.run(run())
 
 
+ANTHROPIC_REPLY = {
+    "id": "msg_test_1", "type": "message", "role": "assistant",
+    "model": "glm-5.3",
+    "content": [{"type": "thinking", "thinking": "let me think"},
+                {"type": "text", "text": "OK"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 11, "output_tokens": 7},
+}
+
+
+def _openai_upstream(seen: list[dict], *, stream: bool = False,
+                     status: int = 200, error_body: dict | None = None):
+    """cc-switch stand-in: Anthropic route + catalog."""
+    async def models(request):
+        return web.json_response(CATALOG)
+
+    async def messages(request):
+        seen.append({"headers": dict(request.headers),
+                     "body": json.loads(await request.read() or b"{}")})
+        if error_body is not None:
+            return web.json_response(error_body, status=status)
+        if not stream:
+            return web.json_response(ANTHROPIC_REPLY)
+        resp = web.StreamResponse(headers={"Content-Type":
+                                           "text/event-stream"})
+        await resp.prepare(request)
+        events = [
+            {"type": "message_start",
+             "message": {"id": "msg_s", "model": "glm-5.3",
+                         "usage": {"input_tokens": 3, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "thinking", "thinking": ""}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "hm"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1,
+             "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "text_delta", "text": "hel"}},
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "text_delta", "text": "lo"}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "message_delta",
+             "delta": {"stop_reason": "end_turn"},
+             "usage": {"input_tokens": 3, "output_tokens": 2}},
+            {"type": "message_stop"},
+        ]
+        for event in events:
+            await resp.write(b"event: " + event["type"].encode() +
+                             b"\ndata: " +
+                             json.dumps(event).encode() + b"\n\n")
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)
+    app.router.add_post("/v1/messages", messages)
+    return app
+
+
+class OpenAICompatTests(unittest.TestCase):
+    """Phone clients that only speak OpenAI must work through the same gateway."""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def test_request_translation_keeps_system_images_and_params(self):
+        payload = {
+            "model": "glm-5.3",
+            "max_tokens": 64,
+            "temperature": 0.3,
+            "stop": "END",
+            "messages": [
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ]},
+                {"role": "assistant", "content": "a picture"},
+                {"role": "user", "content": "thanks"},
+            ],
+        }
+        body = model_gateway.oai_request_to_anthropic(
+            payload, "ccs-claude-openai--glm-5.3")
+        self.assertEqual(body["model"], "ccs-claude-openai--glm-5.3")
+        self.assertEqual(body["system"], "be terse")
+        self.assertEqual(body["max_tokens"], 64)
+        self.assertEqual(body["stop_sequences"], ["END"])
+        user = body["messages"][0]
+        self.assertEqual(user["content"][0], {"type": "text",
+                                              "text": "what is this"})
+        self.assertEqual(user["content"][1]["source"]["media_type"],
+                         "image/png")
+        self.assertEqual([m["role"] for m in body["messages"]],
+                         ["user", "assistant", "user"])
+
+    def test_unsupported_role_is_rejected_with_openai_error(self):
+        with self.assertRaises(ValueError):
+            model_gateway.oai_request_to_anthropic(
+                {"messages": [{"role": "tool", "content": "x"}]}, "m")
+        with self.assertRaises(ValueError):
+            model_gateway.oai_request_to_anthropic(
+                {"messages": [{"role": "system", "content": "only"}]}, "m")
+
+    def test_chat_completions_returns_openai_shape(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3", "max_tokens": 32,
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"authorization": f"Bearer {cfg['token']}"})
+                        self.assertEqual(resp.status, 200)
+                        body = await resp.json()
+                        self.assertEqual(body["object"], "chat.completion")
+                        self.assertEqual(
+                            body["choices"][0]["message"]["content"], "OK")
+                        self.assertEqual(
+                            body["choices"][0]["finish_reason"], "stop")
+                        self.assertEqual(body["usage"]["prompt_tokens"], 11)
+                        self.assertEqual(body["usage"]["completion_tokens"], 7)
+                        self.assertEqual(body["usage"]["total_tokens"], 18)
+                        # Reasoning blocks reach OpenAI clients as
+                        # reasoning_content instead of being dropped.
+                        self.assertEqual(
+                            body["choices"][0]["message"]["reasoning_content"],
+                            "let me think")
+                        self.assertEqual(
+                            resp.headers.get("x-relaydesk-route"),
+                            "ccs-claude-openai--glm-5.3")
+                        # Upstream still speaks Anthropic, with the resolved id.
+                        sent = seen[-1]
+                        self.assertEqual(sent["body"]["model"],
+                                         "ccs-claude-openai--glm-5.3")
+                        self.assertEqual(sent["headers"].get(
+                            "anthropic-version"), "2023-06-01")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_chat_completions_streams_openai_chunks(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen, stream=True))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3", "stream": True,
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn("text/event-stream",
+                                      resp.headers.get("content-type", ""))
+                        text = await resp.text()
+                        self.assertIn("chat.completion.chunk", text)
+                        self.assertIn('"content": "hel"', text)
+                        self.assertIn('"content": "lo"', text)
+                        self.assertIn('"reasoning_content": "hm"', text)
+                        self.assertIn("[DONE]", text)
+                        self.assertEqual(seen[-1]["body"].get("stream"), True)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_chat_completions_maps_upstream_error(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                error = {"type": "error",
+                         "error": {"type": "rate_limit_error",
+                                   "message": "slow down"}}
+                upstream = TestServer(_openai_upstream(
+                    [], status=429, error_body=error))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 429)
+                        body = await resp.json()
+                        self.assertEqual(body["error"]["message"], "slow down")
+                        self.assertEqual(body["error"]["type"],
+                                         "rate_limit_error")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_empty_answer_falls_back_to_the_reasoning_text(self):
+        data = {"content": [{"type": "thinking",
+                             "thinking": "only reasoning here"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 5, "output_tokens": 9}}
+        out = model_gateway.anthropic_to_oai_response(data, "m")
+        message = out["choices"][0]["message"]
+        self.assertEqual(message["content"], "only reasoning here")
+        self.assertEqual(message["reasoning_content"], "only reasoning here")
+        self.assertEqual(out["choices"][0]["finish_reason"], "length")
+
+    def test_models_list_carries_both_client_shapes(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                upstream = TestServer(_openai_upstream([]))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        body = await (await client.get(
+                            "/v1/models",
+                            headers={"x-api-key": cfg["token"]})).json()
+                        self.assertEqual(body["object"], "list")
+                        row = body["data"][0]
+                        self.assertEqual(row["object"], "model")
+                        self.assertEqual(row["type"], "model")
+                        self.assertEqual(row["owned_by"], "cc-switch")
+                        self.assertIn("display_name", row)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
+class AuthThrottleTests(unittest.TestCase):
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def test_repeated_bad_tokens_lock_the_source_out(self):
+        stats = model_gateway._new_stats()
+        for _ in range(model_gateway.AUTH_FAIL_LIMIT):
+            model_gateway._auth_note_fail(stats, "192.168.1.9")
+        self.assertGreater(
+            model_gateway._auth_block_remaining(stats, "192.168.1.9"), 0)
+        # A different phone is not collateral damage.
+        self.assertEqual(
+            model_gateway._auth_block_remaining(stats, "192.168.1.10"), 0)
+        model_gateway._auth_clear(stats, "192.168.1.9")
+        self.assertEqual(
+            model_gateway._auth_block_remaining(stats, "192.168.1.9"), 0)
+
+    def test_gateway_answers_429_after_bad_token_flood(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        for _ in range(model_gateway.AUTH_FAIL_LIMIT):
+                            bad = await client.post(
+                                "/v1/messages", json={},
+                                headers={"x-api-key": "wrong"})
+                            self.assertEqual(bad.status, 401)
+                        blocked = await client.post(
+                            "/v1/chat/completions", json={"model": "x"},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(blocked.status, 429)
+                        self.assertEqual(
+                            blocked.headers.get("retry-after"),
+                            str(model_gateway.AUTH_BLOCK_SECONDS))
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

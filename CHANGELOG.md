@@ -5,6 +5,20 @@
 
 ## [未发布]
 
+### 新增
+- **模型共享网关支持 OpenAI 协议**（`POST /v1/chat/completions`）：手机端大多数
+  LLM 客户端只支持 OpenAI，而上游 cc-switch 只有 Anthropic 路由，网关现在做双向
+  翻译——`messages`（system/developer→顶层 system、文本与 `image_url` part、
+  data URL 与 http 图片）、`max_tokens`/`temperature`/`top_p`/`stop`/`stream`/
+  `stream_options.include_usage`；非流式按 `chat.completion` 返回，流式按
+  `chat.completion.chunk` + `[DONE]` 返回。推理模型的 thinking 放
+  `reasoning_content`，正文为空时退化为 `content`（手机端不会白屏）。
+  `GET /v1/models` 同时带 Anthropic 与 OpenAI 两套字段，两种客户端都能读。
+  不提供工具调用：`role=tool` 回 400，`tools` 忽略。
+- **错令牌按来源限流**：同一来源 60s 内 10 次 401 后锁 30s（429 + `Retry-After`），
+  按 `request.remote` 分开计数，一个在猜令牌的邻居不影响正常手机；成功鉴权即清零。
+- 自检页新增协议切换（Anthropic / OpenAI）与流式开关，两种协议都能在手机上直接跑通。
+
 ### 修复
 - **模型共享网关手机侧四处硬伤**（2026-11-25 手机实测，网关 :18993）：
   - **`/v1/models` 拿不到 Claude 目录**：cc-switch 按 `anthropic-version` 头分派协议，

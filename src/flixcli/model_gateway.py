@@ -90,6 +90,23 @@ CORS_HEADERS = {
     "Access-Control-Max-Age": "86400",
 }
 
+# A wrong token is the one unauthenticated path left, so a LAN neighbour
+# guessing it must not be free to hammer the gateway. Per-source window,
+# not a global lockout: one noisy host must not lock out the real phone.
+AUTH_FAIL_LIMIT = 10
+AUTH_FAIL_WINDOW = 60.0
+AUTH_BLOCK_SECONDS = 30
+
+# Anthropic stop_reason -> OpenAI finish_reason.
+FINISH_REASONS = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "pause_turn": "stop",
+    "refusal": "content_filter",
+}
+
 CONFIG_TEMPLATE = {
     "enabled": False,
     "port": DEFAULT_PORT,
@@ -595,11 +612,55 @@ def _new_stats() -> dict:
     return {"requests": 0, "ok": 0, "rejected": 0, "failed": 0,
             "aborted": 0, "too_large": 0, "active": 0, "last": 0,
             "started": int(time.time()), "recent": [],
-            "recent_requests": [], "upstream_ok": None, "last_error": ""}
+            "recent_requests": [], "upstream_ok": None, "last_error": "",
+            "auth_fails": {}}
+
+
+def _auth_block_remaining(stats: dict, remote: str) -> int:
+    """Seconds a source is locked out after too many bad tokens (0 = allowed)."""
+    now = time.monotonic()
+    hits = stats.setdefault("auth_fails", {})
+    stamps = [t for t in hits.get(remote or "?", [])
+              if now - t < AUTH_FAIL_WINDOW]
+    hits[remote or "?"] = stamps
+    if len(stamps) >= AUTH_FAIL_LIMIT:
+        return AUTH_BLOCK_SECONDS
+    return 0
+
+
+def _auth_note_fail(stats: dict, remote: str) -> None:
+    hits = stats.setdefault("auth_fails", {})
+    now = time.monotonic()
+    stamps = [t for t in hits.get(remote or "?", [])
+              if now - t < AUTH_FAIL_WINDOW]
+    stamps.append(now)
+    hits[remote or "?"] = stamps
+    if len(hits) > 64:  # a scan would otherwise grow this dict forever
+        for key in list(hits)[:-32]:
+            hits.pop(key, None)
+
+
+def _auth_clear(stats: dict, remote: str) -> None:
+    (stats.get("auth_fails") or {}).pop(remote or "?", None)
+
+
+MODEL_CREATED = 1767225600  # 2026-01-01T00:00:00Z, stable "created" for pickers
+
+
+def _model_entry(model_id: str, display: str) -> dict:
+    """One model row that satisfies both client families.
+
+    Anthropic clients read ``type``/``display_name``; OpenAI clients read
+    ``object``/``owned_by``/``created``. Unknown extra fields are ignored by
+    both, so one list serves a phone app of either protocol.
+    """
+    return {"type": "model", "object": "model", "id": model_id,
+            "display_name": display, "owned_by": "cc-switch",
+            "created": MODEL_CREATED}
 
 
 def _normalize_models_payload(payload: bytes) -> bytes:
-    """Guarantee the Anthropic catalog shape a phone picker can read.
+    """Guarantee the catalog shape a phone picker can read.
 
     cc-switch answers ``{"data": [...]}`` when the request carried
     ``anthropic-version`` (the gateway always sends it) but ``{"models":
@@ -613,22 +674,29 @@ def _normalize_models_payload(payload: bytes) -> bytes:
     rows = data.get("data") if isinstance(data, dict) else None
     if isinstance(rows, list) and rows and all(
             isinstance(row, dict) and row.get("id") for row in rows):
-        if not any(_route_state(row["id"]) is False for row in rows):
+        marked = any(_route_state(row["id"]) is False for row in rows)
+        # OpenAI-only clients need two keys Anthropic omits; add them without
+        # touching the rest of the upstream payload.
+        needs_oai = not all("object" in row for row in rows)
+        if not marked and not needs_oai:
             return payload
-        # Same payload, with the dead routes marked in their display name.
         out = dict(data)
+        out["object"] = "list"
         out["data"] = [
-            {**row, "display_name": _display_with_health(
-                row["id"], None, row.get("display_name") or row["id"])}
+            {**row,
+             "object": row.get("object", "model"),
+             "owned_by": row.get("owned_by", "cc-switch"),
+             "display_name": _display_with_health(
+                 row["id"], None, row.get("display_name") or row["id"])}
             for row in rows]
         return json.dumps(out, ensure_ascii=False).encode("utf-8")
     catalog = _parse_catalog(data)
     if not catalog["ids"]:
         return payload
     out = {
-        "data": [{"type": "model", "id": model_id,
-                  "display_name": _display_with_health(model_id, catalog),
-                  "created_at": "2025-01-01T00:00:00Z"}
+        "object": "list",
+        "data": [_model_entry(model_id,
+                              _display_with_health(model_id, catalog))
                  for model_id in catalog["ids"]],
         "first_id": catalog["ids"][0],
         "last_id": catalog["ids"][-1],
@@ -681,12 +749,22 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         return _error(status, kind, message, headers)
 
     try:
+        blocked = _auth_block_remaining(stats, request.remote or "")
+        if blocked:
+            stats["rejected"] += 1
+            _note_reject(stats, "429 auth-flood", request.remote)
+            return fail(429, "rate_limit_error",
+                        f"too many invalid tokens from this address; "
+                        f"retry in {blocked}s",
+                        headers={"Retry-After": str(blocked)})
         if not _authorized(request, cfg["token"]):
             stats["rejected"] += 1
+            _auth_note_fail(stats, request.remote or "")
             _note_reject(stats, "401 token", request.remote)
             return fail(401, "authentication_error",
                         "invalid gateway token; set x-api-key to the token "
                         "shown in RelayDesk settings")
+        _auth_clear(stats, request.remote or "")
         # 0 = no cap: never answer 429. Only an explicitly configured positive
         # limit is enforced, and it is read before the body so a flood cannot
         # each grab a 32 MB buffer.
@@ -881,12 +959,12 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                     if cached and cached.get("ids"):
                         ids = cached["ids"]
                         body_out = json.dumps({
-                            "data": [{"type": "model", "id": model_id,
-                                      "display_name": cached.get(
-                                          "display", {}).get(model_id,
-                                                             model_id),
-                                      "created_at": "2025-01-01T00:00:00Z"}
-                                     for model_id in ids],
+                            "object": "list",
+                            "data": [
+                                _model_entry(model_id,
+                                             _display_with_health(model_id,
+                                                                  cached))
+                                for model_id in ids],
                             "first_id": ids[0], "last_id": ids[-1],
                             "has_more": False,
                         }, ensure_ascii=False).encode("utf-8")
@@ -911,6 +989,482 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         return fail(last_status if last_status >= 500 else 502, "api_error",
                     f"no route could serve {entry['model']} "
                     f"(last upstream HTTP {last_status})")
+    finally:
+        entry["ms"] = int((time.monotonic() - started) * 1000)
+        _note_request(stats, entry)
+        if reserved:
+            stats["active"] -= 1
+
+
+# -- OpenAI-compatible front door -------------------------------------------
+# Most phone LLM clients only speak the OpenAI protocol while cc-switch only
+# exposes Anthropic Messages. The gateway translates both ways, so model
+# mapping, routing and billing still happen in exactly one place.
+
+def _oai_error(status: int, message: str,
+               kind: str = "invalid_request_error",
+               code: str | None = None,
+               headers: dict | None = None) -> web.Response:
+    merged = dict(CORS_HEADERS)
+    if headers:
+        merged.update(headers)
+    return web.json_response(
+        {"error": {"message": message, "type": kind, "code": code or kind}},
+        status=status, headers=merged)
+
+
+def _oai_blocks(content) -> list[dict]:
+    """OpenAI message content (string or typed parts) -> Anthropic blocks."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    blocks: list[dict] = []
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype in ("text", "input_text"):
+                blocks.append({"type": "text",
+                               "text": str(part.get("text") or "")})
+            elif ptype == "image_url":
+                url = str((part.get("image_url") or {}).get("url") or "")
+                if url.startswith("data:"):
+                    header, _, data = url.partition(",")
+                    media = header[5:].split(";")[0] or "image/png"
+                    blocks.append({"type": "image",
+                                   "source": {"type": "base64",
+                                              "media_type": media,
+                                              "data": data}})
+                elif url:
+                    blocks.append({"type": "image",
+                                   "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def oai_request_to_anthropic(payload: dict, model: str) -> dict:
+    """Translate a chat-completions request; raises ValueError when unusable."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages 不能为空")
+    system_parts: list[str] = []
+    converted: list[dict] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("messages 里有非法元素")
+        role = message.get("role")
+        if role in ("system", "developer"):
+            content = message.get("content")
+            if isinstance(content, str):
+                system_parts.append(content)
+            else:
+                for block in _oai_blocks(content):
+                    if block["type"] == "text":
+                        system_parts.append(block["text"])
+            continue
+        if role not in ("user", "assistant"):
+            raise ValueError(f"暂不支持 role={role}（本网关只做对话，不做工具调用）")
+        blocks = _oai_blocks(message.get("content"))
+        if role == "assistant":
+            # Keep a visible trace of tool calls instead of dropping them: the
+            # next user turn usually refers to them.
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict):
+                    fn = call.get("function") or {}
+                    blocks.append({"type": "text",
+                                   "text": f"[tool_call {fn.get('name', '')} "
+                                           f"{fn.get('arguments', '')}]"})
+        if blocks:
+            converted.append({"role": role, "content": blocks})
+    if not converted:
+        raise ValueError("messages 里没有可发送的用户内容")
+    try:
+        max_tokens = int(payload.get("max_tokens")
+                         or payload.get("max_completion_tokens") or 4096)
+    except (TypeError, ValueError):
+        max_tokens = 4096
+    body = {"model": model, "messages": converted,
+            "max_tokens": max(1, min(64000, max_tokens))}
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+    for key in ("temperature", "top_p"):
+        if isinstance(payload.get(key), (int, float)):
+            body[key] = payload[key]
+    stop = payload.get("stop")
+    if isinstance(stop, str) and stop:
+        body["stop_sequences"] = [stop]
+    elif isinstance(stop, list) and stop:
+        body["stop_sequences"] = [str(item) for item in stop][:4]
+    if payload.get("stream"):
+        body["stream"] = True
+    return body
+
+
+def oai_usage(usage: dict | None) -> dict:
+    usage = usage or {}
+    prompt = int(usage.get("input_tokens") or 0)
+    completion = int(usage.get("output_tokens") or 0)
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
+
+
+def _split_anthropic_content(data: dict) -> tuple[str, str]:
+    """(answer text, reasoning text) out of an Anthropic content list.
+
+    Reasoning models answer with ``thinking`` blocks first; OpenAI clients
+    expect the answer in ``content`` and show nothing otherwise, so reasoning
+    is exposed in the de-facto ``reasoning_content`` field instead of being
+    dropped.
+    """
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    for block in data.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            text_parts.append(str(block.get("text") or ""))
+        elif block.get("type") == "thinking":
+            thinking_parts.append(str(block.get("thinking") or ""))
+    return "".join(text_parts), "".join(thinking_parts)
+
+
+def anthropic_to_oai_response(data: dict, model: str) -> dict:
+    text, reasoning = _split_anthropic_content(data)
+    finish = FINISH_REASONS.get(str(data.get("stop_reason") or "end_turn"),
+                                "stop")
+    # Some reasoning models spend a small max_tokens entirely on thinking; a
+    # phone client that cannot render reasoning_content would show a blank
+    # answer. Fall back to the reasoning text so there is always something to
+    # read (a client that understands reasoning_content still gets it).
+    message: dict = {"role": "assistant", "content": text or reasoning}
+    if reasoning:
+        message["reasoning_content"] = reasoning
+    return {"id": data.get("id") or f"chatcmpl-{secrets.token_hex(8)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish}],
+            "usage": oai_usage(data.get("usage"))}
+
+
+def oai_error_from_upstream(payload: bytes) -> tuple[str, str]:
+    """(message, type) out of an Anthropic error body, for OpenAI clients."""
+    try:
+        data = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return payload.decode("utf-8", "replace")[:300], "api_error"
+    error = data.get("error") if isinstance(data, dict) else None
+    if isinstance(error, dict):
+        return (str(error.get("message") or ""),
+                str(error.get("type") or "api_error"))
+    return str(data)[:300], "api_error"
+
+
+def _oai_chunk(chunk_id: str, model: str, created: int,
+               delta: dict | None = None, finish: str | None = None,
+               usage: dict | None = None) -> dict:
+    body = {"id": chunk_id, "object": "chat.completion.chunk",
+            "created": created, "model": model,
+            "choices": [] if usage else [{"index": 0,
+                                          "delta": delta or {},
+                                          "finish_reason": finish}]}
+    if usage:
+        body["usage"] = usage
+    return body
+
+
+async def _sse_payloads(upstream):
+    """Yield decoded JSON payloads out of an Anthropic SSE response."""
+    buffer = b""
+    async for chunk in upstream.content.iter_any():
+        buffer = (buffer + chunk).replace(b"\r\n", b"\n")
+        while b"\n\n" in buffer:
+            raw, buffer = buffer.split(b"\n\n", 1)
+            for line in raw.split(b"\n"):
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload:
+                    continue
+                try:
+                    yield json.loads(payload)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+
+
+async def _oai_prepare(request: web.Request, target: str) -> web.StreamResponse:
+    resp = web.StreamResponse(headers={
+        **CORS_HEADERS,
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "x-relaydesk-route": target,
+    })
+    await resp.prepare(request)
+    return resp
+
+
+async def _oai_write(resp: web.StreamResponse, obj: dict) -> None:
+    await resp.write(b"data: " + json.dumps(obj, ensure_ascii=False)
+                     .encode("utf-8") + b"\n\n")
+
+
+async def _pipe_oai_stream(request: web.Request, upstream, target: str,
+                           requested: str, stats: dict, entry: dict,
+                           include_usage: bool = False) -> web.StreamResponse:
+    """Anthropic SSE -> OpenAI chat.completion.chunk events."""
+    resp = await _oai_prepare(request, target)
+    chunk_id = f"chatcmpl-{secrets.token_hex(8)}"
+    created = int(time.time())
+    model = requested
+    usage: dict | None = None
+    finish: str | None = None
+    started = False
+    try:
+        async for event in _sse_payloads(upstream):
+            etype = event.get("type")
+            if etype == "message_start":
+                message = event.get("message") or {}
+                model = message.get("model") or model
+                usage = message.get("usage") or usage
+                if not started:
+                    started = True
+                    await _oai_write(resp, _oai_chunk(
+                        chunk_id, model, created, {"role": "assistant"}))
+            elif etype == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    await _oai_write(resp, _oai_chunk(
+                        chunk_id, model, created,
+                        {"content": delta["text"]}))
+                elif (delta.get("type") == "thinking_delta"
+                      and delta.get("thinking")):
+                    # Reasoning models emit thinking first; keep it visible to
+                    # clients that render reasoning_content, and do not let it
+                    # starve the answer content.
+                    await _oai_write(resp, _oai_chunk(
+                        chunk_id, model, created,
+                        {"reasoning_content": delta["thinking"]}))
+            elif etype == "message_delta":
+                stop = (event.get("delta") or {}).get("stop_reason")
+                finish = FINISH_REASONS.get(str(stop or "end_turn"), "stop")
+                usage = event.get("usage") or usage
+            elif etype == "message_stop":
+                break
+        await _oai_write(resp, _oai_chunk(chunk_id, model, created, {},
+                                          finish or "stop"))
+        if include_usage and usage:
+            await _oai_write(resp, _oai_chunk(chunk_id, model, created,
+                                              usage=oai_usage(usage)))
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        stats["ok"] += 1
+    except (ConnectionResetError, BrokenPipeError, aiohttp.ClientError):
+        stats["aborted"] += 1
+        with contextlib.suppress(Exception):
+            await resp.write_eof()
+    entry["status"] = 200
+    return resp
+
+
+async def _oai_one_shot_stream(request: web.Request, data: dict,
+                               target: str, requested: str,
+                               stats: dict, entry: dict,
+                               include_usage: bool) -> web.StreamResponse:
+    """Upstream answered JSON to a stream request: replay it as one chunk."""
+    resp = await _oai_prepare(request, target)
+    chunk_id = f"chatcmpl-{secrets.token_hex(8)}"
+    created = int(time.time())
+    payload = anthropic_to_oai_response(data, data.get("model") or requested)
+    await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created,
+                                      {"role": "assistant"}))
+    reasoning = (payload["choices"][0]["message"].get("reasoning_content")
+                 or "")
+    if reasoning:
+        await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created,
+                                          {"reasoning_content": reasoning}))
+    text = payload["choices"][0]["message"]["content"]
+    if text:
+        await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created,
+                                          {"content": text}))
+    await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created, {},
+                                      payload["choices"][0]["finish_reason"]))
+    if include_usage and payload.get("usage"):
+        await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created,
+                                          usage=payload["usage"]))
+    await resp.write(b"data: [DONE]\n\n")
+    await resp.write_eof()
+    stats["ok"] += 1
+    entry["status"] = 200
+    return resp
+
+
+async def _openai_chat(request: web.Request) -> web.StreamResponse:
+    """POST /v1/chat/completions, translated onto cc-switch's Anthropic route."""
+    cfg = request.app[CFG]
+    stats = request.app[STATS]
+    started = time.monotonic()
+    entry = {"t": int(time.time()), "path": request.path, "model": "",
+             "to": "", "remote": request.remote or "", "stream": False,
+             "status": 0, "ms": 0, "protocol": "openai"}
+    reserved = False
+
+    def fail(status: int, message: str, kind: str = "invalid_request_error",
+             code: str | None = None,
+             headers: dict | None = None) -> web.Response:
+        entry["status"] = status
+        entry["error"] = kind
+        return _oai_error(status, message, kind, code, headers)
+
+    try:
+        blocked = _auth_block_remaining(stats, request.remote or "")
+        if blocked:
+            stats["rejected"] += 1
+            _note_reject(stats, "429 auth-flood", request.remote)
+            return fail(429, f"too many invalid tokens from this address; "
+                             f"retry in {blocked}s", "rate_limit_error",
+                        headers={"Retry-After": str(blocked)})
+        if not _authorized(request, cfg["token"]):
+            stats["rejected"] += 1
+            _auth_note_fail(stats, request.remote or "")
+            _note_reject(stats, "401 token", request.remote)
+            return fail(401, "invalid gateway token", "authentication_error")
+        _auth_clear(stats, request.remote or "")
+        limit = int(cfg.get("max_concurrent") or 0)
+        if limit > 0 and stats["active"] >= limit:
+            stats["rejected"] += 1
+            _note_reject(stats, "429 busy", request.remote)
+            return fail(429, "gateway busy; retry shortly", "rate_limit_error")
+        stats["active"] += 1
+        reserved = True
+        try:
+            body = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT)
+        except asyncio.TimeoutError:
+            stats["failed"] += 1
+            return fail(408, "request body read timed out", "api_error")
+        try:
+            payload = json.loads(body) if body else None
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        if not isinstance(payload, dict):
+            stats["failed"] += 1
+            return fail(400, "body 必须是 JSON 对象")
+        requested = str(payload.get("model") or "").strip()
+        if not requested:
+            stats["failed"] += 1
+            return fail(400, "缺少 model")
+        entry["model"] = requested
+        wants_stream = bool(payload.get("stream"))
+        entry["stream"] = wants_stream
+        include_usage = bool((payload.get("stream_options") or {})
+                             .get("include_usage"))
+        headers = {"content-type": "application/json",
+                   "anthropic-version": DEFAULT_ANTHROPIC_VERSION}
+        if request.headers.get("anthropic-beta"):
+            headers["anthropic-beta"] = request.headers["anthropic-beta"]
+        stats["requests"] += 1
+        stats["last"] = int(time.time())
+        catalog = await catalog_async(cfg, request.app[SESSION])
+        targets = (resolve_candidates(requested, catalog)
+                   or [requested])[:MAX_ROUTE_ATTEMPTS]
+        timeout_s = float(cfg.get("upstream_timeout_s")
+                          or DEFAULT_UPSTREAM_TIMEOUT_S)
+        deadline = time.monotonic() + timeout_s
+        last_status = 0
+        last_message = ""
+        for attempt, target in enumerate(targets):
+            remaining = deadline - time.monotonic()
+            if attempt and remaining <= 1.0:
+                break
+            entry["to"] = target
+            entry["attempts"] = attempt + 1
+            try:
+                anth_body = oai_request_to_anthropic(payload, target)
+            except ValueError as exc:
+                stats["failed"] += 1
+                return fail(400, str(exc))
+            if wants_stream:
+                call_timeout = aiohttp.ClientTimeout(
+                    total=None, connect=min(10.0, max(1.0, remaining)),
+                    sock_read=timeout_s)
+            else:
+                call_timeout = aiohttp.ClientTimeout(
+                    total=max(1.0, remaining),
+                    connect=min(10.0, max(1.0, remaining)),
+                    sock_read=max(1.0, remaining))
+            try:
+                async with request.app[SESSION].post(
+                        cfg["upstream"] + "/v1/messages",
+                        json=anth_body, headers=headers,
+                        timeout=call_timeout) as upstream:
+                    stats["upstream_ok"] = True
+                    ctype = upstream.headers.get("content-type",
+                                                 "application/json")
+                    if upstream.status >= 400:
+                        err_payload = await upstream.read()
+                        last_message, _kind = oai_error_from_upstream(
+                            err_payload)
+                        last_status = upstream.status
+                        _route_mark(target, upstream.status < 500)
+                        if upstream.status >= 500 and attempt + 1 < len(targets):
+                            stats["last_error"] = (f"route {target} HTTP "
+                                                   f"{upstream.status}; retrying")
+                            continue
+                        stats["failed"] += 1
+                        stats["last_error"] = (f"upstream HTTP {upstream.status}"
+                                               f" on {request.path}")
+                        kind = {401: "authentication_error",
+                                429: "rate_limit_error"}.get(upstream.status,
+                                                             "api_error")
+                        return fail(upstream.status,
+                                    last_message or "upstream error", kind,
+                                    str(upstream.status))
+                    _route_mark(target, True)
+                    stats["last_error"] = ""
+                    if wants_stream and "text/event-stream" in ctype:
+                        return await _pipe_oai_stream(
+                            request, upstream, target, requested, stats, entry,
+                            include_usage)
+                    data = await upstream.json(content_type=None)
+                    if not isinstance(data, dict):
+                        data = {}
+                    if wants_stream:
+                        return await _oai_one_shot_stream(
+                            request, data, target, requested, stats, entry,
+                            include_usage)
+                    stats["ok"] += 1
+                    payload_out = anthropic_to_oai_response(
+                        data, str(data.get("model") or target))
+                    resp_headers = {**CORS_HEADERS,
+                                    "x-relaydesk-route": target}
+                    if attempt:
+                        resp_headers["x-relaydesk-attempts"] = str(attempt + 1)
+                    return web.json_response(payload_out,
+                                             headers=resp_headers)
+            except asyncio.TimeoutError:
+                last_message = f"upstream timed out after {int(timeout_s)}s"
+                stats["last_error"] = last_message
+                _route_mark(target, False)
+                if attempt + 1 < len(targets) and deadline - time.monotonic() > 1.0:
+                    continue
+                stats["failed"] += 1
+                return fail(504, last_message, "api_error")
+            except aiohttp.ClientError as exc:
+                stats["upstream_ok"] = False
+                last_message = f"upstream unreachable: {type(exc).__name__}"
+                stats["last_error"] = last_message
+                _route_mark(target, False)
+                if attempt + 1 < len(targets):
+                    continue
+                stats["failed"] += 1
+                return fail(502, last_message, "api_error")
+        stats["failed"] += 1
+        stats["last_error"] = (last_message
+                               or f"all {len(targets)} routes failed; "
+                                  f"last HTTP {last_status}")
+        return fail(last_status if last_status >= 500 else 502,
+                    last_message or "no route could serve the model",
+                    "api_error")
     finally:
         entry["ms"] = int((time.monotonic() - started) * 1000)
         _note_request(stats, entry)
@@ -1002,7 +1556,9 @@ min-height:20px}
     <button class="ghost" data-copy="tok">复制</button></div>
   <div class="row"><span class="k">上游</span><span class="meta">{{UPSTREAM}}</span></div>
   <p class="hint">手机 App 里协议选 <b>Anthropic</b>，填入上面的地址和 Key。
-  模型列表见下方自检框（value 就是模型 id）。</p>
+  只支持 OpenAI 协议的 App（大多数）把协议选 <b>OpenAI</b>，Base URL 填同一地址
+  （客户端会自动拼 <code>/v1/chat/completions</code>）。模型列表见下方自检框
+  （value 就是模型 id）。</p>
   <p class="hint">{{OTHER_URLS}}</p>
 </div>
 
@@ -1011,6 +1567,7 @@ min-height:20px}
   <select id="model">{{MODEL_OPTIONS}}</select>
   <input id="modelManual" placeholder="或手填模型 id（可留空）">
   <textarea id="prompt" rows="2">用一句话介绍你自己</textarea>
+  <label><input type="checkbox" id="openai"> 用 OpenAI 协议（/v1/chat/completions）</label>
   <label><input type="checkbox" id="stream" checked> 流式显示（SSE）</label>
   <button id="send">发送测试</button>
   <div id="result" class="result"></div>
@@ -1088,21 +1645,27 @@ min-height:20px}
     var prompt = document.getElementById('prompt').value || 'ping';
     if (!model) { show('<span class="bad">先选一个模型，或手填模型 id</span>'); return; }
     var btn = this; btn.disabled = true; btn.textContent = '请求中…';
+    var streamBox = document.getElementById('stream');
+    var useOpenai = document.getElementById('openai').checked;
+    var proto = useOpenai ? 'OpenAI' : 'Anthropic';
+    var endpoint = useOpenai ? '/v1/chat/completions' : '/v1/messages';
     var body = {
       model: model,
       max_tokens: 256,
       messages: [{ role: 'user', content: prompt }]
     };
-    var streamBox = document.getElementById('stream');
     if (streamBox.checked) body.stream = true;
+    var headers = { 'content-type': 'application/json' };
+    if (useOpenai) {
+      headers['authorization'] = 'Bearer ' + TOKEN;
+    } else {
+      headers['x-api-key'] = TOKEN;
+      headers['anthropic-version'] = '2023-06-01';
+    }
     var started = Date.now();
-    fetch('/v1/messages', {
+    fetch(endpoint, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': TOKEN,
-        'anthropic-version': '2023-06-01'
-      },
+      headers: headers,
       body: JSON.stringify(body)
     }).then(function (resp) {
       var ms = Date.now() - started;
@@ -1114,26 +1677,45 @@ min-height:20px}
       }
       if (!body.stream) {
         return resp.json().then(function (j) {
-          var text = (j.content || []).filter(function (c) {
-            return c.type === 'text';
-          }).map(function (c) { return c.text; }).join('');
-          var used = (j.usage && j.usage.output_tokens) || 0;
-          show('<span class="ok">HTTP 200</span> · ' + fmtMs(ms) +
-               ' · 模型 <b>' + esc(j.model || model) + '</b> · ' +
+          var text = '', used = 0, usedModel = model;
+          if (useOpenai) {
+            var choice = (j.choices || [])[0] || {};
+            var msg = choice.message || {};
+            text = msg.content || '';
+            if (!text && msg.reasoning_content) {
+              text = '（本模型只回了思考内容，未产生正文）\n\n' +
+                     msg.reasoning_content.slice(0, 800);
+            }
+            used = (j.usage && j.usage.completion_tokens) || 0;
+            usedModel = j.model || model;
+          } else {
+            text = (j.content || []).filter(function (c) {
+              return c.type === 'text';
+            }).map(function (c) { return c.text; }).join('');
+            used = (j.usage && j.usage.output_tokens) || 0;
+            usedModel = j.model || model;
+          }
+          show('<span class="ok">HTTP 200 · ' + proto + '</span> · ' +
+               fmtMs(ms) + ' · 模型 <b>' + esc(usedModel) + '</b> · ' +
                used + ' tokens<br><br>' + esc(text || '（空回复）'));
         });
       }
       // SSE: read the stream and show deltas as they land.
       var reader = resp.body.getReader();
       var decoder = new TextDecoder();
-      var buf = '', text = '', usedModel = model;
-      show('<span class="meta">流式接收中…</span>');
+      var buf = '', text = '', reasoning = '', usedModel = model;
+      show('<span class="meta">流式接收中（' + proto + '）…</span>');
       function pump() {
         return reader.read().then(function (chunk) {
           if (chunk.done) {
-            show('<span class="ok">HTTP 200</span> · ' + fmtMs(Date.now() - started) +
-                 ' · 模型 <b>' + esc(usedModel) + '</b>（流式）<br><br>' +
-                 esc(text || '（空回复）'));
+            var shown = text;
+            if (!shown && reasoning) {
+              shown = '（本模型只回了思考内容，未产生正文）\n\n' +
+                      reasoning.slice(0, 800);
+            }
+            show('<span class="ok">HTTP 200 · ' + proto + '</span> · ' +
+                 fmtMs(Date.now() - started) + ' · 模型 <b>' + esc(usedModel) +
+                 '</b>（流式）<br><br>' + esc(shown || '（空回复）'));
             return;
           }
           buf += decoder.decode(chunk.value, { stream: true });
@@ -1142,10 +1724,27 @@ min-height:20px}
           lines.forEach(function (line) {
             if (line.indexOf('data:') !== 0) return;
             var raw = line.slice(5).trim();
-            if (!raw) return;
+            if (!raw || raw === '[DONE]') return;
             try {
               var ev = JSON.parse(raw);
-              if (ev.type === 'message_start' && ev.message) {
+              if (useOpenai) {
+                if (ev.model) usedModel = ev.model;
+                var choice = (ev.choices || [])[0];
+                var delta = (choice && choice.delta) || {};
+                if (delta.reasoning_content) {
+                  reasoning += delta.reasoning_content;
+                  show('<div class="meta">思考中 · ' +
+                       fmtMs(Date.now() - started) + ' · ' +
+                       reasoning.length + ' 字</div><div>' +
+                       esc(text) + '</div>');
+                }
+                if (delta.content) {
+                  text += delta.content;
+                  show('<div class="meta">流式接收中 · ' +
+                       fmtMs(Date.now() - started) + '</div><div>' +
+                       esc(text) + '</div>');
+                }
+              } else if (ev.type === 'message_start' && ev.message) {
                 usedModel = ev.message.model || usedModel;
               } else if (ev.type === 'content_block_delta' &&
                          ev.delta && ev.delta.type === 'text_delta') {
@@ -1274,6 +1873,8 @@ def make_model_app(store, cfg: dict | None = None) -> web.Application:
     app.on_startup.append(_on_start)
     app.on_cleanup.append(_on_cleanup)
     app.router.add_post("/v1/messages", _proxy)
+    # Same upstream, OpenAI wire format: most phone LLM clients only speak it.
+    app.router.add_post("/v1/chat/completions", _openai_chat)
     app.router.add_get("/v1/models", _proxy)
     # Any other /v1 path (an OpenAI-compatible client, a typo) must still get
     # an answer that says what this gateway speaks, not a bare 404 page.
