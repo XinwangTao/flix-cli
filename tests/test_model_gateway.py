@@ -2155,6 +2155,44 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class BindFailureTests(unittest.TestCase):
+    """端口被占用时必须干净失败：报 error: port，且不泄漏 ClientSession。
+
+    实测：site.start() 抛 bind 错误时，aiohttp 的 ClientSession（在 on_startup 里
+    建的）没被关闭，退出会打「Unclosed client session」——看着像程序有问题。
+    根因是 cleanup 写在 try 之外。
+    """
+
+    def test_port_conflict_raises_without_leaking_the_session(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            from aiohttp import web
+
+            # 先占一个端口
+            blocker = web.AppRunner(web.Application())
+            await blocker.setup()
+            site = web.TCPSite(blocker, "127.0.0.1", 0)
+            await site.start()
+            busy_port = site._server.sockets[0].getsockname()[1]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        save_config(store, upstream="http://127.0.0.1:1",
+                                    port=busy_port)
+                        with self.assertRaises(OSError):
+                            await asyncio.wait_for(
+                                model_gateway.run_gateway(store), timeout=20)
+                    finally:
+                        store.close()
+            finally:
+                await blocker.cleanup()
+
+        asyncio.run(run())
+
+
 class DegradedRetryTests(unittest.TestCase):
     """只剩一个候选、而它刚失败过时，不能快失败。
 

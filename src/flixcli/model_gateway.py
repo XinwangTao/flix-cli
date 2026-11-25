@@ -2792,14 +2792,17 @@ async def run_gateway(store, port: int | None = None,
     app = make_model_app(store, cfg)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", cfg["port"])
-    await site.start()
-    # The full token never goes to a log file; the GUI/CLI show it on demand.
-    print(f"[models] gateway on http://0.0.0.0:{cfg['port']} -> "
-          f"{cfg['upstream']}  token: {mask_token(cfg['token'])}", flush=True)
-    if ready:
-        ready(cfg)
     try:
+        # site.start() 必须在 try 里面：端口被占用时它会抛，而 aiohttp 的
+        # ClientSession 是在 on_startup 里建的。原来 cleanup 在 try 之外，
+        # bind 失败就没人关 session，退出时会打「Unclosed client session」。
+        site = web.TCPSite(runner, "0.0.0.0", cfg["port"])
+        await site.start()
+        # The full token never goes to a log file; the GUI/CLI show it on demand.
+        print(f"[models] gateway on http://0.0.0.0:{cfg['port']} -> "
+              f"{cfg['upstream']}  token: {mask_token(cfg['token'])}", flush=True)
+        if ready:
+            ready(cfg)
         while True:
             await asyncio.sleep(3600)
     finally:
