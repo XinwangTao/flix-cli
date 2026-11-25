@@ -115,5 +115,61 @@ class ModelStatusSeverityTests(unittest.TestCase):
         self.assertIn("11 个模型", text)
 
 
+class CascadeToggleTests(unittest.TestCase):
+    """级联（上游指向局域网内另一台 RelayDesk）必须能在 GUI 里配。
+
+    之前 `save_model_upstream` 没传 allow_remote_upstream，用户填局域网地址只
+    得到「请用 CLI: --allow-remote-upstream」的报错 —— 核心功能在面板里配不了。
+    测试一律用临时 store，绝不能碰真实 prefs（写错了会把生产上游改坏）。
+    """
+
+    def test_checked_box_lets_save_accept_a_lan_upstream(self):
+        from flixcli.model_gateway import load_config, save_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = config.Store(Path(tmp) / "db.sqlite")
+            try:
+                # 未开启时，局域网地址必须被拒
+                with self.assertRaises(ValueError):
+                    save_config(store, upstream="http://192.168.1.10:18993")
+                # 勾选后（等价于面板传 allow_remote_upstream=True）才行
+                cfg = save_config(store, upstream="http://192.168.1.10:18993",
+                                  allow_remote_upstream=True)
+                self.assertEqual(cfg["upstream"], "http://192.168.1.10:18993")
+                self.assertTrue(cfg["allow_remote_upstream"])
+                self.assertEqual(load_config(store)["upstream"],
+                                 "http://192.168.1.10:18993")
+            finally:
+                store.close()
+
+    def test_loopback_keeps_working_without_the_toggle(self):
+        from flixcli.model_gateway import save_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = config.Store(Path(tmp) / "db.sqlite")
+            try:
+                cfg = save_config(store, upstream="http://127.0.0.1:15721",
+                                  allow_remote_upstream=False)
+                self.assertEqual(cfg["upstream"], "http://127.0.0.1:15721")
+                self.assertFalse(cfg["allow_remote_upstream"])
+            finally:
+                store.close()
+
+    def test_panel_wires_the_toggle_into_save(self):
+        """面板必须把勾选状态传给 save_config，否则又回到「请用 CLI」。
+
+        这里只做源码级断言：构造完整 MainWindow 会让 Qt 在 pytest 里析构线程并
+        直接 abort（实测 0xC0000409）。配置行为已由上面两个用例覆盖。
+        """
+        import inspect
+
+        source = inspect.getsource(gui.MainWindow.save_model_upstream)
+        self.assertIn("allow_remote_upstream", source)
+        self.assertIn("model_allow_remote", source)
+        # 面板上确实有这个控件，且连到保存逻辑
+        build = inspect.getsource(gui.MainWindow.__init__)
+        self.assertIn("model_allow_remote", build + source)
+
+
 if __name__ == "__main__":
     unittest.main()

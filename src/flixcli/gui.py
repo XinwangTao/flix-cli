@@ -1910,6 +1910,19 @@ class MainWindow(QMainWindow):
         upstream_row.addWidget(self.model_upstream, 1)
         upstream_row.addWidget(self.model_upstream_save)
         card_box.addLayout(upstream_row)
+        # 级联：把上游指向局域网里另一台有 VPN 的 RelayDesk。
+        # 这个能力一直只存在于 CLI（--allow-remote-upstream），用户在面板里
+        # 填局域网地址只会看到「请用 CLI」的报错 —— 核心功能在 GUI 里配不了。
+        self.model_allow_remote = QCheckBox(
+            "允许上游指向局域网内另一台 RelayDesk（级联中继）")
+        self.model_allow_remote.setToolTip(
+            "本机没有 VPN / cc-switch 时用：把上游填成那台机器的网关地址"
+            "（如 http://192.168.1.10:18993），由它代为访问模型。"
+            "仅在你信任该局域网时开启。")
+        self.model_allow_remote.setChecked(
+            bool(self._model_cfg().get("allow_remote_upstream")))
+        self.model_allow_remote.toggled.connect(self.toggle_model_remote_upstream)
+        card_box.addWidget(self.model_allow_remote)
         model_row = QHBoxLayout()
         self.model_copy_button = QPushButton("复制手机配置")
         self.model_copy_button.setObjectName("secondaryButton")
@@ -2086,7 +2099,9 @@ class MainWindow(QMainWindow):
         raw = self.model_upstream.text().strip()
         try:
             with self._model_store() as store:
-                cfg = save_config(store, upstream=raw)
+                cfg = save_config(
+                    store, upstream=raw,
+                    allow_remote_upstream=self.model_allow_remote.isChecked())
         except ValueError as exc:
             self.model_status.setText(str(exc))
             return
@@ -2097,6 +2112,19 @@ class MainWindow(QMainWindow):
             self._spawn_model_gateway()
         self._refresh_model_status()
         QTimer.singleShot(1500, self._refresh_model_status)
+
+    def toggle_model_remote_upstream(self, on: bool):
+        """级联开关单独保存：用户可能先勾选再去填上游地址。"""
+        from .model_gateway import save_config
+        try:
+            with self._model_store() as store:
+                save_config(store, allow_remote_upstream=bool(on))
+        except ValueError as exc:  # pragma: no cover - 开关本身不会校验失败
+            self.model_status.setText(str(exc))
+            return
+        if on:
+            self.model_status.setText(
+                "已允许级联：把上游填成另一台 RelayDesk 的网关地址后点「保存上游」")
 
     def auto_start_model_gateway(self):
         """Bring an enabled gateway back on boot instead of waiting for a click."""
