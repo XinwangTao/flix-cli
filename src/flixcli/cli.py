@@ -1350,12 +1350,19 @@ def _models_watch(store, args) -> int:
         try:
             with urllib.request.urlopen(request, timeout=180) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
-            text = "".join(b.get("text", "") for b in data.get("content", [])
+            blocks = data.get("content") or []
+            text = "".join(b.get("text", "") for b in blocks
                            if b.get("type") == "text")
+            thinking = "".join(b.get("thinking", "") for b in blocks
+                               if b.get("type") == "thinking")
+            elapsed = time.monotonic() - began
             if text.strip():
-                return True, time.monotonic() - began, ""
-            return (False, time.monotonic() - began,
-                    "HTTP 200 但正文为空（模型把预算花在思考上？）")
+                return True, elapsed, ""
+            # 推理模型在 max_tokens 小时会只回思考——链路是通的，不算故障。
+            if thinking.strip():
+                return True, elapsed, f"只回思考（{len(thinking)} 字，stop="
+            return (False, elapsed,
+                    f"HTTP 200 但正文与思考都为空（stop={data.get('stop_reason')}）")
         except Exception as exc:  # noqa: BLE001
             return False, time.monotonic() - began, f"{type(exc).__name__}"
 

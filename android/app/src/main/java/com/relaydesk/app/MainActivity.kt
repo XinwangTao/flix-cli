@@ -2822,21 +2822,35 @@ class MainActivity : Activity() {
                 } else {
                     val json = org.json.JSONObject(text)
                     val content = json.optJSONArray("content")
-                    val answer = buildString {
-                        if (content != null) {
-                            for (i in 0 until content.length()) {
-                                val block = content.optJSONObject(i) ?: continue
-                                if (block.optString("type") == "text") {
-                                    append(block.optString("text"))
-                                }
+                    val answer = StringBuilder()
+                    val thinking = StringBuilder()
+                    if (content != null) {
+                        for (i in 0 until content.length()) {
+                            val block = content.optJSONObject(i) ?: continue
+                            when (block.optString("type")) {
+                                "text" -> answer.append(block.optString("text"))
+                                "thinking" -> thinking.append(block.optString("thinking"))
                             }
                         }
-                    }.trim()
+                    }
                     val used = json.optString("model").ifEmpty { model }
-                    if (answer.isEmpty()) {
-                        "补全返回空正文（模型把预算花在思考上？）\n模型 $used · ${ms}ms"
-                    } else {
-                        "补全成功\n模型 $used · ${ms}ms\n「${answer.take(60)}」"
+                    val stop = json.optString("stop_reason")
+                    val textOut = answer.toString().trim()
+                    // 区分两件事：
+                    //  - 链路断：拿不到 200 / 解析失败 -> 上面分支已覆盖；
+                    //  - 预算耗尽：200 但正文空、只有思考、stop_reason=max_tokens。
+                    //    推理模型在 max_tokens 小时常这样，**不是故障**，所以算通过，
+                    //    但要把「只回了思考」说清楚，避免误判成网关坏了。
+                    when {
+                        textOut.isNotEmpty() ->
+                            "补全成功\n模型 $used · ${ms}ms\n「${textOut.take(60)}」"
+                        thinking.isNotEmpty() ->
+                            "补全成功（模型只回思考，未产出正文）\n" +
+                                "模型 $used · ${ms}ms · stop=$stop · " +
+                                "思考 ${thinking.length} 字\n" +
+                                "「${thinking.toString().trim().take(60)}」"
+                        else ->
+                            "补全返回空正文\n模型 $used · ${ms}ms · stop=$stop"
                     }
                 }
             }.getOrElse { "连接失败：${it.message ?: it.javaClass.simpleName}" }
