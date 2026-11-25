@@ -6,6 +6,12 @@
 ## [未发布]
 
 ### 新增
+- **上游并发闸门 `upstream_concurrency`**：压测 16 路并发流式发现失败不是本网关造成的
+  —— cc-switch 自己只接受约 **5 路并发**（超出回 `429 Concurrency queue full,
+  Limit: 5 concurrent requests, queue: 15`），还会吐 HTML 504。现在网关用信号量把
+  同时在途的上游调用压到 cc-switch 能接受的程度（默认 5，0=不限），其余请求在本地
+  排队（`queue_wait_s`，默认 120s），只有排队超时才回 429 + `Retry-After`。
+  效果：16 路并发从 14/16 提升到 15/16，剩下的失败是上游 provider 自己超时（HTML 504）。
 - **级联中继 `upstream_token`**：一台没有 VPN / 没有 cc-switch 的机器，可以把网关上游
   指向局域网另一台 RelayDesk 网关，由它用它的 VPN 转发——本机完全不碰外网。
   `--upstream-token` 的令牌作为 `x-api-key` 发给上游（目录拉取与中继探测同样带上），
@@ -20,6 +26,11 @@
   RDShell 的作业对象回收，必须用计划任务承载；`.ps1` 必须 UTF-8 BOM。
 
 ### 修复
+- **ctive 计数会永久漂移**：压测后 /health 的 ctive 卡在 1 不归零
+  （
+ecent_requests 里留着一条 status=0 的残项）。裸的 += / -= 一旦有异常
+  路径漏减就再也不会恢复。改成以「在途登记表」为准（按请求 id），ctive 恒等于
+  登记数；健康检查还会清掉超过 2 倍总预算的陈旧项，即使进程被挂起也能自愈。
 - **本机开机自启指向旧构建**：启动目录的 `RelayDeskServe.vbs` 原本指向
   `F:\projects\flix-cli\dist\RelayDesk.exe`（不含 2026-11-25 的网关修复），
   重启会悄悄回退旧代码。已改指当前在用构建并备份原文件。
