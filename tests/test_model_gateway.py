@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -563,6 +565,571 @@ class ModelGatewayTests(unittest.TestCase):
 
     def test_new_token_prefix(self):
         self.assertTrue(new_token().startswith("rd-"))
+
+
+CATALOG = {
+    "data": [
+        {"id": "ccs-claude-openai--glm-5.3", "display_name": "glm-5.3（jlc-cn）",
+         "type": "model"},
+        {"id": "ccs-claude-openai--glm-5.3-flash",
+         "display_name": "glm-5.3-flash（jlc-cn）", "type": "model"},
+        {"id": "ccs-claude-openai--kimi-k2.7-code",
+         "display_name": "kimi-k2.7-code（jlc-cn）", "type": "model"},
+    ],
+}
+
+
+def _catalog_app(seen: list[dict], catalog: dict | None = None) -> web.Application:
+    """An upstream that answers both the catalog and /v1/messages."""
+    data = catalog if catalog is not None else CATALOG
+
+    async def models(request: web.Request) -> web.Response:
+        seen.append({"kind": "models", "headers": dict(request.headers)})
+        return web.json_response(data)
+
+    async def messages(request: web.Request) -> web.Response:
+        seen.append({"kind": "messages", "headers": dict(request.headers),
+                     "body": json.loads(await request.read() or b"{}")})
+        return web.json_response({"type": "message", "model": "glm-5.3",
+                                  "content": [{"type": "text", "text": "OK"}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)
+    app.router.add_post("/v1/messages", messages)
+    return app
+
+
+class ModelCatalogTests(unittest.TestCase):
+    """Phone-facing behaviour earned from real 联调: catalog shape, model ids,
+    protocol header, CORS, and a page that can prove the chain end to end."""
+
+    def setUp(self):
+        # The catalog cache is process-global by design (one upstream per host).
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def test_parse_catalog_accepts_anthropic_and_codex_shapes(self):
+        anthropic = model_gateway._parse_catalog(CATALOG)
+        self.assertEqual(anthropic["ids"][0], "ccs-claude-openai--glm-5.3")
+        self.assertEqual(anthropic["short"]["glm-5.3"],
+                         "ccs-claude-openai--glm-5.3")
+        codex = model_gateway._parse_catalog(
+            {"models": [{"slug": "ccs-claude-x--k3", "display_name": "k3"}]})
+        self.assertEqual(codex["ids"], ["ccs-claude-x--k3"])
+        self.assertEqual(model_gateway._parse_catalog(None)["ids"], [])
+
+    def test_short_name_and_legacy_alias_resolve_to_real_ids(self):
+        catalog = model_gateway._parse_catalog(CATALOG)
+        self.assertEqual(model_gateway.resolve_model("glm-5.3", catalog),
+                         "ccs-claude-openai--glm-5.3")
+        self.assertEqual(model_gateway.resolve_model("GLM-5.3-FLASH", catalog),
+                         "ccs-claude-openai--glm-5.3-flash")
+        # The pre-11-16 phone config used claude-* names; they must still work.
+        self.assertEqual(model_gateway.resolve_model("claude-haiku-4-5", catalog),
+                         "ccs-claude-openai--kimi-k2.7-code")
+        self.assertEqual(
+            model_gateway.resolve_model("ccs-claude-openai--glm-5.3", catalog),
+            "ccs-claude-openai--glm-5.3")
+        # Unknown ids are forwarded untouched so exotic models keep working.
+        self.assertEqual(model_gateway.resolve_model("some-exotic", catalog),
+                         "some-exotic")
+
+    def test_request_without_anthropic_version_gets_it_forwarded(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        models = await client.get("/v1/models", headers=headers)
+                        self.assertEqual(models.status, 200)
+                        body = await models.json()
+                        self.assertIn("data", body)
+                        self.assertEqual(body["data"][0]["id"],
+                                         "ccs-claude-openai--glm-5.3")
+                        # cc-switch picks the Claude catalog only with this
+                        # header; without it the phone gets the Codex one.
+                        sent = [row for row in seen if row["kind"] == "models"]
+                        self.assertEqual(
+                            sent[-1]["headers"].get("anthropic-version"),
+                            "2023-06-01")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_client_anthropic_version_is_not_overwritten(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/messages", json={"model": "glm-5.3"},
+                            headers={"x-api-key": cfg["token"],
+                                     "anthropic-version": "2024-06-01"})
+                        call = [row for row in seen
+                                if row["kind"] == "messages"][-1]
+                        self.assertEqual(call["headers"].get("anthropic-version"),
+                                         "2024-06-01")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_codex_shaped_catalog_is_normalized_for_anthropic_clients(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                codex = {"models": [
+                    {"slug": "ccs-claude-x--k3", "display_name": "k3",
+                     "base_instructions": "x" * 500},
+                    {"slug": "ccs-claude-x--glm-5.3", "display_name": "glm-5.3"},
+                ]}
+                upstream = TestServer(_catalog_app(seen, codex))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.get(
+                            "/v1/models", headers={"x-api-key": cfg["token"]})
+                        body = await resp.json()
+                        self.assertEqual([row["id"] for row in body["data"]],
+                                         ["ccs-claude-x--k3",
+                                          "ccs-claude-x--glm-5.3"])
+                        self.assertFalse(body["has_more"])
+                        self.assertNotIn("base_instructions", str(body))
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_short_model_name_is_rewritten_to_the_full_upstream_id(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3-flash",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers=headers)
+                        self.assertEqual(resp.status, 200)
+                        call = [row for row in seen
+                                if row["kind"] == "messages"][-1]
+                        self.assertEqual(call["body"]["model"],
+                                         "ccs-claude-openai--glm-5.3-flash")
+                        self.assertEqual(call["body"]["messages"][0]["content"],
+                                         "hi")
+                        health = await (await client.get("/health",
+                                                         headers=headers)).json()
+                        recent = health["stats"]["recent_requests"][-1]
+                        self.assertEqual(recent["model"], "glm-5.3-flash")
+                        self.assertEqual(recent["to"],
+                                         "ccs-claude-openai--glm-5.3-flash")
+                        self.assertEqual(recent["status"], 200)
+                        self.assertTrue(health["upstream_ok"])
+                        self.assertEqual(health["models"], 3)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_unknown_model_is_forwarded_verbatim(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/messages", json={"model": "some-exotic",
+                                                  "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        call = [row for row in seen
+                                if row["kind"] == "messages"][-1]
+                        self.assertEqual(call["body"]["model"], "some-exotic")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_cors_preflight_and_response_headers(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        pre = await client.options("/v1/messages")
+                        self.assertEqual(pre.status, 204)
+                        self.assertEqual(
+                            pre.headers.get("access-control-allow-origin"), "*")
+                        self.assertIn(
+                            "x-api-key",
+                            pre.headers.get("access-control-allow-headers", ""))
+                        resp = await client.get(
+                            "/v1/models", headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(
+                            resp.headers.get("access-control-allow-origin"), "*")
+                        bad = await client.post("/v1/messages", json={})
+                        self.assertEqual(bad.status, 401)
+                        self.assertEqual(
+                            bad.headers.get("access-control-allow-origin"), "*")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_phone_page_lists_live_models_and_self_test(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        page = await client.get(f"/?token={cfg['token']}")
+                        self.assertEqual(page.status, 200)
+                        text = await page.text()
+                        # The list is the live catalog, not the stale
+                        # hardcoded claude-* names that answered 503.
+                        self.assertIn("ccs-claude-openai--glm-5.3", text)
+                        self.assertNotIn("claude-sonnet-4-5", text)
+                        self.assertIn("发送测试", text)
+                        self.assertIn("/v1/messages", text)
+                        self.assertEqual(page.headers.get("referrer-policy"),
+                                         "no-referrer")
+                        self.assertEqual(page.headers.get("cache-control"),
+                                         "no-store")
+                        denied = await client.get("/?token=wrong")
+                        self.assertEqual(denied.status, 401)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_models_falls_back_to_cached_catalog_when_upstream_fails(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        first = await client.get("/v1/models", headers=headers)
+                        self.assertEqual(first.status, 200)
+                        await upstream.close()  # cc-switch goes away
+                        model_gateway._CATALOG_CACHE["at"] = 0.0  # force a probe
+                        second = await client.get("/v1/models", headers=headers)
+                        self.assertEqual(second.status, 200)
+                        self.assertEqual(second.headers.get("x-relaydesk-cached"),
+                                         "1")
+                        body = await second.json()
+                        self.assertEqual(body["data"][0]["id"],
+                                         "ccs-claude-openai--glm-5.3")
+                        health = await (await client.get(
+                            "/health", headers=headers)).json()
+                        self.assertFalse(health["upstream_ok"])
+                        self.assertIn("unreachable", health["last_error"])
+                    finally:
+                        await client.close()
+                finally:
+                    with contextlib.suppress(Exception):
+                        await upstream.close()
+
+        asyncio.run(run())
+
+    def test_rewrite_body_only_touches_json_payloads(self):
+        self.assertIsNone(model_gateway._rewrite_model_body(b"not json", "a", "b"))
+        self.assertIsNone(model_gateway._rewrite_model_body(b"", "a", "b"))
+        # Body already carries a different model: leave the client's bytes alone.
+        self.assertIsNone(model_gateway._rewrite_model_body(
+            b'{"model":"other"}', "a", "b"))
+        self.assertIn(b'"model": "b"', model_gateway._rewrite_model_body(
+            b'{"model":"a","messages":[]}', "a", "b"))
+
+    def test_short_name_prefers_the_local_direct_route(self):
+        """A relay route (``ccs-claude-<peer>--ccs-claude-...``) can be hung
+        while the local direct route answers; the alias must not pick the
+        relay just because the catalog lists it first."""
+        catalog = model_gateway._parse_catalog({"data": [
+            {"id": "ccs-claude-peer--ccs-claude-x--glm-5.3",
+             "display_name": "relay"},
+            {"id": "ccs-claude-openai--glm-5.3", "display_name": "direct"},
+        ]})
+        ordered = model_gateway.resolve_candidates("glm-5.3", catalog)
+        self.assertEqual(ordered[0], "ccs-claude-openai--glm-5.3")
+        self.assertIn("ccs-claude-peer--ccs-claude-x--glm-5.3", ordered)
+
+    def test_failed_route_falls_back_and_is_remembered(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                calls: list[str] = []
+
+                async def models(request):
+                    return web.json_response({"data": [
+                        {"id": "ccs-claude-a--glm-5.3", "display_name": "a"},
+                        {"id": "ccs-claude-b--glm-5.3", "display_name": "b"},
+                    ]})
+
+                async def messages(request):
+                    body = json.loads(await request.read() or b"{}")
+                    calls.append(body.get("model", ""))
+                    if "ccs-claude-a" in body.get("model", ""):
+                        return web.json_response({"type": "error"},
+                                                 status=503)
+                    return web.json_response({"type": "message",
+                                              "model": "glm-5.3"})
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", messages)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        first = await client.post(
+                            "/v1/messages", json={"model": "glm-5.3",
+                                                  "messages": []},
+                            headers=headers)
+                        self.assertEqual(first.status, 200)
+                        # First candidate died, the second one answered.
+                        self.assertEqual(calls, ["ccs-claude-a--glm-5.3",
+                                                 "ccs-claude-b--glm-5.3"])
+                        health = model_gateway.route_health()
+                        self.assertFalse(health["ccs-claude-a--glm-5.3"]["ok"])
+                        self.assertTrue(health["ccs-claude-b--glm-5.3"]["ok"])
+                        # Next call goes straight to the known-good route.
+                        calls.clear()
+                        second = await client.post(
+                            "/v1/messages", json={"model": "glm-5.3",
+                                                  "messages": []},
+                            headers=headers)
+                        self.assertEqual(second.status, 200)
+                        self.assertEqual(calls, ["ccs-claude-b--glm-5.3"])
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_all_routes_failing_returns_the_last_upstream_status(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                async def models(request):
+                    return web.json_response({"data": [
+                        {"id": "ccs-claude-a--glm-5.3", "display_name": "a"},
+                        {"id": "ccs-claude-b--glm-5.3", "display_name": "b"},
+                    ]})
+
+                async def messages(request):
+                    return web.json_response({"type": "error"}, status=503)
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", messages)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages", json={"model": "glm-5.3",
+                                                  "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 503)
+                        body = await resp.json()
+                        self.assertEqual(body["type"], "error")
+                        # The upstream's own error passes through, tagged
+                        # with which route produced it.
+                        self.assertEqual(
+                            resp.headers.get("x-relaydesk-route"),
+                            "ccs-claude-b--glm-5.3")
+                        self.assertEqual(
+                            resp.headers.get("x-relaydesk-attempts"), "2")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_models_display_marks_a_route_that_last_failed(self):
+        model_gateway._route_mark("ccs-claude-openai--glm-5.3", False)
+        payload = model_gateway._normalize_models_payload(
+            json.dumps(CATALOG).encode("utf-8"))
+        rows = {row["id"]: row["display_name"]
+                for row in json.loads(payload)["data"]}
+        self.assertIn("当前不通", rows["ccs-claude-openai--glm-5.3"])
+        self.assertNotIn("当前不通", rows["ccs-claude-openai--kimi-k2.7-code"])
+
+    def test_upstream_timeout_is_configurable_and_clamped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                self.assertEqual(
+                    save_config(store, upstream_timeout_s=9999)[
+                        "upstream_timeout_s"], 900)
+                self.assertEqual(
+                    save_config(store, upstream_timeout_s=1)[
+                        "upstream_timeout_s"], 10)
+                self.assertEqual(
+                    save_config(store, upstream_timeout_s="bad")[
+                        "upstream_timeout_s"], 180)
+            finally:
+                store.close()
+
+    def test_phone_page_uses_the_address_the_phone_called_in_on(self):
+        """A tethered phone calls 192.168.137.1 while the primary NIC is the
+        Wi-Fi address; copying the wrong one made the phone config dead."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        port = client.make_url("/").port
+                        page = await client.get(f"/?token={cfg['token']}")
+                        text = await page.text()
+                        # TestServer is reached over loopback, so the page must
+                        # advertise the loopback address it was actually
+                        # called on, not whichever NIC happens to be primary.
+                        self.assertIn(f"http://127.0.0.1:{port}", text)
+                        poisoned = await client.get(
+                            f"/?token={cfg['token']}",
+                            headers={"Host": "evil.example"})
+                        bad = await poisoned.text()
+                        self.assertNotIn("evil.example", bad)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_page_puts_reachable_direct_routes_first(self):
+        catalog = model_gateway._parse_catalog({"data": [
+            {"id": "ccs-claude-peer--ccs-claude-x--glm-5.3",
+             "display_name": "relay"},
+            {"id": "ccs-claude-openai--glm-5.3", "display_name": "direct"},
+        ]})
+        html_options = model_gateway._model_options(catalog)
+        self.assertLess(html_options.index("ccs-claude-openai--glm-5.3"),
+                        html_options.index("ccs-claude-peer--ccs-claude-x--glm-5.3"))
+
+    def test_route_fallback_shares_one_deadline(self):
+        """Three hung routes must not cost three timeouts: the phone waits for
+        one budget, then gets a clear 504."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                async def models(request):
+                    return web.json_response({"data": [
+                        {"id": "ccs-claude-a--glm-5.3", "display_name": "a"},
+                        {"id": "ccs-claude-b--glm-5.3", "display_name": "b"},
+                        {"id": "ccs-claude-c--glm-5.3", "display_name": "c"},
+                    ]})
+
+                async def slow(request):
+                    await asyncio.sleep(30)
+                    return web.json_response({"type": "message"})
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", slow)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    cfg["upstream_timeout_s"] = 1  # bypasses the UI clamp on purpose
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        started = asyncio.get_event_loop().time()
+                        resp = await client.post(
+                            "/v1/messages", json={"model": "glm-5.3",
+                                                  "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        elapsed = asyncio.get_event_loop().time() - started
+                        self.assertEqual(resp.status, 504)
+                        self.assertLess(elapsed, 3.0,
+                                        "每次尝试各等满超时，总耗时被放大")
+                        self.assertFalse(model_gateway.route_health().get(
+                            "ccs-claude-a--glm-5.3", {}).get("ok", True))
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

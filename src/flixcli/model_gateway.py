@@ -1,19 +1,31 @@
 """LAN model gateway: one Anthropic-compatible endpoint for phones.
 
 The phone only needs a base URL and a token; every request is forwarded
-verbatim (including SSE streaming) to the local cc-switch proxy, so model
-mapping, account routing and billing stay in exactly one place.
+(including SSE streaming) to the local cc-switch proxy, so model mapping,
+account routing and billing stay in exactly one place.
 
 Wire contract (see docs/archify/flix_model_gateway_workflow.json):
 
 - POST /v1/messages   -> proxied to <upstream>/v1/messages  (token in a header)
-- GET  /v1/models     -> proxied (client health probe)
+- GET  /v1/models     -> Anthropic-shaped model catalog (what a phone picker reads)
 - GET  /health        -> {"ok": true}; full counters only with a valid token
-- GET  /?token=<tok>  -> usage card for a phone browser (the only place a
-                          query token is accepted; page is no-store)
+- GET  /?token=<tok>  -> phone page: config + live model list + self-test
+                          (the only place a query token is accepted; no-store)
 
 Auth: `x-api-key` or `Authorization: Bearer`. The token is never accepted in
 the query string of a proxied API call, so it cannot leak into upstream logs.
+
+Two things earned by real phone testing:
+
+* cc-switch only answers the *Claude* catalog when the request carries
+  `anthropic-version`; without it the same URL returns the ~220 KB Codex
+  catalog (``{"models": [...]}`` with full base_instructions), which no
+  Anthropic client can read. The gateway therefore always supplies the
+  header, and normalises whatever comes back to ``{"data": [...]}``.
+* Model ids in the stack are prefixed (``ccs-claude-<route>--<model>``) and a
+  bare or legacy ``claude-*`` name silently fell back to a default model.
+  Requests are resolved against the live catalog so the phone gets the model
+  it asked for; legacy names from the old direct-cc-switch setup still work.
 """
 from __future__ import annotations
 
@@ -42,7 +54,41 @@ MAX_BODY_MB_CAP = 128
 # queues, and a client that streams several long requests is normal.
 DEFAULT_MAX_CONCURRENT = 0
 MAX_CONCURRENT_CAP = 32
+# A dead route (peer relay hung, provider unreachable) otherwise leaves the
+# phone spinning until its own client gives up. Bounded here, so the gateway
+# answers with a clear 504 and tries the next route for the same model name.
+DEFAULT_UPSTREAM_TIMEOUT_S = 180
+UPSTREAM_TIMEOUT_MIN = 10
+UPSTREAM_TIMEOUT_MAX = 900
 BODY_READ_TIMEOUT = 30.0
+# cc-switch routes by protocol: this header (not the path) decides whether
+# /v1/models answers the Claude catalog or the Codex one.
+DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
+MODEL_CACHE_TTL = 60.0
+MODEL_CACHE_RETRY = 15.0
+RECENT_REQUESTS_LIMIT = 30
+
+# Names the phone used to type when it talked to cc-switch directly. Keeping
+# them meaningful is cheap and means an old phone config keeps working; each
+# one resolves against the live catalog, so the mapping cannot drift again the
+# way the previously hardcoded list did (every entry ended up answering 503).
+LEGACY_MODEL_ALIASES = {
+    "claude-sonnet-4-5": "glm-5.3",
+    "claude-opus-4-1": "glm-5.3-flash",
+    "claude-haiku-4-5": "kimi-k2.7-code",
+    "claude-fable-5": "deepseek-v4.1-flash",
+}
+
+# A phone browser preflights these before the usage card can call the API;
+# without them the request never leaves the WebView.
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": ("content-type, x-api-key, authorization, "
+                                    "anthropic-version, anthropic-beta, "
+                                    "anthropic-dangerous-direct-browser-access"),
+    "Access-Control-Max-Age": "86400",
+}
 
 CONFIG_TEMPLATE = {
     "enabled": False,
@@ -56,6 +102,9 @@ CONFIG_TEMPLATE = {
     # Off by default: a reachable gateway that can be pointed anywhere is an
     # SSRF pivot for anyone holding the token.
     "allow_remote_upstream": False,
+    # Whole-call budget for a non-streaming request; a stream is bounded per
+    # read instead (a long answer must be allowed to finish).
+    "upstream_timeout_s": DEFAULT_UPSTREAM_TIMEOUT_S,
 }
 
 CFG = web.AppKey("cfg", dict)
@@ -77,6 +126,244 @@ def new_token() -> str:
 
 def mask_token(token: str) -> str:
     return f"{token[:6]}…" if token else ""
+
+
+# -- model catalog -----------------------------------------------------------
+# The upstream's catalog is the only source of truth for model ids: the stack
+# prefixes them per route (``ccs-claude-<key>--<model>``), so both the phone
+# picker and the alias resolver must read it instead of hardcoding names.
+
+def _empty_catalog() -> dict:
+    return {"ids": [], "by_id": {}, "short": {}, "candidates": {},
+            "display": {}, "at": 0.0}
+
+
+def _short_model(model_id: str) -> str:
+    """``ccs-claude-a--ccs-claude-b--glm-5.3`` -> ``glm-5.3``."""
+    text = str(model_id or "")
+    return text.rsplit("--", 1)[-1] if "--" in text else text
+
+
+def _parse_catalog(payload) -> dict:
+    """Accept both upstream shapes; a phone only ever sees the Anthropic one.
+
+    Claude catalog: ``{"data": [{"id", "display_name", ...}], "has_more"}``
+    Codex catalog: ``{"models": [{"slug", "display_name", ...}]}``
+    """
+    catalog = _empty_catalog()
+    if not isinstance(payload, dict):
+        return catalog
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        rows = payload.get("models")
+    if not isinstance(rows, list):
+        return catalog
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model_id = str(row.get("id") or row.get("slug") or "").strip()
+        if not model_id or model_id in catalog["by_id"]:
+            continue
+        display = str(row.get("display_name") or row.get("description")
+                      or model_id).strip()
+        catalog["ids"].append(model_id)
+        catalog["by_id"][model_id] = row
+        catalog["display"][model_id] = display
+        # First occurrence wins on purpose: the catalog is ordered by stack
+        # priority, so a short name resolves to the route the user configured
+        # first instead of an arbitrary duplicate.
+        catalog["short"].setdefault(_short_model(model_id), model_id)
+        # Every route serving the same short name: used to fall back when one
+        # route is out of quota or its LAN relay is down.
+        catalog["candidates"].setdefault(_short_model(model_id),
+                                         []).append(model_id)
+    return catalog
+
+
+_CATALOG_CACHE: dict[str, object] = {"upstream": "", "catalog": None,
+                                     "at": 0.0, "fail_at": 0.0}
+
+
+def _cached_catalog(upstream: str) -> dict | None:
+    if _CATALOG_CACHE["upstream"] == upstream and _CATALOG_CACHE["catalog"]:
+        return _CATALOG_CACHE["catalog"]  # type: ignore[return-value]
+    return None
+
+
+def _store_catalog(upstream: str, catalog: dict) -> dict:
+    _CATALOG_CACHE.update(upstream=upstream, catalog=catalog,
+                          at=time.monotonic(), fail_at=0.0)
+    return catalog
+
+
+def _catalog_is_fresh(ttl: float) -> bool:
+    at = float(_CATALOG_CACHE["at"] or 0.0)
+    return bool(_CATALOG_CACHE["catalog"]) and (time.monotonic() - at) < ttl
+
+
+def catalog_sync(cfg: dict, timeout: float = 4.0) -> dict:
+    """Blocking catalog read for the CLI/GUI; never raises."""
+    upstream = cfg["upstream"].rstrip("/")
+    if _catalog_is_fresh(MODEL_CACHE_TTL):
+        return _cached_catalog(upstream) or _empty_catalog()
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(
+        upstream + "/v1/models",
+        headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+                 "x-api-key": "relaydesk"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        _CATALOG_CACHE.update(fail_at=time.monotonic())
+        return _cached_catalog(upstream) or _empty_catalog()
+    return _store_catalog(upstream, _parse_catalog(payload))
+
+
+async def catalog_async(cfg: dict, session: aiohttp.ClientSession,
+                        timeout: float = 3.0) -> dict:
+    """Catalog for a request handler: cached, failure-tolerant, never blocks."""
+    upstream = cfg["upstream"].rstrip("/")
+    if _catalog_is_fresh(MODEL_CACHE_TTL):
+        return _cached_catalog(upstream) or _empty_catalog()
+    failed_at = float(_CATALOG_CACHE["fail_at"] or 0.0)
+    if (_CATALOG_CACHE["upstream"] == upstream and failed_at
+            and time.monotonic() - failed_at < MODEL_CACHE_RETRY):
+        return _cached_catalog(upstream) or _empty_catalog()
+    try:
+        async with session.get(
+                upstream + "/v1/models",
+                headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+                         "x-api-key": "relaydesk"},
+                timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            payload = await resp.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        _CATALOG_CACHE.update(fail_at=time.monotonic())
+        return _cached_catalog(upstream) or _empty_catalog()
+    return _store_catalog(upstream, _parse_catalog(payload))
+
+
+def resolve_model(model: str, catalog: dict) -> str:
+    """Map what the phone typed onto a real upstream model id.
+
+    Order: exact id -> short name (``glm-5.3``) -> legacy ``claude-*`` name ->
+    case-insensitive short name -> unchanged. Unknown names are passed through
+    so exotic model ids keep working; the upstream reports them itself.
+    """
+    candidates = resolve_candidates(model, catalog)
+    return candidates[0] if candidates else str(model or "").strip()
+
+
+# -- route health ------------------------------------------------------------
+# A cc-switch stack can hold several routes for the same model name, and one
+# of them can be dead (a LAN relay whose peer is hung, a provider out of
+# quota). Learned from real answers: a dead route otherwise costs the phone a
+# full client timeout on every try.
+_ROUTE_HEALTH: dict[str, dict] = {}
+ROUTE_HEALTH_TTL = 600.0
+MAX_ROUTE_ATTEMPTS = 3
+
+
+def _route_mark(model_id: str, ok: bool, ms: int = 0) -> None:
+    body = _ROUTE_HEALTH.setdefault(model_id, {})
+    body["ok"] = bool(ok)
+    body["at"] = time.monotonic()
+    body["ms"] = int(ms)
+
+
+def _route_state(model_id: str) -> bool | None:
+    """True/False when learned recently, None when unknown or stale."""
+    body = _ROUTE_HEALTH.get(model_id)
+    if not body or time.monotonic() - float(body.get("at") or 0) > ROUTE_HEALTH_TTL:
+        return None
+    return bool(body.get("ok"))
+
+
+def route_health() -> dict:
+    now = time.monotonic()
+    out = {}
+    for model_id, body in _ROUTE_HEALTH.items():
+        age = int(now - float(body.get("at") or 0))
+        if age > ROUTE_HEALTH_TTL:
+            continue
+        out[model_id] = {"ok": bool(body.get("ok")), "ms": body.get("ms", 0),
+                         "age": age}
+    return out
+
+
+def _is_direct_route(model_id: str) -> bool:
+    """One ``ccs-claude-<route>--`` prefix = this host's own provider.
+
+    Two prefixes mean the request is relayed to another machine's cc-switch
+    (``ccs-claude-<relay>--ccs-claude-...--model``); that hop can be down
+    while the local direct route keeps working.
+    """
+    return str(model_id).count("--") <= 1
+
+
+def resolve_candidates(model: str, catalog: dict) -> list[str]:
+    """Every upstream id worth trying, best first. Empty when unresolved."""
+    name = str(model or "").strip()
+    if not name:
+        return []
+    rows = (catalog or {}).get("ids") or []
+    if not rows:
+        return [name]
+    if name in (catalog.get("by_id") or {}):
+        return [name]
+    matches = list((catalog.get("candidates") or {}).get(name) or [])
+    if not matches:
+        legacy = LEGACY_MODEL_ALIASES.get(name)
+        if legacy:
+            matches = list((catalog.get("candidates") or {}).get(legacy) or [])
+    if not matches:
+        lowered = name.lower()
+        for short_name, model_ids in (catalog.get("candidates") or {}).items():
+            if short_name.lower() == lowered:
+                matches = list(model_ids)
+                break
+    if not matches:
+        return [name]  # unknown model: let the upstream explain it
+    return _order_candidates(matches)
+
+
+def _order_candidates(model_ids: list[str]) -> list[str]:
+    """Healthy routes first, then local direct routes, dead ones last."""
+    def score(model_id: str) -> tuple[int, int]:
+        state = _route_state(model_id)
+        health_rank = 0 if state is True else (2 if state is False else 1)
+        route_rank = 0 if _is_direct_route(model_id) else 1
+        return (health_rank, route_rank)
+    ordered = sorted(enumerate(model_ids),
+                     key=lambda pair: (score(pair[1]), pair[0]))
+    return [model_id for _, model_id in ordered]
+
+
+def _rewrite_model_body(body: bytes, requested: str,
+                        resolved: str) -> bytes | None:
+    """Swap the model field in a JSON body; None when the body is not JSON.
+
+    Only called when the name actually changes, so the verbatim fast path
+    (the common case) still forwards the client's exact bytes.
+    """
+    if not body:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("model") != requested:
+        return None
+    payload["model"] = resolved
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _note_request(stats: dict, entry: dict) -> None:
+    """Ring buffer of recent proxied calls: the phone-side debugging trail."""
+    recent = stats.setdefault("recent_requests", [])
+    recent.append(entry)
+    del recent[:-RECENT_REQUESTS_LIMIT]
 
 
 def _is_loopback(host: str) -> bool:
@@ -128,6 +415,12 @@ def _merged(raw: dict | None) -> dict:
         slots = DEFAULT_MAX_CONCURRENT
     # 0 is meaningful here ("no cap"); only a positive value is an actual limit.
     cfg["max_concurrent"] = min(MAX_CONCURRENT_CAP, max(0, slots))
+    try:
+        timeout_s = int(cfg["upstream_timeout_s"])
+    except (TypeError, ValueError):
+        timeout_s = DEFAULT_UPSTREAM_TIMEOUT_S
+    cfg["upstream_timeout_s"] = min(UPSTREAM_TIMEOUT_MAX,
+                                    max(UPSTREAM_TIMEOUT_MIN, timeout_s))
     cfg["allow_remote_upstream"] = bool(cfg["allow_remote_upstream"])
     return cfg
 
@@ -279,9 +572,12 @@ def _authorized(request: web.Request, token: str,
 
 def _error(status: int, kind: str, message: str,
            headers: dict | None = None) -> web.Response:
+    merged = dict(CORS_HEADERS)
+    if headers:
+        merged.update(headers)
     return web.json_response(
         {"type": "error", "error": {"type": kind, "message": message}},
-        status=status, headers=headers)
+        status=status, headers=merged)
 
 
 def _target_url(cfg: dict, request: web.Request) -> str:
@@ -298,7 +594,61 @@ FORWARD_HEADERS = ("content-type", "accept", "anthropic-version",
 def _new_stats() -> dict:
     return {"requests": 0, "ok": 0, "rejected": 0, "failed": 0,
             "aborted": 0, "too_large": 0, "active": 0, "last": 0,
-            "started": int(time.time()), "recent": []}
+            "started": int(time.time()), "recent": [],
+            "recent_requests": [], "upstream_ok": None, "last_error": ""}
+
+
+def _normalize_models_payload(payload: bytes) -> bytes:
+    """Guarantee the Anthropic catalog shape a phone picker can read.
+
+    cc-switch answers ``{"data": [...]}`` when the request carried
+    ``anthropic-version`` (the gateway always sends it) but ``{"models":
+    [...]}` with full Codex instructions otherwise. Pass an already-correct
+    payload through untouched so nothing is lost on the happy path.
+    """
+    try:
+        data = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return payload
+    rows = data.get("data") if isinstance(data, dict) else None
+    if isinstance(rows, list) and rows and all(
+            isinstance(row, dict) and row.get("id") for row in rows):
+        if not any(_route_state(row["id"]) is False for row in rows):
+            return payload
+        # Same payload, with the dead routes marked in their display name.
+        out = dict(data)
+        out["data"] = [
+            {**row, "display_name": _display_with_health(
+                row["id"], None, row.get("display_name") or row["id"])}
+            for row in rows]
+        return json.dumps(out, ensure_ascii=False).encode("utf-8")
+    catalog = _parse_catalog(data)
+    if not catalog["ids"]:
+        return payload
+    out = {
+        "data": [{"type": "model", "id": model_id,
+                  "display_name": _display_with_health(model_id, catalog),
+                  "created_at": "2025-01-01T00:00:00Z"}
+                 for model_id in catalog["ids"]],
+        "first_id": catalog["ids"][0],
+        "last_id": catalog["ids"][-1],
+        "has_more": False,
+    }
+    return json.dumps(out, ensure_ascii=False).encode("utf-8")
+
+
+def _display_with_health(model_id: str, catalog: dict | None,
+                         fallback: str | None = None) -> str:
+    """Model name as the phone shows it, marked when this route last failed.
+
+    The picker is where the user chooses; saying "当前不通" there is the
+    cheapest way to stop them picking a route whose LAN relay is down.
+    """
+    display = ((catalog or {}).get("display") or {}).get(model_id)
+    display = display or fallback or model_id
+    if _route_state(model_id) is False:
+        return f"{display}（当前不通）"
+    return display
 
 
 RECENT_LIMIT = 20
@@ -318,95 +668,254 @@ def _note_reject(stats: dict, kind: str, remote: str) -> None:
 async def _proxy(request: web.Request) -> web.StreamResponse:
     cfg = request.app[CFG]
     stats = request.app[STATS]
-    if not _authorized(request, cfg["token"]):
-        stats["rejected"] += 1
-        _note_reject(stats, "401 token", request.remote)
-        return _error(401, "authentication_error",
-                      "invalid gateway token; set x-api-key to the token "
-                      "shown in RelayDesk settings")
-    # 0 = no cap: never answer 429. Only an explicitly configured positive limit
-    # is enforced, and it is read before the body so a flood cannot each grab a
-    # 32 MB buffer.
-    limit = int(cfg.get("max_concurrent") or 0)
-    if limit > 0 and stats["active"] >= limit:
-        stats["rejected"] += 1
-        _note_reject(stats, "429 busy", request.remote)
-        return _error(429, "overloaded_error",
-                      f"gateway busy ({stats['active']} in flight, limit {limit}); "
-                      "retry shortly", headers={"Retry-After": "2"})
-    # Reserve the slot before the next await: reading the body suspends this
-    # coroutine, and two requests could otherwise both pass the guard at 0.
-    stats["active"] += 1
+    started = time.monotonic()
+    entry = {"t": int(time.time()), "path": request.path, "model": "",
+             "to": "", "remote": request.remote or "", "stream": False,
+             "status": 0, "ms": 0}
+    reserved = False
+
+    def fail(status: int, kind: str, message: str,
+             headers: dict | None = None) -> web.Response:
+        entry["status"] = status
+        entry["error"] = kind
+        return _error(status, kind, message, headers)
+
     try:
-        body = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT)
-    except asyncio.TimeoutError:
-        stats["active"] -= 1
-        stats["failed"] += 1
-        return _error(408, "timeout_error", "request body read timed out")
-    except BaseException:
-        stats["active"] -= 1
-        raise
-    headers = {h: request.headers[h] for h in FORWARD_HEADERS
-               if h in request.headers}
-    url = _target_url(cfg, request)
-    stats["requests"] += 1
-    stats["last"] = int(time.time())
-    stream = None  # set once response headers are on the wire
-    try:
-        async with request.app[SESSION].request(
-                request.method, url, data=body or None,
-                headers=headers) as upstream:
-            ctype = upstream.headers.get("content-type", "application/json")
-            out_headers = {h: upstream.headers[h] for h in PASS_HEADERS
-                           if h in upstream.headers}
-            if "text/event-stream" in ctype:
-                resp = web.StreamResponse(status=upstream.status,
-                                          headers=out_headers)
-                resp.headers.setdefault("Cache-Control", "no-cache")
-                resp.headers.setdefault("X-Accel-Buffering", "no")
-                await resp.prepare(request)
-                stream = resp  # from here on, never return another Response
-                try:
-                    async for chunk in upstream.content.iter_any():
-                        await resp.write(chunk)
-                    await resp.write_eof()
-                except (ConnectionResetError, BrokenPipeError):
-                    # The phone locked or closed the app mid-stream; the
-                    # upstream call is cancelled by the context manager.
-                    stats["aborted"] += 1
-                    return resp
-                stats["ok"] += 1
-                return resp
-            payload = await upstream.read()
-            if upstream.status >= 400:
-                stats["failed"] += 1
+        if not _authorized(request, cfg["token"]):
+            stats["rejected"] += 1
+            _note_reject(stats, "401 token", request.remote)
+            return fail(401, "authentication_error",
+                        "invalid gateway token; set x-api-key to the token "
+                        "shown in RelayDesk settings")
+        # 0 = no cap: never answer 429. Only an explicitly configured positive
+        # limit is enforced, and it is read before the body so a flood cannot
+        # each grab a 32 MB buffer.
+        limit = int(cfg.get("max_concurrent") or 0)
+        if limit > 0 and stats["active"] >= limit:
+            stats["rejected"] += 1
+            _note_reject(stats, "429 busy", request.remote)
+            return fail(429, "overloaded_error",
+                        f"gateway busy ({stats['active']} in flight, "
+                        f"limit {limit}); retry shortly",
+                        headers={"Retry-After": "2"})
+        # Reserve the slot before the next await: reading the body suspends
+        # this coroutine, and two requests could otherwise both pass at 0.
+        stats["active"] += 1
+        reserved = True
+        try:
+            body = await asyncio.wait_for(request.read(), BODY_READ_TIMEOUT)
+        except asyncio.TimeoutError:
+            stats["failed"] += 1
+            return fail(408, "timeout_error", "request body read timed out")
+        headers = {h: request.headers[h] for h in FORWARD_HEADERS
+                   if h in request.headers}
+        # cc-switch picks the protocol by this header: without it /v1/models
+        # answers the Codex catalog and the phone picker reads nothing.
+        headers.setdefault("anthropic-version", DEFAULT_ANTHROPIC_VERSION)
+        url = _target_url(cfg, request)
+        stats["requests"] += 1
+        stats["last"] = int(time.time())
+        if request.method == "POST" and body:
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                parsed = json.loads(body)
+                if isinstance(parsed, dict) and isinstance(parsed.get("model"),
+                                                           str):
+                    entry["model"] = parsed["model"]
+        wants_stream = False
+        targets: list[str] = [""]
+        if request.method == "POST" and body:
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    wants_stream = bool(parsed.get("stream"))
+                    if isinstance(parsed.get("model"), str):
+                        entry["model"] = parsed["model"]
+        if entry["model"]:
+            catalog = await catalog_async(cfg, request.app[SESSION])
+            targets = (resolve_candidates(entry["model"], catalog)
+                       or [entry["model"]])[:MAX_ROUTE_ATTEMPTS]
+        if request.path.rstrip("/") != "/v1/messages":
+            targets = targets[:1]  # only model calls get the fallback tour
+        timeout_s = float(cfg.get("upstream_timeout_s")
+                          or DEFAULT_UPSTREAM_TIMEOUT_S)
+        # One budget for the whole call, shared by every route attempt: the
+        # phone must not wait 3 × 25 s just because one relay is hung.
+        deadline = time.monotonic() + timeout_s
+        last_status = 0
+        last_error = ""
+        for attempt, target in enumerate(targets):
+            remaining = deadline - time.monotonic()
+            if attempt and remaining <= 1.0:
+                last_error = last_error or f"upstream timed out after {int(timeout_s)}s"
+                break
+            if wants_stream:
+                # A long answer must be allowed to finish; only the wait for
+                # response headers is bounded by the retry budget.
+                call_timeout = aiohttp.ClientTimeout(
+                    total=None, connect=min(10.0, max(1.0, remaining)),
+                    sock_read=timeout_s)
             else:
-                stats["ok"] += 1
-            out_headers.pop("content-type", None)
-            return web.Response(status=upstream.status, body=payload,
-                                headers=out_headers,
-                                content_type=ctype.split(";")[0].strip())
-    except asyncio.TimeoutError:
-        if stream is not None:
-            stats["aborted"] += 1
-            return stream
+                call_timeout = aiohttp.ClientTimeout(
+                    total=max(1.0, remaining),
+                    connect=min(10.0, max(1.0, remaining)),
+                    sock_read=max(1.0, remaining))
+            attempt_body = body
+            if target and target != entry["model"]:
+                replaced = _rewrite_model_body(body, entry["model"], target)
+                if replaced is not None:
+                    attempt_body = replaced
+            entry["to"] = target or entry["model"]
+            entry["attempts"] = attempt + 1
+            stream = None  # set once response headers are on the wire
+            try:
+                async with request.app[SESSION].request(
+                        request.method, url, data=attempt_body or None,
+                        headers=headers, timeout=call_timeout) as upstream:
+                    stats["upstream_ok"] = True
+                    call_ms = int((time.monotonic() - started) * 1000)
+                    # A 5xx from a route means this route cannot serve the
+                    # model (dead relay, no quota); try the next candidate
+                    # before the phone ever sees a byte.
+                    if (upstream.status >= 500 and target
+                            and attempt + 1 < len(targets)):
+                        last_status = upstream.status
+                        _route_mark(target, False, call_ms)
+                        stats["last_error"] = (
+                            f"route {target} HTTP {upstream.status}; "
+                            "retrying another route")
+                        continue
+                    if target:
+                        _route_mark(target, True, call_ms)
+                    stats["last_error"] = (
+                        "" if upstream.status < 400 else
+                        f"upstream HTTP {upstream.status} on {request.path}")
+                    ctype = upstream.headers.get("content-type",
+                                                 "application/json")
+                    out_headers = {h: upstream.headers[h] for h in PASS_HEADERS
+                                   if h in upstream.headers}
+                    out_headers.update(CORS_HEADERS)
+                    if target:
+                        # Which route actually answered, and whether a
+                        # fallback happened: the phone-side debugging trail
+                        # without reading gateway logs.
+                        out_headers["x-relaydesk-route"] = target
+                        if attempt:
+                            out_headers["x-relaydesk-attempts"] = str(
+                                attempt + 1)
+                    if "text/event-stream" in ctype:
+                        entry["stream"] = True
+                        entry["status"] = upstream.status
+                        resp = web.StreamResponse(status=upstream.status,
+                                                  headers=out_headers)
+                        resp.headers.setdefault("Cache-Control", "no-cache")
+                        resp.headers.setdefault("X-Accel-Buffering", "no")
+                        await resp.prepare(request)
+                        stream = resp  # from here: never return another Response
+                        try:
+                            async for chunk in upstream.content.iter_any():
+                                await resp.write(chunk)
+                            await resp.write_eof()
+                        except (ConnectionResetError, BrokenPipeError):
+                            # The phone locked or closed the app mid-stream; the
+                            # upstream call is cancelled by the context manager.
+                            stats["aborted"] += 1
+                            return resp
+                        stats["ok"] += 1
+                        return resp
+                    payload = await upstream.read()
+                    if upstream.status >= 400:
+                        stats["failed"] += 1
+                    else:
+                        stats["ok"] += 1
+                    if (request.path.rstrip("/") == "/v1/models"
+                            and upstream.status < 400):
+                        payload = _normalize_models_payload(payload)
+                        # Keep the last good catalog: when cc-switch restarts
+                        # the phone picker still has model ids to offer.
+                        with contextlib.suppress(ValueError,
+                                                 UnicodeDecodeError):
+                            _store_catalog(cfg["upstream"].rstrip("/"),
+                                           _parse_catalog(json.loads(payload)))
+                    out_headers.pop("content-type", None)
+                    entry["status"] = upstream.status
+                    return web.Response(status=upstream.status, body=payload,
+                                        headers=out_headers,
+                                        content_type=ctype.split(";")[0].strip())
+            except asyncio.TimeoutError:
+                last_error = f"upstream timed out after {int(timeout_s)}s"
+                stats["last_error"] = (
+                    f"route {target} timed out" if target else last_error)
+                if target:
+                    _route_mark(target, False,
+                                int((time.monotonic() - started) * 1000))
+                if stream is not None:
+                    stats["aborted"] += 1
+                    return stream
+                if (target and attempt + 1 < len(targets)
+                        and deadline - time.monotonic() > 1.0):
+                    continue
+                stats["failed"] += 1
+                return fail(504, "timeout_error", last_error)
+            except aiohttp.ClientError as exc:
+                last_error = f"upstream unreachable: {type(exc).__name__}"
+                stats["upstream_ok"] = False
+                stats["last_error"] = last_error
+                if target:
+                    _route_mark(target, False,
+                                int((time.monotonic() - started) * 1000))
+                if stream is not None:
+                    # Headers already sent: writing a second response here
+                    # would corrupt the chunked stream, so close and report by
+                    # disconnect.
+                    stats["aborted"] += 1
+                    with contextlib.suppress(Exception):
+                        await stream.write_eof()
+                    return stream
+                if target and attempt + 1 < len(targets):
+                    continue
+                # A phone that cannot read the catalog cannot pick a model
+                # either; serving the last good copy beats a dead picker while
+                # cc-switch restarts. The header says the data is stale.
+                if request.path.rstrip("/") == "/v1/models":
+                    cached = _cached_catalog(cfg["upstream"].rstrip("/"))
+                    if cached and cached.get("ids"):
+                        ids = cached["ids"]
+                        body_out = json.dumps({
+                            "data": [{"type": "model", "id": model_id,
+                                      "display_name": cached.get(
+                                          "display", {}).get(model_id,
+                                                             model_id),
+                                      "created_at": "2025-01-01T00:00:00Z"}
+                                     for model_id in ids],
+                            "first_id": ids[0], "last_id": ids[-1],
+                            "has_more": False,
+                        }, ensure_ascii=False).encode("utf-8")
+                        stats["ok"] += 1
+                        entry["status"] = 200
+                        entry["cached"] = True
+                        return web.Response(
+                            status=200, body=body_out,
+                            headers={**CORS_HEADERS,
+                                     "x-relaydesk-cached": "1"},
+                            content_type="application/json")
+                stats["failed"] += 1
+                _note_reject(stats, "502 upstream", request.remote)
+                return fail(502, "api_error",
+                            f"upstream {cfg['upstream']} unreachable: "
+                            f"{type(exc).__name__}")
+        # Every candidate route answered 5xx: report the last status, which is
+        # the one the user's model actually hit.
         stats["failed"] += 1
-        return _error(504, "timeout_error", "upstream timed out")
-    except aiohttp.ClientError as exc:
-        if stream is not None:
-            # Headers already sent: writing a second response here would
-            # corrupt the chunked stream, so close and report by disconnect.
-            stats["aborted"] += 1
-            with contextlib.suppress(Exception):
-                await stream.write_eof()
-            return stream
-        stats["failed"] += 1
-        _note_reject(stats, "502 upstream", request.remote)
-        return _error(502, "api_error",
-                      f"upstream {cfg['upstream']} unreachable: "
-                      f"{type(exc).__name__}")
+        stats["last_error"] = (f"all {len(targets)} routes failed; last HTTP "
+                               f"{last_status}")
+        return fail(last_status if last_status >= 500 else 502, "api_error",
+                    f"no route could serve {entry['model']} "
+                    f"(last upstream HTTP {last_status})")
     finally:
-        stats["active"] -= 1
+        entry["ms"] = int((time.monotonic() - started) * 1000)
+        _note_request(stats, entry)
+        if reserved:
+            stats["active"] -= 1
 
 
 @web.middleware
@@ -426,44 +935,320 @@ async def _health(request: web.Request) -> web.Response:
     cfg = request.app[CFG]
     stats = dict(request.app[STATS])
     if not _authorized(request, cfg["token"]):
-        return web.json_response({"ok": True})
+        return web.json_response({"ok": True}, headers=dict(CORS_HEADERS))
     stats["uptime"] = max(0, int(time.time()) - stats.pop("started", 0))
-    resp = web.json_response({"ok": True, "upstream": cfg["upstream"],
-                              "port": cfg["port"], "stats": stats})
+    catalog = _cached_catalog(cfg["upstream"].rstrip("/")) or {}
+    health = route_health()
+    resp = web.json_response(
+        {"ok": True, "upstream": cfg["upstream"], "port": cfg["port"],
+         # What the phone picker last saw, and whether the last proxied call
+         # actually reached the upstream: one glance explains "手机连不上".
+         "models": len(catalog.get("ids") or []),
+         "upstream_ok": stats.get("upstream_ok"),
+         "last_error": stats.get("last_error", ""),
+         "upstream_timeout_s": cfg.get("upstream_timeout_s"),
+         "routes": health,
+         "stats": stats}, headers=dict(CORS_HEADERS))
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+async def _preflight(request: web.Request) -> web.Response:
+    """CORS preflight: a phone browser will not POST a custom header without it."""
+    return web.Response(status=204, headers=dict(CORS_HEADERS))
 
 
 PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RelayDesk 模型共享</title>
-<style>body{font-family:system-ui;background:#111;color:#eee;margin:0;padding:24px;
-line-height:1.7}code{background:#222;padding:2px 6px;border-radius:4px;
-word-break:break-all}.box{border:1px solid #333;border-radius:10px;padding:16px;
-margin:16px 0}button{padding:10px 18px;border:0;border-radius:6px;background:#0a84ff;
-color:#fff;font-size:15px}</style></head><body>
+<style>
+:root{color-scheme:dark}
+body{font-family:system-ui,-apple-system,"PingFang SC",sans-serif;background:#0f1218;
+color:#e8ecf2;margin:0;padding:18px 14px 40px;line-height:1.6;max-width:640px}
+h2{font-size:19px;margin:4px 0 14px}
+h3{font-size:15px;margin:0 0 8px;color:#9fb0c8}
+.card{border:1px solid #26303f;background:#151b24;border-radius:12px;
+padding:14px;margin:12px 0}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px 0}
+.k{color:#8b9bb4;min-width:68px;font-size:13px}
+code{background:#0b0f14;border:1px solid #26303f;padding:3px 7px;border-radius:6px;
+word-break:break-all;font-size:13px}
+button{padding:8px 14px;border:1px solid #2f6fd0;border-radius:8px;background:#1b63c8;
+color:#fff;font-size:14px}
+button.ghost{background:transparent;border-color:#33415a;color:#c6d3e6;padding:6px 10px;
+font-size:12px}
+#send{width:100%;margin-top:10px;padding:11px;font-size:15px}
+select,textarea,input{width:100%;box-sizing:border-box;margin-top:6px;padding:10px;
+border-radius:8px;border:1px solid #2b374a;background:#0b0f14;color:#e8ecf2;
+font-size:14px;font-family:inherit}
+textarea{resize:vertical}
+label{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:13px;
+color:#a9b8cd}
+label input{width:auto;margin:0}
+.result{margin-top:10px;font-size:13px;white-space:pre-wrap;word-break:break-word;
+min-height:20px}
+.meta{color:#8b9bb4;font-size:12px}
+.ok{color:#4ade80}.bad{color:#f87171}
+.hint{color:#7c8ba1;font-size:12px;margin:8px 0 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;font-size:13px}
+</style></head><body>
 <h2>RelayDesk 模型共享</h2>
-<div class="box"><div>协议：<code>Anthropic Messages</code></div>
-<div>Base URL：<code id="base">%(base)s</code></div>
-<div>API Key：<code id="tok">%(token)s</code></div>
-<div>模型：<code>claude-sonnet-4-5</code> / <code>claude-opus-4-1</code> /
-<code>claude-haiku-4-5</code> / <code>claude-fable-5</code></div></div>
-<button onclick="navigator.clipboard.writeText(document.getElementById('base').
-textContent);this.textContent='已复制'">复制地址</button>
-<p style="opacity:.6">把 Base URL 和 API Key 填进手机 App 即可；本页不代理别的接口。</p>
+
+<div class="card">
+  <div class="row"><span class="k">协议</span><span>Anthropic Messages</span></div>
+  <div class="row"><span class="k">Base URL</span><code id="base">{{BASE}}</code>
+    <button class="ghost" data-copy="base">复制</button></div>
+  <div class="row"><span class="k">API Key</span><code id="tok">{{TOKEN}}</code>
+    <button class="ghost" data-copy="tok">复制</button></div>
+  <div class="row"><span class="k">上游</span><span class="meta">{{UPSTREAM}}</span></div>
+  <p class="hint">手机 App 里协议选 <b>Anthropic</b>，填入上面的地址和 Key。
+  模型列表见下方自检框（value 就是模型 id）。</p>
+  <p class="hint">{{OTHER_URLS}}</p>
+</div>
+
+<div class="card">
+  <h3>连通性自检（在这台手机上真跑一次）</h3>
+  <select id="model">{{MODEL_OPTIONS}}</select>
+  <input id="modelManual" placeholder="或手填模型 id（可留空）">
+  <textarea id="prompt" rows="2">用一句话介绍你自己</textarea>
+  <label><input type="checkbox" id="stream" checked> 流式显示（SSE）</label>
+  <button id="send">发送测试</button>
+  <div id="result" class="result"></div>
+</div>
+
+<div class="card">
+  <h3>网关状态</h3>
+  <div id="stats" class="meta">加载中…</div>
+</div>
+<p class="hint">本页只用于配置与自检，不代理其它接口；令牌泄漏后可在桌面端「重置令牌」。</p>
+
+<script>
+(function () {
+  var BASE = {{BASE_JSON}};
+  var TOKEN = {{TOKEN_JSON}};
+  var MODELS = {{MODELS_JSON}};
+  var out = document.getElementById('result');
+  var statsEl = document.getElementById('stats');
+
+  function esc(t) { return String(t == null ? '' : t); }
+  function show(html) { out.innerHTML = html; }
+  function fmtMs(ms) { return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'; }
+
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var el = document.getElementById(btn.getAttribute('data-copy'));
+      var text = el.textContent;
+      var done = function () { btn.textContent = '已复制'; setTimeout(function () {
+        btn.textContent = '复制'; }, 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, done);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta); done();
+      }
+    });
+  });
+
+  function currentModel() {
+    var manual = document.getElementById('modelManual').value.trim();
+    if (manual) return manual;
+    var sel = document.getElementById('model');
+    return sel && sel.value ? sel.value : '';
+  }
+
+  function health() {
+    fetch('/health', { headers: { 'x-api-key': TOKEN } })
+      .then(function (r) { return r.json(); })
+      .then(function (b) {
+        var s = b.stats || {};
+        var up = b.upstream_ok === false ? '<span class="bad">上游不可达</span>'
+          : (b.upstream_ok === true ? '<span class="ok">上游正常</span>' : '上游未探测');
+        statsEl.innerHTML =
+          '<div class="grid"><div>网关 ' + up + '</div>' +
+          '<div>模型 ' + esc(b.models || 0) + ' 个</div>' +
+          '<div>请求 ' + esc(s.requests || 0) + '</div>' +
+          '<div>成功 ' + esc(s.ok || 0) + ' / 失败 ' + esc(s.failed || 0) + '</div>' +
+          '<div>进行中 ' + esc(s.active || 0) + '</div>' +
+          '<div>已运行 ' + Math.floor((s.uptime || 0) / 60) + ' 分钟</div></div>' +
+          (b.last_error ? '<div class="bad" style="margin-top:6px">最近错误：' +
+            esc(b.last_error) + '</div>' : '');
+      })
+      .catch(function (e) { statsEl.textContent = '状态读取失败：' + e; });
+  }
+
+  function renderText(text) {
+    show('<div class="meta" id="metaLine"></div><div id="answer"></div>');
+    document.getElementById('answer').textContent = text;
+  }
+
+  document.getElementById('send').addEventListener('click', function () {
+    var model = currentModel();
+    var prompt = document.getElementById('prompt').value || 'ping';
+    if (!model) { show('<span class="bad">先选一个模型，或手填模型 id</span>'); return; }
+    var btn = this; btn.disabled = true; btn.textContent = '请求中…';
+    var body = {
+      model: model,
+      max_tokens: 256,
+      messages: [{ role: 'user', content: prompt }]
+    };
+    var streamBox = document.getElementById('stream');
+    if (streamBox.checked) body.stream = true;
+    var started = Date.now();
+    fetch('/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': TOKEN,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify(body)
+    }).then(function (resp) {
+      var ms = Date.now() - started;
+      if (!resp.ok) {
+        return resp.text().then(function (t) {
+          show('<span class="bad">HTTP ' + resp.status + '</span> · ' +
+               fmtMs(ms) + '<br><code>' + esc(t.slice(0, 800)) + '</code>');
+        });
+      }
+      if (!body.stream) {
+        return resp.json().then(function (j) {
+          var text = (j.content || []).filter(function (c) {
+            return c.type === 'text';
+          }).map(function (c) { return c.text; }).join('');
+          var used = (j.usage && j.usage.output_tokens) || 0;
+          show('<span class="ok">HTTP 200</span> · ' + fmtMs(ms) +
+               ' · 模型 <b>' + esc(j.model || model) + '</b> · ' +
+               used + ' tokens<br><br>' + esc(text || '（空回复）'));
+        });
+      }
+      // SSE: read the stream and show deltas as they land.
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder();
+      var buf = '', text = '', usedModel = model;
+      show('<span class="meta">流式接收中…</span>');
+      function pump() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) {
+            show('<span class="ok">HTTP 200</span> · ' + fmtMs(Date.now() - started) +
+                 ' · 模型 <b>' + esc(usedModel) + '</b>（流式）<br><br>' +
+                 esc(text || '（空回复）'));
+            return;
+          }
+          buf += decoder.decode(chunk.value, { stream: true });
+          var lines = buf.split('\\n');
+          buf = lines.pop();
+          lines.forEach(function (line) {
+            if (line.indexOf('data:') !== 0) return;
+            var raw = line.slice(5).trim();
+            if (!raw) return;
+            try {
+              var ev = JSON.parse(raw);
+              if (ev.type === 'message_start' && ev.message) {
+                usedModel = ev.message.model || usedModel;
+              } else if (ev.type === 'content_block_delta' &&
+                         ev.delta && ev.delta.type === 'text_delta') {
+                text += ev.delta.text || '';
+                show('<div class="meta">流式接收中 · ' +
+                     fmtMs(Date.now() - started) + '</div><div>' +
+                     esc(text) + '</div>');
+              }
+            } catch (e) {}
+          });
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (e) {
+      show('<span class="bad">请求失败：' + esc(e) + '</span>');
+    }).then(function () {
+      btn.disabled = false; btn.textContent = '发送测试'; health();
+    });
+  });
+
+  var count = document.getElementById('model');
+  if (count && !count.options.length) {
+    count.innerHTML = '<option value="">（上游未返回模型列表，请手填）</option>';
+  }
+  health();
+})();
+</script>
 </body></html>"""
+
+
+def _model_options(catalog: dict) -> str:
+    """Phone picker entries: reachable routes first, dead ones marked.
+
+    The upstream order lists the LAN relays first, and in this environment the
+    relay peer can be hung; a user picking the top entry would sit through a
+    timeout. Direct local routes answer, so they come first.
+    """
+    ids = list(catalog.get("ids") or [])
+    index_of = {model_id: i for i, model_id in enumerate(ids)}
+
+    def score(model_id: str) -> tuple[int, int, int]:
+        state = _route_state(model_id)
+        health_rank = 0 if state is True else (2 if state is False else 1)
+        route_rank = 0 if _is_direct_route(model_id) else 1
+        return (health_rank, route_rank, index_of.get(model_id, 0))
+
+    rows = []
+    for model_id in sorted(ids, key=score):
+        display = _display_with_health(model_id, catalog)
+        rows.append(
+            f'<option value="{html.escape(model_id)}">'
+            f'{html.escape(display)}</option>')
+    return "".join(rows)
+
+
+def _phone_base_url(request: web.Request, port: int) -> tuple[str, list[str]]:
+    """The address the phone can actually reach, plus any other candidates.
+
+    `lan_urls()` lists the primary interface first, which is wrong on a
+    tethered phone: it called in on 192.168.137.1 while the page advertised
+    the Wi-Fi address. The request's own Host header is attacker-controlled,
+    but it is only used when it names an IPv4 this machine really holds.
+    """
+    host = (request.headers.get("host") or "").strip()
+    candidates = lan_urls(port)
+    ours: set[str] = set()
+    with contextlib.suppress(Exception):
+        from . import local_ipv4s
+        ours.update(local_ipv4s())
+        ours.update(_adapter_ipv4s())
+    parts = urlsplit("//" + host) if host else None
+    hostname = (parts.hostname if parts else "") or ""
+    if hostname in ("127.0.0.1", "localhost") or hostname in ours:
+        base = f"{request.scheme}://{host}"
+        others = [url for url in candidates if url != base]
+        return base, others
+    return (candidates[0], candidates[1:]) if candidates else ("", [])
 
 
 async def _index(request: web.Request) -> web.Response:
     cfg = request.app[CFG]
     if not _authorized(request, cfg["token"], allow_query=True):
         return web.Response(status=401, text="需要令牌：/?token=<令牌>",
-                            content_type="text/plain")
-    # Never trust the Host header: it is attacker-controlled and would be
-    # echoed into the page the phone then copies.
-    base = lan_urls(cfg["port"])[0] if cfg.get("port") else ""
-    body = PAGE % {"base": html.escape(base), "token": html.escape(cfg["token"])}
-    resp = web.Response(text=body, content_type="text/html")
+                            content_type="text/plain",
+                            headers=dict(CORS_HEADERS))
+    # The Host header is only echoed when it is one of our own addresses, so a
+    # poisoned Host cannot put a hostile URL in front of the user.
+    base, others = _phone_base_url(request, cfg["port"]) if cfg.get("port") \
+        else ("", [])
+    catalog = await catalog_async(cfg, request.app[SESSION], timeout=2.0)
+    other_text = ("其它网卡地址：" + "、".join(others)) if others else ""
+    page = (PAGE
+            .replace("{{BASE_JSON}}", json.dumps(base))
+            .replace("{{TOKEN_JSON}}", json.dumps(cfg["token"]))
+            .replace("{{MODELS_JSON}}", json.dumps(catalog.get("ids") or [],
+                                                   ensure_ascii=False))
+            .replace("{{MODEL_OPTIONS}}", _model_options(catalog))
+            .replace("{{OTHER_URLS}}", html.escape(other_text))
+            .replace("{{BASE}}", html.escape(base))
+            .replace("{{TOKEN}}", html.escape(cfg["token"]))
+            .replace("{{UPSTREAM}}", html.escape(cfg["upstream"])))
+    resp = web.Response(text=page, content_type="text/html")
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
@@ -490,6 +1275,9 @@ def make_model_app(store, cfg: dict | None = None) -> web.Application:
     app.on_cleanup.append(_on_cleanup)
     app.router.add_post("/v1/messages", _proxy)
     app.router.add_get("/v1/models", _proxy)
+    # Any other /v1 path (an OpenAI-compatible client, a typo) must still get
+    # an answer that says what this gateway speaks, not a bare 404 page.
+    app.router.add_route("OPTIONS", "/v1/{tail:.*}", _preflight)
     app.router.add_get("/health", _health)
     app.router.add_get("/", _index)
     return app
@@ -667,15 +1455,50 @@ def pair_text(cfg: dict) -> str:
     return f"{base}/?token={quote(cfg['token'])}"
 
 
+def _catalog_for(cfg: dict) -> dict:
+    """Catalog for the CLI/GUI: cached copy, refreshed at most once per click."""
+    return catalog_sync(cfg, timeout=2.0)
+
+
+def _rows_from_catalog(catalog: dict) -> list[dict]:
+    rows = []
+    for model_id in catalog.get("ids") or []:
+        rows.append({"id": model_id,
+                     "short": _short_model(model_id),
+                     "display": catalog.get("display", {}).get(model_id,
+                                                               model_id)})
+    return rows
+
+
+def cached_models(store) -> list[dict]:
+    """Catalog rows from the in-process cache only: no network on the GUI thread."""
+    cfg = load_config(store)
+    return _rows_from_catalog(_cached_catalog(cfg["upstream"].rstrip("/"))
+                              or _empty_catalog())
+
+
+def models_list(store) -> list[dict]:
+    """Ids + display names for `flix models list` and the GUI copy button."""
+    cfg = load_config(store)
+    return _rows_from_catalog(_catalog_for(cfg))
+
+
 def status_payload(store) -> dict:
     cfg = load_config(store)
     live = probe(cfg["port"], cfg["token"])
+    catalog = _cached_catalog(cfg["upstream"].rstrip("/")) or {}
     return {"ok": True, "enabled": bool(cfg["enabled"]), "port": cfg["port"],
             "upstream": cfg["upstream"], "token": cfg["token"],
             "max_body_mb": cfg["max_body_mb"],
             "max_concurrent": cfg.get("max_concurrent", DEFAULT_MAX_CONCURRENT),
             "allow_remote_upstream": cfg["allow_remote_upstream"],
             "urls": lan_urls(cfg["port"]), "pair": pair_text(cfg),
+            "models": len(catalog.get("ids") or []),
+            "model_ids": (catalog.get("ids") or [])[:40],
+            "routes": route_health(),
+            "upstream_timeout_s": cfg.get("upstream_timeout_s"),
             "listening": live.get("listening", False),
+            "upstream_ok": live.get("upstream_ok"),
+            "last_error": live.get("last_error", ""),
             "stats": live.get("stats", {}),
             "detail": live.get("detail", "")}

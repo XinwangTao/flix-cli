@@ -2024,13 +2024,24 @@ class MainWindow(QMainWindow):
             if not stats:
                 return
             mins = int(stats.get("uptime", 0)) // 60
+            upstream_ok = live.get("upstream_ok")
+            upstream = ("上游正常" if upstream_ok
+                        else ("上游不可达" if upstream_ok is False
+                              else "上游未探测"))
+            if live.get("models"):
+                upstream += f"（{live['models']} 个模型）"
             no = "\n请求 "
             self.model_status.setText(
                 self.model_status.text() + no +
                 f"{stats.get('requests', 0)}（成功 {stats.get('ok', 0)}，"
                 f"失败 {stats.get('failed', 0)}，拒绝 {stats.get('rejected', 0)}，"
                 f"超限 {stats.get('too_large', 0)}）"
-                f"｜进行中 {stats.get('active', 0)}｜已运行 {mins} 分钟")
+                f"｜进行中 {stats.get('active', 0)}｜{upstream}"
+                f"｜已运行 {mins} 分钟")
+            # Last unexplained failure, if the last call left one behind.
+            if live.get("last_error") and stats.get("failed"):
+                self.model_status.setText(
+                    self.model_status.text() + f"\n最近错误：{live['last_error']}")
 
         thread = ApiThread(lambda: probe(port, token, timeout=2.0))
         thread.result.connect(done)
@@ -2105,16 +2116,56 @@ class MainWindow(QMainWindow):
                 f"{result['refused']}")
 
     def copy_model_config(self):
-        from .model_gateway import lan_urls
+        """Copy a paste-ready block for the phone.
+
+        The model list comes from the live catalog: the old hardcoded
+        claude-* names stopped resolving once the stack was re-routed, and a
+        phone told to use them answered 503. Short names are what a person
+        types, full ids are what the wire needs, so both stay available.
+        """
+        from .model_gateway import cached_models, lan_urls
         cfg = self._model_cfg()
         url = lan_urls(cfg["port"])[0]
-        text = ("协议：Anthropic Messages\n"
-                f"Base URL：{url}\n"
-                f"API Key：{cfg['token']}\n"
-                "模型：claude-sonnet-4-5 / claude-opus-4-1 / "
-                "claude-haiku-4-5 / claude-fable-5")
-        QApplication.clipboard().setText(text)
-        self.model_status.setText("手机配置已复制到剪贴板")
+        try:
+            with self._model_store() as store:
+                rows = cached_models(store)
+        except Exception:  # noqa: BLE001 - copying must work even if store breaks
+            rows = []
+        if rows:
+            self._copy_model_text(url, cfg["token"], rows)
+            return
+        # Cache cold (first use this process): fetch off the UI thread.
+        self.model_status.setText("正在读取上游模型列表…")
+
+        def work():
+            from .model_gateway import models_list
+            with self._model_store() as store:
+                return models_list(store)
+
+        thread = ApiThread(work)
+        thread.result.connect(
+            lambda got: self._copy_model_text(url, cfg["token"], got or []))
+        thread.failed.connect(
+            lambda _msg: self._copy_model_text(url, cfg["token"], []))
+        self._model_copy_thread = thread
+        thread.start()
+
+    def _copy_model_text(self, url: str, token: str, rows: list) -> None:
+        lines = ["协议：Anthropic Messages",
+                 f"Base URL：{url}",
+                 f"API Key：{token}"]
+        if rows:
+            lines.append(f"模型（短名可直接填，共 {len(rows)} 个）：")
+            for row in rows[:8]:
+                lines.append(f"  {row['short']}")
+            if len(rows) > 8:
+                lines.append("  ……其余见桌面端「模型共享」或 flix models list")
+        else:
+            lines.append("模型：上游暂无列表；手机打开自检页可看到实时列表")
+        QApplication.clipboard().setText("\n".join(lines))
+        self.model_status.setText(
+            f"手机配置已复制（含 {len(rows)} 个模型）" if rows
+            else "手机配置已复制；上游暂无模型列表，可在自检页刷新")
 
     def reset_model_token(self):
         from .model_gateway import load_config, port_open, reset_token

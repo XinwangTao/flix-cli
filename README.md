@@ -154,17 +154,33 @@ GUI 通过 `127.0.0.1:8898` Desktop API 工作，CLI/MCP 与 GUI 读取同一状
 ## 手机共享模型（局域网网关）
 
 把本机 cc-switch 的模型共享给同网段的手机：`flix models start` 起一个
-Anthropic Messages 端点（默认 `18993`），所有请求原样转发到本机
-`127.0.0.1:15721`，模型映射、账号分流和计费仍由 cc-switch 负责，RelayDesk 只保存
-一个访问令牌。
+Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1:15721`，
+模型映射、账号分流和计费仍由 cc-switch 负责，RelayDesk 只保存一个访问令牌。
 
-- 手机端：协议选 Anthropic，Base URL 填 `http://<本机IP>:18993`，API Key 填设置页里的令牌。
+- 手机端：协议选 Anthropic，Base URL 填 `http://<本机IP>:18993`，API Key 填令牌。
+  不确定填哪个地址时，用手机浏览器打开 `http://<本机IP>:18993/?token=<令牌>`：
+  页面会按手机**实际访问用的地址**显示 Base URL/令牌、实时模型列表，并带一个
+  「发送测试」按钮（在手机上真跑一次 手机→网关→cc-switch→模型，流式回显）。
+- 模型名：`GET /v1/models` 是 cc-switch 当前 Claude 侧的实时目录（完整 id 形如
+  `ccs-claude-<路由>--<模型>`）。网关接受完整 id、**短名**（`glm-5.3-flash`）和旧版
+  `claude-*` 别名（`claude-sonnet-4-5`→glm-5.3、`claude-opus-4-1`→glm-5.3-flash、
+  `claude-haiku-4-5`→kimi-k2.7-code、`claude-fable-5`→deepseek-v4.1-flash），
+  短名会解析到实际可用的那条路由。
+- 路由回退：同一模型常有多条路由（本机直连 / 经另一台机器的中继）。某条路由 5xx 时
+  自动换下一条再回给手机；失败路由记住 10 分钟，期间短名优先走好的那条，
+  `/v1/models` 的 `display_name` 标注「（当前不通）」。成功响应的
+  `x-relaydesk-route` 头写明最终用的是哪条路由。
+- 超时预算：`upstream_timeout_s`（默认 180s，范围 10–900）是一次非流式请求的**总**预算，
+  多条路由共用，不会每条各等一次；流式请求只按读取空闲时间计。
 - 令牌：首次开启自动生成；`flix models token --reset` 或设置页「重置令牌」轮换。
-- 只开放 `POST /v1/messages` 与 `GET /v1/models`；OpenAI 兼容路径不提供。
+- 只开放 `POST /v1/messages` 与 `GET /v1/models`；OpenAI 兼容路径不提供。CORS 预检与
+  `Access-Control-Allow-*` 已放行，手机浏览器/WebView 可直接调用。
 - **并发不设上限（默认）**：网关照单全收，不再回 429；上游 cc-switch 自己排队。需要给
   单个令牌限流时显式设 `--max-concurrent 1..32`（`flix models start --max-concurrent N`）。
-- GUI：设置页「模型共享」开关 + 扫码/复制配置；`serve --model-port 18993` 供无界面部署。
-- 状态：`flix models status`（含监听、地址、令牌、并发上限）。
+- GUI：设置页「模型共享」开关 + 扫码/复制配置（复制内容含实时模型短名）；
+  `serve --model-port 18993` 供无界面部署。
+- 状态与诊断：`flix models status`（监听、地址、令牌、上游链路、模型数、最近请求的
+  耗时/状态/路由），`flix models list`（实时模型短名与完整 id）。
 
 ## 自动更新
 

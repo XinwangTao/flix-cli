@@ -1110,10 +1110,27 @@ async def cmd_serve(args) -> int:
 
 def cmd_models(args) -> int:
     """LAN model gateway: phones talk Anthropic Messages, cc-switch does the rest."""
-    from .model_gateway import (lan_urls, load_config, reset_token,
-                                run_gateway, save_config, status_payload)
+    from .model_gateway import (lan_urls, load_config, models_list,
+                                reset_token, run_gateway, save_config,
+                                status_payload)
     action = getattr(args, "action", None) or "status"
     store = Store()
+    if action == "list":
+        try:
+            rows = models_list(store)
+        finally:
+            store.close()
+        if args.json:
+            emit({"ok": True, "count": len(rows), "models": rows}, True)
+            return 0
+        if not rows:
+            print("上游没有返回模型列表：检查 cc-switch 是否在运行（默认 127.0.0.1:15721）")
+            return 0
+        for row in rows:
+            print(f"{row['short']:<32} {row['id']}")
+            print(f"{'':<32} {row['display']}")
+        print(f"\n共 {len(rows)} 个；手机 App 里填短名或完整 id 都可以。")
+        return 0
     if action == "start":
         changes = {"enabled": True}
         if args.port:
@@ -1161,6 +1178,16 @@ def cmd_models(args) -> int:
             print(f"并发上限: {payload.get('max_concurrent') or '无限制'}")
             print(f"地址: {', '.join(payload['urls'])}")
             print(f"令牌: {payload['token']}")
+            if payload["listening"]:
+                upstream_ok = payload.get("upstream_ok")
+                upstream_text = ("正常" if upstream_ok
+                                 else ("不可达" if upstream_ok is False
+                                       else "未探测"))
+                print(f"上游链路: {upstream_text}"
+                      f"  模型: {payload.get('models', 0)} 个"
+                      f"（flix models list 查看）")
+                if payload.get("last_error"):
+                    print(f"最近错误: {payload['last_error']}")
             stats = payload.get("stats") or {}
             if stats:
                 mins = int(stats.get("uptime", 0)) // 60
@@ -1172,6 +1199,15 @@ def cmd_models(args) -> int:
                     last = recent[-1]
                     print(f"最近拒绝: {last.get('kind', '?')} ← "
                           f"{last.get('remote') or '本机'}")
+                # The last few proxied calls answer "手机为什么没反应":
+                # status, latency and which model it actually asked for.
+                calls = stats.get("recent_requests") or []
+                for call in calls[-3:]:
+                    model = call.get("to") or call.get("model") or "-"
+                    print(f"  · {call.get('ms', 0)}ms  {call.get('status', 0)}  "
+                          f"{model}  ← {call.get('remote') or '本机'}"
+                          + ("  流式" if call.get("stream") else "")
+                          + (f"  ({call['error']})" if call.get("error") else ""))
             if payload.get("detail") and not payload["listening"]:
                 print(f"提示: {payload['detail']}")
             return 0
@@ -1514,7 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
     p = add("models", "LAN model gateway for phones: Anthropic Messages "
                       "proxied to the local cc-switch proxy", cmd_models)
     p.add_argument("action", nargs="?", default="status",
-                   choices=["start", "stop", "status", "token"])
+                   choices=["start", "stop", "status", "token", "list"])
     p.add_argument("--port", type=int, default=None,
                    help="listen port (default 18993)")
     p.add_argument("--upstream", default=None,
