@@ -272,6 +272,36 @@ def check_page() -> None:
         record("自检页", False, f"{type(exc).__name__}: {exc}")
 
 
+def _page_token(ws_url: str) -> str:
+    """读页面里内嵌的 TOKEN，用来确认这个标签页是不是同一个网关。"""
+    import asyncio
+
+    import aiohttp
+
+    async def read() -> str:
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(ws_url, timeout=10) as ws:
+                # 注意：页面的 TOKEN/BASE 都在 IIFE 闭包里，全局取不到；
+                # 令牌要从 DOM 里那个 <code id="tok"> 读。
+                await ws.send_json({"id": 1, "method": "Runtime.evaluate",
+                                    "params": {"expression":
+                                        "(document.getElementById('tok') || {}).textContent || ''",
+                                        "returnByValue": True}})
+                while True:
+                    message = await ws.receive()
+                    if message.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    reply = json.loads(message.data)
+                    if reply.get("id") == 1:
+                        return str((reply.get("result", {})
+                                    .get("result", {}).get("value")) or "")
+
+    try:
+        return asyncio.run(read())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def check_page_consistency(health: dict | None, served: list[str]) -> None:
     """自检页上显示的模型数，必须和网关真正服务的条数一致。
 
@@ -300,12 +330,25 @@ def check_page_consistency(health: dict | None, served: list[str]) -> None:
                "chrome_devtools_remote 后可校验）")
         return
 
+    # 只认**被测目标自己**的页面。以前只按端口匹配，于是拿对端跑验收时，
+    # 实际读的是浏览器里开着的那台**本机**页面（两边都是 11，凑巧通过）——假通过。
+    # 按 URL 前缀匹配也不行：本机验收时 BASE 是 127.0.0.1，而手机页面用的是
+    # 192.168.137.1（同一个网关的另一个地址）。所以改成**比对页面内嵌的令牌**：
+    # 令牌一致 = 同一个网关实例，这才是可靠的判据。
+    candidates = [target for target in targets
+                  if target.get("type") == "page"
+                  and str(PORT) in str(target.get("url") or "")]
     page = None
-    for target in targets:
-        if target.get("type") == "page" and str(PORT) in (target.get("url") or ""):
-            page = target
+    if candidates:
+        try:
+            page = next(
+                target for target in candidates
+                if _page_token(target["webSocketDebuggerUrl"]) == TOKEN)
+        except Exception:  # noqa: BLE001
+            page = None
     if page is None:
-        record("页面与后端一致", None, "跳过（浏览器里没开着自检页）")
+        record("页面与后端一致", None,
+               f"跳过（浏览器里没有打开目标 {BASE} 的自检页）")
         return
 
     async def read_page_state(ws_url: str) -> tuple[str, int]:
