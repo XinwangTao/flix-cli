@@ -899,7 +899,33 @@ def _new_stats() -> dict:
             "aborted": 0, "too_large": 0, "active": 0, "last": 0,
             "started": int(time.time()), "recent": [],
             "recent_requests": [], "upstream_ok": None, "last_error": "",
-            "auth_fails": {}}
+            "auth_fails": {}, "inflight": {}}
+
+
+def _enter_active(stats: dict, request) -> str:
+    """记录一个在途请求，并让 active 由登记表推导（自然自愈）。
+
+    原来是裸的 += / -=，异常路径一旦漏减就会永久漂移（实测出现过 active 卡在 1）。
+    现在以 inflight 登记表为准：任何收尾都会 pop，健康检查再按时间清理陈旧项。
+    """
+    key = f"{id(request)}"
+    stats.setdefault("inflight", {})[key] = time.monotonic()
+    stats["active"] = len(stats["inflight"])
+    return key
+
+
+def _leave_active(stats: dict, key: str) -> None:
+    stats.setdefault("inflight", {}).pop(key, None)
+    stats["active"] = len(stats["inflight"])
+
+
+def _sweep_active(stats: dict, stale_after: float) -> None:
+    """清掉超过 stale_after 还没收尾的登记项（进程被挂起/取消等极端情况）。"""
+    inflight = stats.setdefault("inflight", {})
+    now = time.monotonic()
+    for key in [k for k, at in inflight.items() if now - float(at) > stale_after]:
+        inflight.pop(key, None)
+    stats["active"] = len(inflight)
 
 
 def _auth_block_remaining(stats: dict, remote: str) -> int:
@@ -1159,7 +1185,7 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                         headers={"Retry-After": "2"})
         # Reserve the slot before the next await: reading the body suspends
         # this coroutine, and two requests could otherwise both pass at 0.
-        stats["active"] += 1
+        active_key = _enter_active(stats, request)
         reserved = True
         try:
             body = await _read_body(request, cfg)
@@ -1431,7 +1457,7 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         entry["ms"] = int((time.monotonic() - started) * 1000)
         _note_request(stats, entry)
         if reserved:
-            stats["active"] -= 1
+            _leave_active(stats, active_key)
 
 
 # -- OpenAI-compatible front door -------------------------------------------
@@ -1943,7 +1969,7 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
             stats["rejected"] += 1
             _note_reject(stats, "429 busy", request.remote)
             return fail(429, "gateway busy; retry shortly", "rate_limit_error")
-        stats["active"] += 1
+        active_key = _enter_active(stats, request)
         reserved = True
         try:
             body = await _read_body(request, cfg)
@@ -2116,7 +2142,7 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         entry["ms"] = int((time.monotonic() - started) * 1000)
         _note_request(stats, entry)
         if reserved:
-            stats["active"] -= 1
+            _leave_active(stats, active_key)
 
 
 @web.middleware
@@ -2138,6 +2164,8 @@ async def _health(request: web.Request) -> web.Response:
     if not _authorized(request, cfg["token"]):
         return web.json_response({"ok": True}, headers=dict(CORS_HEADERS))
     stats["uptime"] = max(0, int(time.time()) - stats.pop("started", 0))
+    # 自愈：超过 2 倍总预算还没收尾的登记项视为陈旧，避免 active 永远卡住
+    _sweep_active(stats, max(60.0, 2 * float(cfg.get("upstream_timeout_s") or 180)))
     catalog = _cached_catalog(cfg["upstream"].rstrip("/")) or {}
     health = route_health()
     resp = web.json_response(

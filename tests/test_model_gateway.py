@@ -6,6 +6,7 @@ import contextlib
 import json
 import shutil
 import subprocess
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -1896,6 +1897,35 @@ class OpenAIToolTests(unittest.TestCase):
                     await upstream.close()
 
         asyncio.run(run())
+
+
+class ActiveAccountingTests(unittest.TestCase):
+    """active 必须以「在途登记表」为准：裸计数器一旦漏减就永久漂移
+    （实测出现过 active 卡在 1，健康检查里还看得到 status=0 的残项）。"""
+
+    def test_enter_and_leave_are_symmetric(self):
+        stats = model_gateway._new_stats()
+
+        class Req:
+            pass
+
+        req = Req()
+        key = model_gateway._enter_active(stats, req)
+        self.assertEqual(stats["active"], 1)
+        model_gateway._leave_active(stats, key)
+        self.assertEqual(stats["active"], 0)
+        # 重复离开不会变负
+        model_gateway._leave_active(stats, key)
+        self.assertEqual(stats["active"], 0)
+
+    def test_sweep_drops_only_stale_entries(self):
+        stats = model_gateway._new_stats()
+        stats["inflight"] = {"old": time.monotonic() - 10_000,
+                              "new": time.monotonic()}
+        stats["active"] = 2
+        model_gateway._sweep_active(stats, 60.0)
+        self.assertEqual(sorted(stats["inflight"]), ["new"])
+        self.assertEqual(stats["active"], 1)
 
 
 class UpstreamGateTests(unittest.TestCase):
