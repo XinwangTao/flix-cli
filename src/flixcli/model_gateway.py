@@ -364,13 +364,30 @@ async def _warm_relay_prefixes(app: web.Application, catalog: dict,
         pass
 
 
-async def _warm_catalog(app: web.Application) -> None:
-    """Fill the catalog cache once at startup; failures are harmless.
+CATALOG_REFRESH_S = 90.0
 
-    A successful catalog proves the upstream answers, so /health can say
-    "上游正常" before the first phone request arrives.
+
+async def _warm_catalog(app: web.Application) -> None:
+    """Keep the catalog and the relay health fresh for the life of the process.
+
+    The first pass runs at startup so /health and the phone page are correct
+    immediately. It then repeats: a dead route is only skipped for ROUTE_RETRY_S
+    (60 s), after which it becomes a candidate again — without a periodic
+    re-probe the model list would flap between "clean" and "back to 39", and a
+    relay that came back would never be noticed.
     """
     await asyncio.sleep(0)  # let the server finish binding first
+    while True:
+        try:
+            await _warm_once(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a refresh must never kill the task
+            pass
+        await asyncio.sleep(CATALOG_REFRESH_S)
+
+
+async def _warm_once(app: web.Application) -> None:
     try:
         catalog = await catalog_async(app[CFG], app[SESSION])
     except asyncio.CancelledError:
@@ -2916,9 +2933,39 @@ def cached_models(store) -> list[dict]:
                               or _empty_catalog())
 
 
+def _rows_from_gateway(cfg: dict, timeout: float = 5.0) -> list[dict]:
+    """Ask the *running* gateway for its model list.
+
+    The gateway knows which routes just died; a freshly started CLI process does
+    not, so filtering locally would show models that the gateway would refuse.
+    """
+    import urllib.request
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{int(cfg['port'])}/v1/models",
+        headers={"x-api-key": cfg["token"]})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return []
+    rows = []
+    for row in payload.get("data") or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        model_id = str(row["id"])
+        rows.append({"id": model_id, "short": _short_model(model_id),
+                     "display": str(row.get("display_name") or model_id)})
+    return rows
+
+
 def models_list(store) -> list[dict]:
     """Ids + display names for `flix models list` and the GUI copy button."""
     cfg = load_config(store)
+    live = probe(cfg["port"], cfg["token"], timeout=2.0)
+    if live.get("listening"):
+        rows = _rows_from_gateway(cfg)
+        if rows:
+            return rows
     return _rows_from_catalog(_catalog_for(cfg))
 
 
