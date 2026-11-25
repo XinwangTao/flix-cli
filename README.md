@@ -196,6 +196,15 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   是否转发，实测坏中继从 180s 降到 ~18s、再次请求 6ms。
 - 超时预算：`upstream_timeout_s`（默认 180s，范围 10–900）是一次非流式请求的**总**预算，
   多条路由共用，不会每条各等一次；流式请求只按读取空闲时间计。
+- **级联中继（LAN cascade）**：如果本机的上游是**另一台 RelayDesk 网关**（典型场景：
+  这台机器没登录 VPN / 没有 cc-switch，而局域网另一台有），用
+  `--upstream http://<对端>:18993 --upstream-token <对端令牌> --allow-remote-upstream`
+  起网关即可；`upstream_token` 会作为 `x-api-key` 发给上游，客户端自己的令牌不会
+  下发。目录拉取与中继探测也带这个令牌，因此第二跳不会 401。
+  一键配置见 `scripts/setup_lan_model_source.ps1`（`-DryRun` 只看不改）。
+- **开机自启 + 看门狗**：`scripts/peer_install_autostart.ps1 -Action Install` 会写登录
+  自启 VBS 并建一个每 5 分钟检查的计划任务，serve 掉了自动拉起；
+  `-Action Check` 只报告，`-Action Remove` 撤销。
 - 令牌：首次开启自动生成；`flix models token --reset` 或设置页「重置令牌」轮换。
   同一来源 60 秒内连续 10 次错令牌会被临时锁 30 秒（429 + `Retry-After`），
   一个在猜令牌的邻居不会影响正常手机。

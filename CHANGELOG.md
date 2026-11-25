@@ -5,7 +5,31 @@
 
 ## [未发布]
 
+### 新增
+- **级联中继 `upstream_token`**：一台没有 VPN / 没有 cc-switch 的机器，可以把网关上游
+  指向局域网另一台 RelayDesk 网关，由它用它的 VPN 转发——本机完全不碰外网。
+  `--upstream-token` 的令牌作为 `x-api-key` 发给上游（目录拉取与中继探测同样带上），
+  客户端自己的令牌不会下发。实测：`.200` 未登录 VPN 时 `/v1/models` 拿到 39 个模型
+  （0.7s）、`/v1/messages` 返回「通了」（29.6s），链路 `.200→.7→cc-switch(VPN)→模型`。
+  一键配置：`scripts/setup_lan_model_source.ps1`（支持 `-DryRun`）。
+- **开机自启 + 看门狗**：`scripts/peer_install_autostart.ps1` 写登录自启 VBS 并建
+  每 5 分钟的计划任务，serve 掉线自动拉起（`-Action Check/Remove` 可用于自检与撤销）。
+- **对端换包脚本**：`scripts/peer_apply_update.ps1` 走「停进程 → 备份 → 换包 →
+  写级联配置 → 起 serve → 健康检查 → 逐步日志」，实测把 `.200` 从旧构建换成新构建
+  并配好级联。三个坑记在文档里：目标端口是 18991 不是 8891；`Start-Process` 会被
+  RDShell 的作业对象回收，必须用计划任务承载；`.ps1` 必须 UTF-8 BOM。
+
 ### 修复
+- **本机开机自启指向旧构建**：启动目录的 `RelayDeskServe.vbs` 原本指向
+  `F:\projects\flix-cli\dist\RelayDesk.exe`（不含 2026-11-25 的网关修复），
+  重启会悄悄回退旧代码。已改指当前在用构建并备份原文件。
+- **netcheck 只查「有没有规则」**：改为同时判断规则是否覆盖**当前网络类别**
+  （Public 规则在 Private 的 Wi-Fi 上等于没有），未覆盖时给出确切的
+  `fix_firewall.ps1 -Profile <类别>` 命令；探测方式从「枚举全部规则」（规则多时会
+  超时变成 unknown）改为按名字查询。
+- **rdShell 并发上限过低**：exec 4 → 16、PTY 会话 1 → 8（可用
+  `FLIX_RD_SHELL_MAX` / `FLIX_RD_PTY_MAX` 调），并给 rdShell 独立线程池，shell 洪峰
+  不再拖慢 PTY 读与媒体。实测真实对端 8 路并发 8/8 成功（3.2s，0 拒绝）。
 - **未知模型名立即 400 并给出可用列表**：cc-switch 对目录里没有的模型名会**静默
   兜底**成默认模型（这正是之前 `glm-5.3-flash` 答成 `dsv41` 的原因）。网关现在在
   转发前校验：名字不在实时目录里就回 400（Anthropic 形状 / OpenAI 形状带
