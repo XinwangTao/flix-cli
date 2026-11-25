@@ -19,8 +19,8 @@ import urllib.error
 import urllib.request
 
 PEER = "http://192.168.237.200:18993"
-PEER_TOKEN = "rd-wzP3a9-bWQuQEkTj3_082ffL2NULIuzx"
-UPSTREAM_TOKEN = "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN"
+PEER_TOKEN = os.environ.get("RD_PEER_TOKEN") or ""
+UPSTREAM_TOKEN = os.environ.get("RD_GATEWAY_TOKEN") or ""
 LOCAL = "http://127.0.0.1:18993"
 
 leaks: list[str] = []

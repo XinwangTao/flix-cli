@@ -123,9 +123,9 @@ class TokenMaskTests(unittest.TestCase):
     """
 
     def test_long_token_keeps_only_head_and_tail(self):
-        masked = gui._mask_token("rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN")
-        self.assertEqual(masked, "rd-cSl…ECr1")
-        self.assertNotIn("S4hDkTsknlTnMvg_fmTBg6", masked)
+        masked = gui._mask_token("rd-abcdefghijklmnopqrstuvwxyz")
+        self.assertEqual(masked, "rd-abc…wxyz")
+        self.assertNotIn("defghijklmnopqrstuvw", masked)
 
     def test_short_or_empty_token_is_fully_hidden(self):
         self.assertEqual(gui._mask_token("rd-short"), "…")

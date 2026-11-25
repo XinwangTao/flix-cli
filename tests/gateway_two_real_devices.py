@@ -21,11 +21,9 @@ import urllib.request
 import os
 
 LOCAL = os.environ.get("RD_LOCAL_URL") or "http://127.0.0.1:18993"
-LOCAL_TOKEN = (os.environ.get("RD_LOCAL_TOKEN")
-               or "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN")
+LOCAL_TOKEN = os.environ.get("RD_LOCAL_TOKEN") or ""
 PEER = os.environ.get("RD_PEER_URL") or "http://192.168.237.200:18993"
-PEER_TOKEN = (os.environ.get("RD_PEER_TOKEN")
-              or "rd-wzP3a9-bWQuQEkTj3_082ffL2NULIuzx")
+PEER_TOKEN = os.environ.get("RD_PEER_TOKEN") or ""
 PROMPT = "只回答两个字：通了"
 ROUNDS = 3
 

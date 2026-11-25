@@ -22,7 +22,7 @@ Log ("新包 {0} 字节" -f (Get-Item -LiteralPath $newExe).Length)
 & powershell -NoProfile -ExecutionPolicy Bypass -File $script `
     -NewExe $newExe -TargetDir $target `
     -ModelSource "http://192.168.237.7:18993" `
-    -ModelSourceToken "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN" `
+    -ModelSourceToken $ModelSourceToken `
     -LogPath "C:\Users\Administrator\Downloads\rd-update.log" *>&1 |
     ForEach-Object { Log ("  | " + $_) }
 

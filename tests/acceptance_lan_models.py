@@ -29,7 +29,11 @@ import urllib.request
 HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 18993
 BASE = f"http://{HOST}:{PORT}"
-TOKEN = os.environ.get("RD_GATEWAY_TOKEN") or "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN"
+TOKEN = os.environ.get("RD_GATEWAY_TOKEN") or ""
+if not TOKEN:
+    raise SystemExit(
+        "请设置环境变量 RD_GATEWAY_TOKEN（桌面端「模型共享」面板可复制）")
+
 PROMPT = "只回答两个字：通了"
 
 results: list[tuple[str, bool, str]] = []

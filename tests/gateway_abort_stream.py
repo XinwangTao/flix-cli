@@ -19,7 +19,11 @@ import urllib.request
 
 BASE_HOST = "127.0.0.1"
 BASE_PORT = 18993
-TOKEN = "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN"
+TOKEN = os.environ.get("RD_GATEWAY_TOKEN") or ""
+if not TOKEN:
+    raise SystemExit(
+        "请设置环境变量 RD_GATEWAY_TOKEN（桌面端「模型共享」面板可复制）")
+
 MODEL = "glm-5.3-flash"
 
 

@@ -19,8 +19,11 @@ import time
 import urllib.request
 
 PEER = os.environ.get("RD_PEER_URL") or "http://192.168.237.200:18993"
-TOKEN = (os.environ.get("RD_PEER_TOKEN")
-         or "rd-wzP3a9-bWQuQEkTj3_082ffL2NULIuzx")
+TOKEN = os.environ.get("RD_PEER_TOKEN") or ""
+if not TOKEN:
+    raise SystemExit(
+        "请设置环境变量 RD_GATEWAY_TOKEN（桌面端「模型共享」面板可复制）")
+
 MINUTES = int(sys.argv[1]) if len(sys.argv) > 1 else 20
 INTERVAL = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 
