@@ -1212,6 +1212,7 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(len(ids), 2, "全死时也不能返回空列表")
 
     def test_models_list_puts_healthy_direct_routes_first(self):
+        model_gateway._WARM_STATE["done_at"] = time.monotonic()
         """A phone preselects the first entry; the relay that hangs must not
         be it."""
         relay = "ccs-claude-peer--ccs-claude-x--glm-5.3"
@@ -1289,6 +1290,7 @@ class ModelCatalogTests(unittest.TestCase):
         asyncio.run(run())
 
     def test_page_puts_reachable_direct_routes_first(self):
+        model_gateway._WARM_STATE["done_at"] = time.monotonic()
         catalog = model_gateway._parse_catalog({"data": [
             {"id": "ccs-claude-peer--ccs-claude-x--glm-5.3",
              "display_name": "relay"},
@@ -2153,6 +2155,61 @@ class NoRetryOn504Tests(unittest.TestCase):
                 await upstream.close()
 
         asyncio.run(run())
+
+
+class ColdStartTests(unittest.TestCase):
+    """冷启动窗口：一条中继都没探测过时，列表不能把死中继也摆出来。
+
+    实测：重启后 1.6s 就能服务，但列表还是 39 个（含 28 个死中继），约 7 秒后
+    才收敛到 11。用户在这几秒里打开手机选择器，必然挑到用不了的模型。
+    """
+
+    def setUp(self):
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+        model_gateway._WARM_STATE["done_at"] = 0.0
+
+    def tearDown(self):
+        model_gateway._WARM_STATE["done_at"] = time.monotonic()
+
+    @staticmethod
+    def _catalog():
+        return model_gateway._parse_catalog({"data": [
+            {"id": "ccs-claude-openai--glm-5.3"},
+            {"id": "ccs-claude-openai--kimi-k2.7-code"},
+            {"id": "ccs-claude-cn222--ccs-claude-openai-2--glm-5.3"},
+            {"id": "ccs-claude-claude2--ccs-claude-openai-2--glm-5.3"},
+        ]})
+
+    def test_pending_relays_are_hidden_while_cold(self):
+        ids = model_gateway.visible_model_ids(self._catalog(),
+                                             pending_relays_hidden=True)
+        self.assertEqual(sorted(ids),
+                         ["ccs-claude-openai--glm-5.3",
+                          "ccs-claude-openai--kimi-k2.7-code"])
+
+    def test_caller_without_the_flag_keeps_old_behaviour(self):
+        """CLI/GUI 进程没有预热，语义必须保持「未知不等于已死」。"""
+        ids = model_gateway.visible_model_ids(self._catalog())
+        self.assertEqual(len(ids), 4)
+
+    def test_pure_cascade_stack_still_gets_a_list(self):
+        """纯级联消费方没有直连路由，冷启动时也不能给空列表。"""
+        catalog = model_gateway._parse_catalog({"data": [
+            {"id": "ccs-claude-cn222--ccs-claude-openai-2--glm-5.3"}]})
+        ids = model_gateway.visible_model_ids(catalog,
+                                              pending_relays_hidden=True)
+        self.assertEqual(ids, ["ccs-claude-cn222--ccs-claude-openai-2--glm-5.3"])
+
+    def test_after_warmup_relays_are_judged_by_health(self):
+        model_gateway._WARM_STATE["done_at"] = time.monotonic()
+        model_gateway._route_mark(
+            "ccs-claude-cn222--ccs-claude-openai-2--glm-5.3", False, 8000)
+        ids = model_gateway.visible_model_ids(self._catalog(),
+                                              pending_relays_hidden=True)
+        # 死的那条被健康过滤掉，另一条未知中继照旧出现
+        self.assertNotIn("ccs-claude-cn222--ccs-claude-openai-2--glm-5.3", ids)
+        self.assertIn("ccs-claude-claude2--ccs-claude-openai-2--glm-5.3", ids)
 
 
 class BindFailureTests(unittest.TestCase):

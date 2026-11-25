@@ -365,6 +365,10 @@ async def _warm_relay_prefixes(app: web.Application, catalog: dict,
 
 
 CATALOG_REFRESH_S = 90.0
+# 本进程是否已经跑过一次中继探测。冷启动时它是 0，此时中继路由一条都没验证过，
+# 不能让它们出现在模型列表里（实测重启后 1.6s 就能服务，但列表还是 39 个、含 28
+# 个死中继，约 7 秒后才收敛；用户此时打开选择器必然踩坑）。
+_WARM_STATE: dict[str, float] = {"done_at": 0.0}
 
 
 async def _warm_catalog(app: web.Application) -> None:
@@ -384,6 +388,10 @@ async def _warm_catalog(app: web.Application) -> None:
             raise
         except Exception:  # noqa: BLE001 - a refresh must never kill the task
             pass
+        finally:
+            # 注意用 finally：即使目录拉取失败，也说明「已经试过了」，
+            # 否则中继会被永久藏起来。
+            _WARM_STATE["done_at"] = time.monotonic()
         await asyncio.sleep(CATALOG_REFRESH_S)
 
 
@@ -1062,7 +1070,8 @@ def _model_entry(model_id: str, display: str) -> dict:
             "created": MODEL_CREATED}
 
 
-def visible_model_ids(catalog: dict, hide_dead: bool = True) -> list[str]:
+def visible_model_ids(catalog: dict, hide_dead: bool = True,
+                      pending_relays_hidden: bool = False) -> list[str]:
     """要给客户端看的模型 id：排序后，可选地剔掉已知不通的中继路由。
 
     一个栈里几条 LAN 中继全挂时，列表里 39 个有 28 个用不了——手机选择器里
@@ -1073,6 +1082,14 @@ def visible_model_ids(catalog: dict, hide_dead: bool = True) -> list[str]:
     ordered = _order_model_ids(ids)
     if not hide_dead:
         return ordered
+    if pending_relays_hidden and not _WARM_STATE["done_at"]:
+        # 冷启动窗口（仅网关进程传这个标志）：一条中继都还没探测过，
+        # 先只给直连路由，别让用户挑到死路。
+        # 若这个栈根本没有直连路由（纯级联消费方），就退回完整列表——
+        # 宁可列出未验证的，也不能给出空列表。
+        direct_only = [m for m in ordered if not _relay_prefix(m)]
+        if direct_only:
+            ordered = direct_only
     # 隐藏窗口用 ROUTE_HEALTH_TTL（10 分钟），而不是选择用的退避窗口（60s）：
     # 退避到期后路由会被重试，但筛选器若跟着一起放开，列表就会在 11/39 之间
     # 反复跳（实测过）。重试一旦成功，_route_state 立刻变 True，模型马上回来。
@@ -1117,7 +1134,9 @@ def _normalize_models_payload(payload: bytes) -> bytes:
         if not marked and not needs_oai:
             return payload
         by_id = {row["id"]: row for row in rows}
-        ordered = visible_model_ids(_parse_catalog({"data": rows}))
+        ordered = visible_model_ids(
+            _parse_catalog({"data": rows}),
+            pending_relays_hidden=not _WARM_STATE["done_at"])
         out = dict(data)
         out["object"] = "list"
         out["data"] = [
@@ -1133,7 +1152,8 @@ def _normalize_models_payload(payload: bytes) -> bytes:
     catalog = _parse_catalog(data)
     if not catalog["ids"]:
         return payload
-    ordered = visible_model_ids(catalog)
+    ordered = visible_model_ids(
+        catalog, pending_relays_hidden=not _WARM_STATE["done_at"])
     out = {
         "object": "list",
         "data": [_model_entry(model_id,
@@ -2309,7 +2329,9 @@ async def _health(request: web.Request) -> web.Response:
     health = route_health()
     # 对外口径：models 是客户端真正能选的（已过滤死路由），
     # catalog_models 是上游目录原始条数，便于诊断「为什么少了几个」。
-    visible = len(visible_model_ids(catalog)) if catalog else 0
+    visible = (len(visible_model_ids(
+        catalog, pending_relays_hidden=not _WARM_STATE["done_at"]))
+        if catalog else 0)
     raw_count = len(catalog.get("ids") or [])
     resp = web.json_response(
         {"ok": True, "upstream": cfg["upstream"], "port": cfg["port"],
@@ -2664,7 +2686,8 @@ min-height:20px}
 def _model_options(catalog: dict) -> str:
     """Phone picker entries: reachable routes first, dead ones marked."""
     rows = []
-    for model_id in visible_model_ids(catalog):
+    for model_id in visible_model_ids(
+            catalog, pending_relays_hidden=not _WARM_STATE["done_at"]):
         display = _display_with_health(model_id, catalog)
         rows.append(
             f'<option value="{html.escape(model_id)}">'
