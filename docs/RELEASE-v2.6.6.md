@@ -55,7 +55,7 @@
   （连跑多次结果一致）。
 - **长稳**：干净窗口 30 分钟（期间不部署、不跑测试），模型数 11–11、active 峰值 0、
   **新增失败 0、新增拒绝 0**。
-- **手机真机**：累计 **44/44** 通过（App 自带 `rdProbe` 深链反复跑「拉模型 + 真实补全」）。
+- **手机真机**：累计 **50/50** 通过（App 自带 `rdProbe` 深链反复跑「拉模型 + 真实补全」）。
 - **多设备并发**：5 客户端 × 2 次 + 手机同时跑 = **10/10 + 手机 1/1**（11.0 s）。
 - **级联实证**：对端（无 VPN）经本机出口，`/v1/models` 11 个、两协议都回「通了」；
   本机网关侧确认收到对端请求全部 200。
@@ -80,8 +80,31 @@ RD_GATEWAY_TOKEN=<对端令牌> python tests/acceptance_lan_models.py <host> 189
 
 - `scripts/setup_lan_model_source.ps1` — 一键把本机变成级联中继（支持 `-DryRun`）。
 - `scripts/check_lan_model_source.ps1` — 从任意局域网机器只读验证模型源。
-- `scripts/peer_apply_update.ps1` + `peer_launch.ps1` — 对端换包（走计划任务，避免被回收）。
-- `scripts/peer_install_autostart.ps1` — 开机自启 + 看门狗（每 5 分钟，识别「进程在但网关不响应」）。
+- `scripts/peer_apply_update.ps1` — 在对端换包（**纯 ASCII**、由 schtasks 拉起，
+  避免被 RDShell 的作业对象回收；换完自动配好级联）。
+- `scripts/peer_install_autostart.ps1` — 开机自启 + 看门狗（每 5 分钟；
+  识别「进程在但网关不响应」，连续 2 次才强杀重启）。
+- 只读排障：`peer_load.ps1`（CPU/内存画像）、`peer_who.ps1`（高占用进程身份）、
+  `peer_ports.ps1`（端口与防火墙）、`peer_edr.ps1`（终端安全软件）、`peer_py.ps1`。
+
+## 怎么配级联（两台机器）
+
+有 VPN 的那台（假设 `.7`，网关 `192.168.1.7:18993`）保持默认上游即可；
+没有 VPN 的那台（`.200`）：
+
+1. 桌面端设置页 →「模型共享」→ 勾选
+   **「允许上游指向局域网内另一台 RelayDesk（级联中继）」**；
+2. 上游填 `http://192.168.1.7:18993`，点「保存上游」；
+3. 手机照旧连 `.200` 的地址即可，模型来自 `.7` 的 VPN 出口。
+
+命令行等价：
+
+```
+flix models start --upstream http://192.168.1.7:18993 --allow-remote-upstream \
+                  --upstream-token <那台机器的网关令牌>
+```
+
+> `--upstream-token` 只用于第二跳鉴权，**不会下发给手机**。
 
 ## 已知限制（写进文档，不藏着）
 
