@@ -1487,17 +1487,24 @@ def status_payload(store) -> dict:
     cfg = load_config(store)
     live = probe(cfg["port"], cfg["token"])
     catalog = _cached_catalog(cfg["upstream"].rstrip("/")) or {}
+    listening = bool(live.get("listening"))
+    # A fresh CLI process has an empty local cache; the running gateway's
+    # /health knows how many models it last served, so prefer that.
+    models = live.get("models") if listening else None
+    if models is None:
+        models = len(catalog.get("ids") or [])
+    routes = live.get("routes") if listening else None
     return {"ok": True, "enabled": bool(cfg["enabled"]), "port": cfg["port"],
             "upstream": cfg["upstream"], "token": cfg["token"],
             "max_body_mb": cfg["max_body_mb"],
             "max_concurrent": cfg.get("max_concurrent", DEFAULT_MAX_CONCURRENT),
             "allow_remote_upstream": cfg["allow_remote_upstream"],
             "urls": lan_urls(cfg["port"]), "pair": pair_text(cfg),
-            "models": len(catalog.get("ids") or []),
+            "models": models,
             "model_ids": (catalog.get("ids") or [])[:40],
-            "routes": route_health(),
+            "routes": routes if routes is not None else route_health(),
             "upstream_timeout_s": cfg.get("upstream_timeout_s"),
-            "listening": live.get("listening", False),
+            "listening": listening,
             "upstream_ok": live.get("upstream_ok"),
             "last_error": live.get("last_error", ""),
             "stats": live.get("stats", {}),
