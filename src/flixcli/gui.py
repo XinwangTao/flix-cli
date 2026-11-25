@@ -2039,13 +2039,16 @@ class MainWindow(QMainWindow):
             urls += f"（{primary['interface']}）"
         if len(named) > 1:
             urls += f" 等 {len(named)} 个地址"
-        running = bool(live and port_open(cfg["port"]))
-        if running:
+        # 先看用户开没开，再看端口有没有人听 —— 顺序反了会出现「未开启却显示运行中」：
+        # port_open() 只证明那个端口有进程在听，不代表是本安装的网关。
+        enabled = bool(cfg.get("enabled"))
+        port_busy = bool(live and port_open(cfg["port"]))
+        if not enabled:
+            state = ("未开启（端口被别的实例占用）" if port_busy else "未开启")
+        elif port_busy:
             state = "运行中"
-        elif cfg.get("enabled"):
-            state = "已开启但未运行（重启本机服务或再点一次开关）" if live else "已开启"
         else:
-            state = "未开启"
+            state = "已开启但未运行（重启本机服务或再点一次开关）"
         # 令牌不能明文挂在面板上：这个软件本身就是拿来共享屏幕的，
         # 面板一旦出现在共享画面里，等于把网关凭据直接给了看的人。
         # 手机端 App 早就做了同样的掩码，两边保持一致。
@@ -2056,7 +2059,7 @@ class MainWindow(QMainWindow):
         self.model_status.setToolTip(
             "完整令牌请用「复制手机配置」或「显示连接二维码」获取；"
             "面板只显示首尾，避免共享屏幕时泄露。")
-        if running:
+        if enabled and port_busy:
             self._fetch_model_stats(cfg["port"], cfg["token"])
 
     def _fetch_model_stats(self, port: int, token: str):

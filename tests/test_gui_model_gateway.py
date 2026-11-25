@@ -142,6 +142,34 @@ class TokenMaskTests(unittest.TestCase):
                          "仍在用未掩码的 token 变量拼状态行")
 
 
+class PanelStateTests(unittest.TestCase):
+    """面板的状态措辞：必须先看「用户开没开」，再看「端口有没有人听」。
+
+    实测：全新安装（共享关闭）时面板写着「运行中」，因为 port_open() 只证明那个
+    端口有进程在听——而它可能是**另一个实例**。用户会以为自己的共享已经开着。
+    """
+
+    def test_state_prefers_enabled_over_port_busy(self):
+        import inspect
+
+        source = inspect.getsource(gui.MainWindow._refresh_model_status)
+        # enabled 的判断必须出现在 port_open 之前
+        enabled_at = source.index("enabled = bool")
+        port_at = source.index("port_busy = bool")
+        self.assertLess(enabled_at, port_at,
+                        "先看 enabled 再看端口，否则「未开启」会被写成「运行中」")
+        self.assertIn("未开启", source)
+        self.assertIn("端口被别的实例占用", source)
+
+    def test_running_requires_both_enabled_and_listening(self):
+        import inspect
+
+        source = inspect.getsource(gui.MainWindow._refresh_model_status)
+        # 「运行中」只能在 enabled 且端口在听的分支里出现
+        self.assertIn("elif port_busy:", source)
+        self.assertNotIn("if running:\n            state = \"运行中\"", source)
+
+
 class CascadeToggleTests(unittest.TestCase):
     """级联（上游指向局域网内另一台 RelayDesk）必须能在 GUI 里配。
 
