@@ -423,12 +423,16 @@ open dist/RelayDesk.app
 推一个 `v*` tag 即触发 `.github/workflows/release.yml`，四端并行构建后在
 GitHub Release 一次发齐（每份附件旁边都有同名 `.sha256`）：
 
+文件名里的 `v<ver>` 就是 tag 本身（tag `v2.6.6` → `RelayDesk-v2.6.6-win64.zip`，
+**带 v**，因为 workflow 取的是 `github.ref_name`）。
+
 | 端 | 产物 | 说明 |
 |---|---|---|
-| Windows | `RelayDesk-<ver>-win64.zip` | 单文件 `RelayDesk.exe`（serve / mcp / 窗口） |
-| macOS | `RelayDesk-<ver>-macos-arm64.zip`、`-x86_64.zip` | `.app`，未签名未公证 |
-| Linux | `RelayDesk-<ver>-linux-x86_64.zip` | 单文件二进制 + zip，解压即用 |
-| Android | `RelayDesk-<ver>-android.apk` | `assembleDebug` 调试签名；密钥取自仓库密钥 `ANDROID_DEBUG_KEYSTORE_B64`，每次构建同一签名，手机才能原地升级 |
+| Windows | `RelayDesk-v<ver>-win64.zip` | 单文件 `RelayDesk.exe`（serve / mcp / 窗口） |
+| Windows（全量） | `RelayDesk-v<ver>-win64-full.zip` | 带媒体栈（屏幕共享）；自动更新默认不取它 |
+| macOS | `RelayDesk-v<ver>-macos-arm64.zip`、`-x86_64.zip` | `.app`，未签名未公证 |
+| Linux | `RelayDesk-v<ver>-linux-x86_64.zip` | 单文件二进制 + zip，解压即用 |
+| Android | `RelayDesk-v<ver>-android.apk` | `assembleDebug` 调试签名；密钥取自仓库密钥 `ANDROID_DEBUG_KEYSTORE_B64`，每次构建同一签名，手机才能原地升级 |
 
 门禁：`pytest tests -q --ignore=tests/e2e.py` 全绿且 `pyproject.toml` 版本与 tag 一致，
 才会进入构建；任一端缺失或失败，Release 不会创建，失败任务的 artifact 仍可下载排查。
