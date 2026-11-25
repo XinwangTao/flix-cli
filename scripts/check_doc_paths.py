@@ -15,11 +15,21 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = [
-    ROOT / "README.md",
-    ROOT / "docs" / "发版清单-v2.6.6.md",
-    ROOT / "docs" / "RELEASE-v2.6.6.md",
-]
+
+
+def discover_docs() -> list[Path]:
+    """仓库里所有会被人照着做的 md（含 docs/ 与 docs/product/）。"""
+    skip_dirs = {".git", "node_modules", ".venv", "build", "dist",
+                 "dist_new", ".pytest_cache", ".mypy_cache", "android"}
+    found: list[Path] = []
+    for path in ROOT.rglob("*.md"):
+        if any(part in skip_dirs for part in path.relative_to(ROOT).parts):
+            continue
+        found.append(path)
+    return sorted(found)
+
+
+DOCS = discover_docs()
 
 PREFIXES = ("tests/", "scripts/", "src/", "docs/", ".github/", "android/")
 SUFFIXES = (".md", ".py", ".ps1", ".yml", ".yaml", ".toml", ".json", ".kt",
@@ -29,7 +39,10 @@ TOKEN = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{1,5}")
 
 SKIP_HINTS = ("<", ">", "...", "*", "$", "%", "|", "http", "~/", ":\\",
               "AppData", "Users", "C:\\", "D:\\", "F:\\", "example",
-              "your", "x.y")
+              "your", "x.y",
+              # 文档里常见的「示例路径」写法，不是真引用
+              "x.py", "foo.py", "bar.py", "a.py", "b.py", "your_file",
+              "/x/", "/y/")
 
 
 def looks_like_repo_path(token: str) -> bool:

@@ -15,8 +15,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = [ROOT / "docs" / "发版清单-v2.6.6.md", ROOT / "README.md",
-        ROOT / "docs" / "RELEASE-v2.6.6.md"]
+def discover_docs() -> list[Path]:
+    skip_dirs = {".git", "node_modules", ".venv", "build", "dist",
+                 "dist_new", ".pytest_cache", ".mypy_cache", "android"}
+    found: list[Path] = []
+    for path in ROOT.rglob("*.md"):
+        if any(part in skip_dirs for part in path.relative_to(ROOT).parts):
+            continue
+        found.append(path)
+    return sorted(found)
+
+
+DOCS = discover_docs()
 
 # 形如 `flix models start` / `python -m flixcli.cli models start`
 CMD = re.compile(
