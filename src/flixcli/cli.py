@@ -1320,7 +1320,9 @@ def _models_watch(store, args) -> int:
 
     def call_completion() -> tuple[bool, float, str]:
         import urllib.request
-        body = json.dumps({"model": model, "max_tokens": 64,
+        # 200 而不是 64：推理模型可能把预算全花在思考上，64 会得到空正文，
+        # 那是模型行为不是网关故障（实测误报过一次）。
+        body = json.dumps({"model": model, "max_tokens": 200,
                            "messages": [{"role": "user",
                                          "content": "只回答两个字：通了"}]}).encode()
         request = urllib.request.Request(
@@ -1334,7 +1336,10 @@ def _models_watch(store, args) -> int:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
             text = "".join(b.get("text", "") for b in data.get("content", [])
                            if b.get("type") == "text")
-            return bool(text.strip()), time.monotonic() - began, ""
+            if text.strip():
+                return True, time.monotonic() - began, ""
+            return (False, time.monotonic() - began,
+                    "HTTP 200 但正文为空（模型把预算花在思考上？）")
         except Exception as exc:  # noqa: BLE001
             return False, time.monotonic() - began, f"{type(exc).__name__}"
 
