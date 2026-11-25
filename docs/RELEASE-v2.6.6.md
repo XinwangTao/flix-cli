@@ -51,7 +51,7 @@
 - **网关开销**：配对测量（交替直连/经网关各 4 次）直连 3198 ms vs 经网关 3240 ms →
   **仅 +41 ms**。慢在上游免费额度（1.0–27 s 波动），不是网关。
 - **rdShell 并发**：24 路并发 exec 24/24 成功（4.3 s、0 拒绝）；8 路并发 PTY 8/8。
-- **功能验收**：`tests/acceptance_lan_models.py` **15 项** —— 本机 **15/15**，
+- **功能验收**：`tests/acceptance_lan_models.py` **16 项** —— 本机 **16/16**，
   级联对端 **14/14**（其中「页面与后端一致」需要 CDP 才校验，没有则跳过）。
 
 - **手机页面真机验收**：`tests/cdp_page_acceptance.py` **8 项**全过（页面 JS 执行、
@@ -72,7 +72,7 @@ flix models doctor     # 一条命令体检整链 + 手机端可照抄的配置
 flix models doctor --watch 600 [--interval 30]   # 持续观测并给漂移结论
 ```
 
-发布前一条命令验收（15 项：双协议、流式、工具调用、鉴权、并发、断开清理、自检页、
+发布前一条命令验收（16 项：双协议、流式、工具调用、鉴权、并发、断开清理、自检页、
 页面与后端一致）：
 
 ```
@@ -112,7 +112,7 @@ flix models start --upstream http://192.168.1.7:18993 --allow-remote-upstream \
 
 ## 验收脚本
 
-- `tests/acceptance_lan_models.py` —— 网关协议层 15 项（双协议、流式、工具调用、
+- `tests/acceptance_lan_models.py` —— 网关协议层 16 项（双协议、流式、工具调用、
   鉴权、并发、断开清理、自检页、页面与后端一致）。
 - `tests/cdp_page_acceptance.py` —— 手机页面真机 8 项（走 DevTools 协议读页面状态、
   点按钮）；没有 CDP 时整项跳过。
