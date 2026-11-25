@@ -3,7 +3,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
 可执行产物见 [Releases](https://github.com/XinwangTao/flix-cli/releases)。
 
-## [2.6.6] - 2026-11-26
+## [v2.6.6] - 2026-11-26
 
 ### 新增
 - **模型列表自动收敛**：某个 LAN 中继前缀不通时，它名下的模型默认不出现在
@@ -219,7 +219,7 @@ ecent_requests 里留着一条 status=0 的残项）。裸的 += / -= 一旦有�
 - Android 后台也能配对：没有可见 Activity 时不再立刻回 `301 pair Device Null`，改为弹
   高优先级通知（接受/拒绝按钮，25s 有效），把请求挡在 HTTP 线程里等用户点。
 
-## [2.6.4] - 2026-11-19
+## [v2.6.4] - 2026-11-19
 
 ### 新增（自动连接）
 - 自动连接信任开关（设置页「自动连接：发现同网段新设备就直接配对」）：发现的未配对设备
