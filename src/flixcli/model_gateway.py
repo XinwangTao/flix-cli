@@ -928,6 +928,16 @@ def share_info(store) -> dict | None:
     return info
 
 
+# 401 的说明。刻意不区分「令牌错」与「没带对格式」——那是安全信息；
+# 只把支持的两种发送方式讲清楚。实测最常见的 401 不是令牌错，而是
+# Authorization 里漏了 Bearer 前缀、或用 Azure 风格的 api-key 头。
+AUTH_HINT = ("invalid gateway token. Send it either as "
+             "x-api-key: <token> or as Authorization: Bearer <token> "
+             "(a bare token without the Bearer prefix, or an pi-key header, "
+             "is not accepted). Copy the value from RelayDesk settings or the "
+             "self-test page.")
+
+
 def _token_from(request: web.Request, allow_query: bool = False) -> str:
     raw = request.headers.get("x-api-key", "")
     if raw:
@@ -1304,9 +1314,7 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
             _auth_note_fail(stats, request.remote or "")
             _note_reject(stats, _reject_kind(request, stats, request.remote),
                          request.remote)
-            return fail(401, "authentication_error",
-                        "invalid gateway token; set x-api-key to the token "
-                        "shown in RelayDesk settings")
+            return fail(401, "authentication_error", AUTH_HINT)
         _auth_clear(stats, request.remote or "")
         # 0 = no cap: never answer 429. Only an explicitly configured positive
         # limit is enforced, and it is read before the body so a flood cannot
@@ -2151,7 +2159,7 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
             _auth_note_fail(stats, request.remote or "")
             _note_reject(stats, _reject_kind(request, stats, request.remote),
                          request.remote)
-            return fail(401, "invalid gateway token", "authentication_error")
+            return fail(401, AUTH_HINT, "authentication_error")
         _auth_clear(stats, request.remote or "")
         limit = int(cfg.get("max_concurrent") or 0)
         if limit > 0 and stats["active"] >= limit:
