@@ -1591,6 +1591,44 @@ def _models_doctor(store, args) -> int:
     else:
         add("真实补全", None, "跳过（网关未运行或没有可用模型）")
 
+    # 5b. 同一件事再走一遍 OpenAI 协议：手机上的第三方客户端多数用这个，
+    #     只验 Anthropic 等于没验「绝大多数人实际会走的路径」。
+    if model and live.get("listening"):
+        try:
+            import urllib.request
+            body = json.dumps({
+                "model": model, "max_tokens": 200,
+                "messages": [{"role": "user", "content": "只回答两个字：通了"}],
+            }).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
+                headers={"content-type": "application/json",
+                         "authorization": f"Bearer {cfg['token']}"})
+            started = time.monotonic()
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            text = (msg.get("content") or "").strip()
+            reasoning = (msg.get("reasoning_content") or "").strip()
+            elapsed = time.monotonic() - started
+            if text:
+                add("OpenAI 补全", True,
+                    f"{model} -> {data.get('model')} {elapsed:.1f}s {text[:20]!r}")
+            elif reasoning:
+                add("OpenAI 补全", True,
+                    f"只回思考（{len(reasoning)} 字，链路是通的） {elapsed:.1f}s")
+            else:
+                add("OpenAI 补全", False,
+                    f"{model}: 200 但正文与思考都为空 "
+                    f"(finish={choice.get('finish_reason')})",
+                    "看 /health 的 last_error")
+        except Exception as exc:  # noqa: BLE001
+            add("OpenAI 补全", False, f"{model}: {type(exc).__name__}: {exc}",
+                "手机用 OpenAI 协议时走的就是这条；先看 flix models status")
+    else:
+        add("OpenAI 补全", None, "跳过（网关未运行或没有可用模型）")
+
     # 6. 手机侧：给一段可以直接照抄进手机 App 的配置
     named = lan_urls_named(port)
     base = named[0]["url"] if named else f"http://127.0.0.1:{port}"

@@ -77,6 +77,35 @@ class ModelsDoctorTests(unittest.TestCase):
         self.assertIn("hint", switch)
 
 
+class DoctorProtocolCoverageTests(unittest.TestCase):
+    """doctor 必须同时验 Anthropic 与 OpenAI 两条协议。
+
+    手机上的第三方客户端多数只支持 OpenAI；只验 /v1/messages 等于没验
+    「绝大多数人实际会走的路径」。
+    """
+
+    def test_both_protocol_checks_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, upstream="http://127.0.0.1:1",
+                            port=RD_TEST_PORT, enabled=True)
+                args = mock.Mock(json=True, model="glm-5.3-flash")
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    cli._models_doctor(store, args)
+            finally:
+                store.close()
+        payload = json.loads(buffer.getvalue())
+        names = [row["name"] for row in payload["checks"]]
+        self.assertIn("真实补全", names)
+        self.assertIn("OpenAI 补全", names)
+        # 端口不可达时两项都应是「跳过」而不是误报失败
+        for row in payload["checks"]:
+            if row["name"] in ("真实补全", "OpenAI 补全"):
+                self.assertIsNone(row["ok"], row)
+
+
 class DoctorSeverityTests(unittest.TestCase):
     """对端中继坏不该让本机 doctor 报红：那是别人的问题，且网关已隐藏那些模型。"""
 
