@@ -57,6 +57,7 @@ def main() -> int:
     # 先查文档引用的路径/命令是否真实存在 —— 周六照抄清单时最怕这个
     step("文档引用自检", ["scripts/check_doc_paths.py"], {})
     step("文档命令自检", ["scripts/check_doc_commands.py"], env_local)
+    step("文档环境变量自检", ["scripts/check_doc_env_vars.py"], env_local)
     step("模型验收（本机 16 项）", ["tests/acceptance_lan_models.py"], env_local)
 
     peer_url = os.environ.get("RD_PEER_URL", "")
