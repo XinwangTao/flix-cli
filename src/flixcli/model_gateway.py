@@ -1319,6 +1319,32 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         reserved = True
         try:
             body = await _read_body(request, cfg)
+            # 客户端填错东西时要当场说清楚，别原样转给上游：
+            # 实测缺 model 会拿到 cc-switch 的 503「No available accounts...」，
+            # 用户被指引去「换账号」；非法 JSON 更会拿到 500（客户端错误却报服务端错）。
+            if request.method == "POST" and (
+                    request.path.rstrip("/") in ("/v1/messages",
+                                                 "/v1/chat/completions")):
+                if not body.strip():
+                    stats["failed"] += 1
+                    return fail(400, "invalid_request_error",
+                                "请求体是空的：POST 需要 JSON body")
+                try:
+                    parsed = json.loads(body)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    stats["failed"] += 1
+                    return fail(400, "invalid_request_error",
+                                f"请求体不是合法 JSON：{exc}")
+                if not isinstance(parsed, dict):
+                    stats["failed"] += 1
+                    return fail(400, "invalid_request_error",
+                                "请求体必须是 JSON 对象")
+                if not isinstance(parsed.get("model"), str) or not parsed["model"]:
+                    stats["failed"] += 1
+                    stats["last_error"] = "client sent no model"
+                    return fail(400, "invalid_request_error",
+                                "缺少 model 字段（填模型短名或完整 id；"
+                                "GET /v1/models 可列出可用项）")
         except BodyTooLarge:
             stats["too_large"] += 1
             return fail(413, "request_too_large",

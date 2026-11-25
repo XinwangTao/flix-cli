@@ -105,7 +105,7 @@ class ModelGatewayTests(unittest.TestCase):
                     client = TestClient(TestServer(make_model_app(None, cfg)))
                     await client.start_server()
                     try:
-                        await client.post("/v1/messages", json={},
+                        await client.post("/v1/messages", json={"model": "glm-5.3"},
                                           headers={"x-api-key": "stale"})
                         resp = await client.get(
                             "/health", headers={"x-api-key": cfg["token"]})
@@ -333,7 +333,7 @@ class ModelGatewayTests(unittest.TestCase):
                 client = TestClient(TestServer(make_model_app(None, cfg)))
                 await client.start_server()
                 try:
-                    resp = await client.post("/v1/messages", json={},
+                    resp = await client.post("/v1/messages", json={"model": "glm-5.3"},
                                              headers={"x-api-key":
                                                       cfg["token"]})
                     self.assertEqual(resp.status, 502)
@@ -421,7 +421,7 @@ class ModelGatewayTests(unittest.TestCase):
                     await client.start_server()
                     try:
                         resp = await client.post(
-                            "/v1/messages", json={},
+                            "/v1/messages", json={"model": "glm-5.3"},
                             headers={"x-api-key": cfg["token"]})
                         self.assertEqual(resp.status, 429)
                         self.assertEqual(resp.headers.get("request-id"),
@@ -529,7 +529,7 @@ class ModelGatewayTests(unittest.TestCase):
                     await client.start_server()
                     try:
                         resp = await client.post(
-                            "/v1/messages", json={},
+                            "/v1/messages", json={"model": "glm-5.3"},
                             headers={"x-api-key": cfg["token"]})
                         # Headers were already sent; the gateway must not try to
                         # write a second status line onto the same stream. It
@@ -971,7 +971,7 @@ class ModelCatalogTests(unittest.TestCase):
                             "/v1/models", headers={"x-api-key": cfg["token"]})
                         self.assertEqual(
                             resp.headers.get("access-control-allow-origin"), "*")
-                        bad = await client.post("/v1/messages", json={})
+                        bad = await client.post("/v1/messages", json={"model": "glm-5.3"})
                         self.assertEqual(bad.status, 401)
                         self.assertEqual(
                             bad.headers.get("access-control-allow-origin"), "*")
@@ -3308,7 +3308,7 @@ class AuthThrottleTests(unittest.TestCase):
                     try:
                         for _ in range(model_gateway.AUTH_FAIL_LIMIT):
                             bad = await client.post(
-                                "/v1/messages", json={},
+                                "/v1/messages", json={"model": "glm-5.3"},
                                 headers={"x-api-key": "wrong"})
                             self.assertEqual(bad.status, 401)
                         blocked = await client.post(
