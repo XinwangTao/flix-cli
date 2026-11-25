@@ -518,42 +518,77 @@ def _tcp_reachable(ip: str, port: int, timeout: float) -> bool:
         return False
 
 
-def _firewall_programs() -> tuple[dict, list[str]]:
-    """Enabled inbound-allow application filters matching flix/RelayDesk."""
+def _firewall_coverage(app_profiles: list[str], categories: list[str]) -> dict:
+    """Which of the *current* network categories a set of allow rules covers.
+
+    A rule that exists but only covers `Public` does nothing on a Wi-Fi that
+    Windows classified as `Private` — `netcheck` used to say "allowed: yes"
+    there and the peer still could not connect. Rule existence is not enough;
+    the profile has to match the network the peers are on.
+    """
+    covered: set[str] = set()
+    for raw in app_profiles:
+        parts = {p.strip().lower() for p in str(raw).replace(",", " ").split()}
+        if "any" in parts:
+            covered.update(c.lower() for c in categories)
+            continue
+        for category in categories:
+            if category.lower() in parts:
+                covered.add(category.lower())
+    missing = [c for c in categories if c.lower() not in covered]
+    return {"covered": sorted(covered), "uncovered": sorted(missing)}
+
+
+def _firewall_programs() -> dict:
+    """Inbound-allow rules for flix/RelayDesk, with the profiles each one covers.
+
+    Enumerating *all* firewall rules takes minutes on a busy host (thousands of
+    entries) and used to time out, which made `netcheck` report "unknown". The
+    rules that matter are named after the product, so query them by name — a
+    3 s round trip — and resolve program/port only for the handful that match.
+    """
+    empty = {"profiles": {}, "programs": [], "apps": [], "categories": []}
     if not sys.platform.startswith("win"):
-        return {}, []
+        return empty
     import subprocess
     script = (
         "$out = @();"
-        "Get-NetFirewallApplicationFilter | "
-        "Where-Object { $_.Program -match 'flixd|flix-cli|RelayDesk|flix\\.exe' } | "
-        "ForEach-Object { $prog = $_.Program;"
-        "$rules = Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $_ "
-        "-ErrorAction SilentlyContinue;"
-        "if ($rules | Where-Object { $_.Enabled -eq 'True' -and "
-        "$_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' }) "
-        "{ $out += $prog } };"
-        "$p = Get-NetFirewallProfile | Select-Object Name,Enabled;"
-        "@{profiles=@($p); programs=@($out | Select-Object -Unique)} | "
-        "ConvertTo-Json -Depth 4 -Compress"
+        "Get-NetFirewallRule -DisplayName '*flix*','*RelayDesk*' "
+        "-ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' "
+        "-and $_.Action -eq 'Allow' } | ForEach-Object {"
+        "$app = $_ | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue;"
+        "$port = $_ | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue;"
+        "$out += @{ name = [string]$_.DisplayName;"
+        "profile = [string]$_.Profile;"
+        "program = [string]$app.Program;"
+        "port = [string]$port.LocalPort } };"
+        "$cats = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue |"
+        "ForEach-Object { [string]$_.NetworkCategory } | Select-Object -Unique);"
+        "$p = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue |"
+        "ForEach-Object { @{ Name = [string]$_.Name; Enabled = [string]$_.Enabled } });"
+        "@{profiles=@($p); apps=@($out); categories=@($cats)} | "
+        "ConvertTo-Json -Depth 5 -Compress"
     )
     try:
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=12)
+            errors="replace", timeout=45)
         data = json.loads((proc.stdout or "{}").lstrip("﻿"))
     except Exception:
-        return {}, []
+        return empty
     rows = data.get("profiles") or []
     if isinstance(rows, dict):
         rows = [rows]
-    profiles = {str(row.get("Name")): bool(row.get("Enabled"))
+    profiles = {str(row.get("Name")): str(row.get("Enabled")).lower() == "true"
                 for row in rows if isinstance(row, dict)}
-    programs = data.get("programs") or []
-    if isinstance(programs, str):
-        programs = [programs]
-    return profiles, [str(p) for p in programs if p]
+    apps = [row for row in (data.get("apps") or []) if isinstance(row, dict)]
+    programs = sorted({str(row.get("program")) for row in apps
+                       if row.get("program")})
+    categories = [str(c) for c in (data.get("categories") or []) if str(c)]
+    return {"profiles": profiles, "programs": programs, "apps": apps,
+            "categories": categories}
 
 
 def _multicast_probe(iface: str, group: str) -> dict:
@@ -597,15 +632,27 @@ async def cmd_netcheck(args) -> int:
         join = {"interface": iface, **_multicast_probe(iface, MULTICAST_GROUP)}
         udp_port = _udp_port_probe(DEVICE_PORT)
 
-        profiles, programs = _firewall_programs()
+        fw = _firewall_programs()
+        profiles = fw["profiles"]
+        programs = fw["programs"]
         exe_norm = sys.executable.lower().replace("/", "\\")
         allowed = any(str(p).lower().replace("/", "\\") == exe_norm
                       for p in programs)
+        # Rule existence is not the same as coverage: a Public-only rule is
+        # useless on the Private Wi-Fi that phones and peers actually use.
+        ours = [row.get("profile", "") for row in fw["apps"]
+                if str(row.get("program", "")).lower().replace("/", "\\")
+                in {str(p).lower().replace("/", "\\") for p in programs}]
+        coverage = _firewall_coverage(ours, fw["categories"])
         firewall = {"supported": sys.platform.startswith("win"),
                     "profiles": profiles, "programs": programs,
                     "anyProfileEnabled": any(profiles.values()),
                     "currentExe": sys.executable,
-                    "currentExeAllowed": allowed}
+                    "currentExeAllowed": allowed,
+                    "ruleProfiles": ours,
+                    "networkCategories": fw["categories"],
+                    "coveredCategories": coverage["covered"],
+                    "uncoveredCategories": coverage["uncovered"]}
 
         peers = []
         for row in store.devices():
@@ -653,6 +700,17 @@ async def cmd_netcheck(args) -> int:
                 else:
                     print(f"[netcheck] firewall    profiles: {states}  "
                           f"current exe allowed: {'yes' if allowed else 'no'}")
+                    cats = ", ".join(fw["categories"]) or "unknown"
+                    print(f"[netcheck] firewall    network categories: {cats}  "
+                          f"rule profiles: {', '.join(ours) or 'none'}")
+                    if firewall["uncoveredCategories"]:
+                        need = firewall["uncoveredCategories"][0]
+                        print(f"[netcheck] WARNING     inbound rules do not cover "
+                              f"{', '.join(firewall['uncoveredCategories'])} — "
+                              f"peers on this network cannot connect")
+                        print("[netcheck] hint        fix once in an elevated "
+                              "PowerShell: "
+                              f"scripts\\fix_firewall.ps1 -Profile {need}")
             else:
                 print("[netcheck] firewall    unsupported on this platform")
             for peer in peers:
