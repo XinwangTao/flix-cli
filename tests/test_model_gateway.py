@@ -1785,6 +1785,7 @@ class LanAddressTests(unittest.TestCase):
                 self.assertEqual(len(payload["urls_named"]),
                                  len(payload["urls"]))
                 self.assertIn("interface", payload["urls_named"][0])
+                self.assertIn("relay_prefixes", payload)
             finally:
                 store.close()
 

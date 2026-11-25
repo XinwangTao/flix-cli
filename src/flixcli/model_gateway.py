@@ -2653,6 +2653,7 @@ def status_payload(store) -> dict:
             "models": models,
             "model_ids": (catalog.get("ids") or [])[:40],
             "routes": routes if routes is not None else route_health(),
+            "relay_prefixes": relay_prefix_health(),
             "upstream_timeout_s": cfg.get("upstream_timeout_s"),
             "listening": listening,
             "upstream_ok": live.get("upstream_ok"),

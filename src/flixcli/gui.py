@@ -2049,6 +2049,9 @@ class MainWindow(QMainWindow):
                     if not row.get("ok", True)]
             if dead:
                 upstream += f"｜不通路由 {len(dead)} 条"
+            prefixes = live.get("relay_prefixes") or {}
+            if prefixes:
+                upstream += f"｜中继失败前缀 {len(prefixes)} 个"
             no = "\n请求 "
             self.model_status.setText(
                 self.model_status.text() + no +

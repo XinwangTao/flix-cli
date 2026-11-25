@@ -1197,6 +1197,11 @@ def cmd_models(args) -> int:
                       f"（flix models list 查看）")
                 if payload.get("last_error"):
                     print(f"最近错误: {payload['last_error']}")
+                prefixes = payload.get("relay_prefixes") or {}
+                if prefixes:
+                    print(f"中继: {len(prefixes)} 个前缀近期失败，"
+                          f"这些路由暂不尝试（对端 VPN/服务未连？）："
+                          f"{', '.join(prefixes)}")
             stats = payload.get("stats") or {}
             if stats:
                 mins = int(stats.get("uptime", 0)) // 60
