@@ -1650,6 +1650,44 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class LanAddressTests(unittest.TestCase):
+    """The phone must be told *which* NIC each address belongs to."""
+
+    def test_lan_urls_named_shape_and_iface_shortening(self):
+        rows = model_gateway.lan_urls_named(18993)
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertTrue(row["url"].startswith("http://"))
+            self.assertEqual(row["url"].rsplit(":", 1)[0],
+                             f"http://{row['ip']}")
+        self.assertEqual(
+            model_gateway._short_iface_name("无线局域网适配器 WLAN"), "WLAN")
+        self.assertEqual(
+            model_gateway._short_iface_name("以太网适配器 以太网 2"), "以太网 2")
+        self.assertEqual(model_gateway._short_iface_name("本地连接* 2"),
+                         "本地连接* 2")
+
+    def test_annotate_urls_marks_interfaces(self):
+        rows = [{"url": "http://192.168.1.2:18993", "interface": "WLAN"},
+                {"url": "http://10.0.0.2:18993", "interface": ""}]
+        text = model_gateway._annotate_urls(rows)
+        self.assertIn("http://192.168.1.2:18993（WLAN）", text)
+        self.assertIn("http://10.0.0.2:18993", text)
+        self.assertNotIn("（）、", text)
+
+    def test_status_payload_carries_named_addresses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                payload = model_gateway.status_payload(store)
+                self.assertTrue(payload["urls"])
+                self.assertEqual(len(payload["urls_named"]),
+                                 len(payload["urls"]))
+                self.assertIn("interface", payload["urls_named"][0])
+            finally:
+                store.close()
+
+
 class AuthThrottleTests(unittest.TestCase):
     def _cfg(self, tmp: str, upstream: str) -> dict:
         store = Store(Path(tmp) / "db.sqlite")

@@ -466,6 +466,90 @@ def reset_token(store) -> str:
     return cfg["token"]
 
 
+_NAME_CACHE: dict[str, object] = {"at": 0.0, "names": {}}
+
+
+def _adapter_names() -> dict[str, str]:
+    """ip -> adapter friendly name (Windows), so phones can tell NICs apart.
+
+    The phone often needs a specific NIC (Wi-Fi vs a USB-tether segment); a
+    bare list of "http://10.x... http://192.168.x..." leaves the user guessing.
+    """
+    if not sys.platform.startswith("win"):
+        return {}
+    now = time.monotonic()
+    if now - float(_NAME_CACHE["at"] or 0) < _URL_TTL and _NAME_CACHE["names"]:
+        return dict(_NAME_CACHE["names"])  # type: ignore[arg-type]
+    names: dict[str, str] = {}
+    current = ""
+    for line in _ipconfig_text().splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace() and line.rstrip().endswith(":"):
+            current = _short_iface_name(line.strip().rstrip(":"))
+            continue
+        if "IPv4" not in line:
+            continue
+        for token in line.replace(":", " ").split():
+            parts = token.split(".")
+            if len(parts) == 4 and all(p.isdigit() for p in parts):
+                names[token] = current
+    _NAME_CACHE["at"], _NAME_CACHE["names"] = now, names
+    return names
+
+
+def lan_urls_named(port: int, fresh: bool = False) -> list[dict]:
+    """LAN URLs with a human hint per address: [{url, ip, interface}]."""
+    names = _adapter_names()
+    rows = []
+    for url in lan_urls(port, fresh=fresh):
+        ip = url.rsplit("//", 1)[-1].rsplit(":", 1)[0]
+        rows.append({"url": url, "ip": ip,
+                     "interface": names.get(ip, "")})
+    return rows
+
+
+_IFACE_PREFIXES = ("无线局域网适配器 ", "以太网适配器 ", "未知适配器 ",
+                   "Wireless LAN adapter ", "Ethernet adapter ")
+
+
+def _short_iface_name(name: str) -> str:
+    """`无线局域网适配器 WLAN` -> `WLAN`; the prefix carries no information."""
+    text = " ".join(str(name or "").split())
+    for prefix in _IFACE_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
+
+
+_IPCONFIG_CACHE: dict[str, object] = {"at": 0.0, "text": ""}
+
+
+def _ipconfig_text() -> str:
+    """`ipconfig` output decoded with the console codepage (Chinese Windows
+    writes OEM cp936, not UTF-8; utf-8 turned adapter names into mojibake)."""
+    if not sys.platform.startswith("win"):
+        return ""
+    now = time.monotonic()
+    if _IPCONFIG_CACHE["text"] and now - float(
+            _IPCONFIG_CACHE["at"] or 0) < _URL_TTL:
+        return str(_IPCONFIG_CACHE["text"])
+    import locale
+    encodings = ("mbcs", locale.getpreferredencoding(False), "utf-8")
+    for encoding in dict.fromkeys(encodings):
+        try:
+            out = subprocess.run(
+                ["ipconfig"], capture_output=True, text=True,
+                encoding=encoding, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=5).stdout
+        except (LookupError, OSError, subprocess.SubprocessError):
+            continue
+        _IPCONFIG_CACHE["at"], _IPCONFIG_CACHE["text"] = now, out
+        return out
+    return ""
+
+
 def _adapter_ipv4s() -> list[str]:
     """All IPv4s Windows currently has, including adapters marked deprecated.
 
@@ -478,15 +562,7 @@ def _adapter_ipv4s() -> list[str]:
     ips = list(local_ipv4s())
     if not sys.platform.startswith("win"):
         return ips
-    try:
-        out = subprocess.run(["ipconfig"], capture_output=True, text=True,
-                             encoding="utf-8", errors="ignore",
-                             creationflags=getattr(subprocess,
-                                                   "CREATE_NO_WINDOW", 0),
-                             timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return ips
-    for line in out.splitlines():
+    for line in _ipconfig_text().splitlines():
         if "IPv4" not in line:
             continue
         for token in line.replace(":", " ").split():
@@ -1985,7 +2061,16 @@ def _model_options(catalog: dict) -> str:
     return "".join(rows)
 
 
-def _phone_base_url(request: web.Request, port: int) -> tuple[str, list[str]]:
+def _annotate_urls(rows: list[dict]) -> str:
+    """`url（interface）` joined for hints; bare URL when no name is known."""
+    parts = []
+    for row in rows:
+        iface = row.get("interface") or ""
+        parts.append(f"{row['url']}（{iface}）" if iface else row["url"])
+    return "、".join(parts)
+
+
+def _phone_base_url(request: web.Request, port: int) -> tuple[str, list[dict]]:
     """The address the phone can actually reach, plus any other candidates.
 
     `lan_urls()` lists the primary interface first, which is wrong on a
@@ -1994,7 +2079,7 @@ def _phone_base_url(request: web.Request, port: int) -> tuple[str, list[str]]:
     but it is only used when it names an IPv4 this machine really holds.
     """
     host = (request.headers.get("host") or "").strip()
-    candidates = lan_urls(port)
+    candidates = lan_urls_named(port)
     ours: set[str] = set()
     with contextlib.suppress(Exception):
         from . import local_ipv4s
@@ -2004,9 +2089,9 @@ def _phone_base_url(request: web.Request, port: int) -> tuple[str, list[str]]:
     hostname = (parts.hostname if parts else "") or ""
     if hostname in ("127.0.0.1", "localhost") or hostname in ours:
         base = f"{request.scheme}://{host}"
-        others = [url for url in candidates if url != base]
+        others = [row for row in candidates if row["url"] != base]
         return base, others
-    return (candidates[0], candidates[1:]) if candidates else ("", [])
+    return (candidates[0]["url"], candidates[1:]) if candidates else ("", [])
 
 
 async def _index(request: web.Request) -> web.Response:
@@ -2020,7 +2105,7 @@ async def _index(request: web.Request) -> web.Response:
     base, others = _phone_base_url(request, cfg["port"]) if cfg.get("port") \
         else ("", [])
     catalog = await catalog_async(cfg, request.app[SESSION], timeout=2.0)
-    other_text = ("其它网卡地址：" + "、".join(others)) if others else ""
+    other_text = ("其它网卡地址：" + _annotate_urls(others)) if others else ""
     page = (PAGE
             .replace("{{BASE_JSON}}", json.dumps(base))
             .replace("{{TOKEN_JSON}}", json.dumps(cfg["token"]))
@@ -2285,6 +2370,7 @@ def status_payload(store) -> dict:
             "max_concurrent": cfg.get("max_concurrent", DEFAULT_MAX_CONCURRENT),
             "allow_remote_upstream": cfg["allow_remote_upstream"],
             "urls": lan_urls(cfg["port"]), "pair": pair_text(cfg),
+            "urls_named": lan_urls_named(cfg["port"]),
             "models": models,
             "model_ids": (catalog.get("ids") or [])[:40],
             "routes": routes if routes is not None else route_health(),

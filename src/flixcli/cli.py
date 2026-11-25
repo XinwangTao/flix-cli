@@ -1176,7 +1176,14 @@ def cmd_models(args) -> int:
             print(f"状态: {state}（{'已开启' if payload['enabled'] else '未开启'}）")
             print(f"端口: {payload['port']}  上游: {payload['upstream']}")
             print(f"并发上限: {payload.get('max_concurrent') or '无限制'}")
-            print(f"地址: {', '.join(payload['urls'])}")
+            named = payload.get("urls_named") or []
+            if named:
+                print("地址: " + "、".join(
+                    f"{row['url']}"
+                    + (f"（{row['interface']}）" if row.get("interface") else "")
+                    for row in named))
+            else:
+                print(f"地址: {', '.join(payload['urls'])}")
             print(f"令牌: {payload['token']}")
             print("协议: Anthropic Messages（/v1/messages）+ OpenAI 兼容"
                   "（/v1/chat/completions，手机端多数客户端用这个）")

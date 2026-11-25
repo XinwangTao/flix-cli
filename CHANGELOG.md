@@ -6,6 +6,11 @@
 ## [未发布]
 
 ### 新增
+- **地址列表带网卡名**：`flix models status` 与手机自检页的地址会标成
+  `http://192.168.137.1:18993（本地连接* 2）` 这种形式（ipconfig 按系统代码页解码，
+  中文网卡名不再乱码），手机该填哪个不再靠猜。GUI 设置页只显示首选地址 + 地址数量。
+- **GUI 显示不通路由数**：设置页状态行在「上游链路」后追加「不通路由 N 条」，
+  配合模型列表里的「（当前不通）」定位坏路由。
 - **模型共享网关支持工具调用**（OpenAI `tools` ↔ Anthropic `tool_use`）：
   `tools`/`tool_choice`（auto→auto、required→any、指定函数→tool、none→不下发）；
   assistant 的 `tool_calls` 转 `tool_use`，`role=tool` 的 `tool_call_id` 合并成一条

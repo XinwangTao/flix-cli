@@ -2003,7 +2003,7 @@ class MainWindow(QMainWindow):
             return load_config(store)
 
     def _refresh_model_status(self, live: bool = True):
-        from .model_gateway import lan_urls, port_open
+        from .model_gateway import lan_urls_named, port_open
         running_thread = getattr(self, "_model_stats_thread", None)
         if live and running_thread is not None and running_thread.isRunning():
             # Replacing a running QThread drops its last Python reference and
@@ -2011,7 +2011,13 @@ class MainWindow(QMainWindow):
             return
         cfg = self._model_cfg()
         token = cfg.get("token") or "（未生成，开启后生成）"
-        urls = " / ".join(lan_urls(cfg["port"]))
+        named = lan_urls_named(cfg["port"])
+        primary = named[0] if named else {"url": "", "interface": ""}
+        urls = primary["url"]
+        if primary.get("interface"):
+            urls += f"（{primary['interface']}）"
+        if len(named) > 1:
+            urls += f" 等 {len(named)} 个地址"
         running = bool(live and port_open(cfg["port"]))
         if running:
             state = "运行中"
@@ -2038,6 +2044,11 @@ class MainWindow(QMainWindow):
                               else "上游未探测"))
             if live.get("models"):
                 upstream += f"（{live['models']} 个模型）"
+            dead = [model_id for model_id, row
+                    in (live.get("routes") or {}).items()
+                    if not row.get("ok", True)]
+            if dead:
+                upstream += f"｜不通路由 {len(dead)} 条"
             no = "\n请求 "
             self.model_status.setText(
                 self.model_status.text() + no +
