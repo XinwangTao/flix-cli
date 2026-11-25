@@ -3062,6 +3062,11 @@ def status_payload(store) -> dict:
             "upstream": cfg["upstream"], "token": cfg["token"],
             "max_body_mb": cfg["max_body_mb"],
             "max_concurrent": cfg.get("max_concurrent", DEFAULT_MAX_CONCURRENT),
+            # 上游闸门与排队时长：和 max_concurrent（本机总并发）是两个概念，
+            # status 要把它们分开显示，否则「无限制」会让人以为没有上限。
+            "upstream_concurrency": cfg.get("upstream_concurrency"),
+            "queue_wait_s": cfg.get("queue_wait_s"),
+            "unauthorized": bool(live.get("unauthorized")),
             "allow_remote_upstream": cfg["allow_remote_upstream"],
             "urls": lan_urls(cfg["port"]), "pair": pair_text(cfg),
             "urls_named": lan_urls_named(cfg["port"]),

@@ -1273,10 +1273,25 @@ def cmd_models(args) -> int:
             return 0
         payload = status_payload(store)
         if not args.json:
-            state = "运行中" if payload["listening"] else "未运行"
-            print(f"状态: {state}（{'已开启' if payload['enabled'] else '未开启'}）")
+            enabled = bool(payload["enabled"])
+            unauthorized = bool(payload.get("unauthorized"))
+            if not enabled:
+                state = "未开启（不共享给局域网）"
+            elif unauthorized:
+                state = "已开启，但端口上的网关不认当前令牌"
+            elif payload["listening"]:
+                state = "运行中"
+            else:
+                state = "已开启但未运行"
+            print(f"状态: {state}")
             print(f"端口: {payload['port']}  上游: {payload['upstream']}")
-            print(f"并发上限: {payload.get('max_concurrent') or '无限制'}")
+            # 两个并发概念不同：max_concurrent 是本网关总并发，upstream_concurrency
+            # 是压给上游（cc-switch）的闸门。只写「无限制」会让人以为没有任何上限。
+            total = payload.get("max_concurrent") or 0
+            gate = payload.get("upstream_concurrency") or 0
+            print(f"并发: 本机 {('不限' if not total else total)}，"
+                  f"上游闸门 {('不限' if not gate else gate)}"
+                  f"（排队 {payload.get('queue_wait_s', '-')}s）")
             named = payload.get("urls_named") or []
             if named:
                 print("地址: " + "、".join(
@@ -1288,7 +1303,9 @@ def cmd_models(args) -> int:
             print(f"令牌: {payload['token']}")
             print("协议: Anthropic Messages（/v1/messages）+ OpenAI 兼容"
                   "（/v1/chat/completions，手机端多数客户端用这个）")
-            if payload["listening"]:
+            if unauthorized:
+                print("上游链路: 无法确认（当前令牌通不过端口上那个网关的鉴权）")
+            elif payload["listening"]:
                 upstream_ok = payload.get("upstream_ok")
                 upstream_text = ("正常" if upstream_ok
                                  else ("不可达" if upstream_ok is False
@@ -1304,7 +1321,12 @@ def cmd_models(args) -> int:
                           f"这些路由暂不尝试（对端 VPN/服务未连？）："
                           f"{', '.join(prefixes)}")
             # 一行健康摘要：本机是否可用只看这一条就够（对端中继不算本机故障）
-            if payload["listening"]:
+            if unauthorized:
+                print("健康: 令牌对不上——要么被轮换过，要么这个端口上跑的是"
+                      "另一个安装。用「复制手机配置」取当前令牌，或先停掉它再重试")
+            elif not enabled:
+                print("健康: 共享未开启（这是默认状态；要共享就开一下开关）")
+            elif payload["listening"]:
                 direct_dead = [
                     m for m, v in (payload.get("routes") or {}).items()
                     if not v.get("ok", True) and m.count("--") <= 1]
