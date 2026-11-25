@@ -1683,7 +1683,7 @@ min-height:20px}
             var msg = choice.message || {};
             text = msg.content || '';
             if (!text && msg.reasoning_content) {
-              text = '（本模型只回了思考内容，未产生正文）\n\n' +
+              text = '（本模型只回了思考内容，未产生正文）\\n\\n' +
                      msg.reasoning_content.slice(0, 800);
             }
             used = (j.usage && j.usage.completion_tokens) || 0;
@@ -1710,7 +1710,7 @@ min-height:20px}
           if (chunk.done) {
             var shown = text;
             if (!shown && reasoning) {
-              shown = '（本模型只回了思考内容，未产生正文）\n\n' +
+              shown = '（本模型只回了思考内容，未产生正文）\\n\\n' +
                       reasoning.slice(0, 800);
             }
             show('<span class="ok">HTTP 200 · ' + proto + '</span> · ' +

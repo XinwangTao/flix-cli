@@ -849,6 +849,10 @@ class ModelCatalogTests(unittest.TestCase):
                         self.assertNotIn("claude-sonnet-4-5", text)
                         self.assertIn("发送测试", text)
                         self.assertIn("/v1/messages", text)
+                        self.assertIn("/v1/chat/completions", text)
+                        # A real newline inside this JS string literal breaks
+                        # the whole page script (it must stay an escape).
+                        self.assertIn(r"未产生正文）\n\n", text)
                         self.assertEqual(page.headers.get("referrer-policy"),
                                          "no-referrer")
                         self.assertEqual(page.headers.get("cache-control"),
