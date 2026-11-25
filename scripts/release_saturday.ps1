@@ -119,22 +119,46 @@ if (-not $SkipTests) {
 
 # ---------------------------------------------------------------- tokens in history
 Step "3/6 token leak check on the branch history"
-$knownTokens = @(
-    "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN",
-    "rd-wzP3a9-bWQuQEkTj3_082ffL2NULIuzx"
-)
+# Token values are supplied via environment so this script can live in a
+# public repo. Set them before running -Execute, e.g.
+#   $env:RD_TOKENS = "rd-aaa...,rd-bbb..."
+# If unset, the check still runs but only reports what it can: it greps for the
+# local gateway token from %APPDATA%\flixcli prefs (never printed).
+$knownTokens = @()
+if ($env:RD_TOKENS) {
+    $knownTokens = @($env:RD_TOKENS -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+if ($knownTokens.Count -eq 0) {
+    $prefs = Join-Path $env:APPDATA "flixcli\shared_preferences.json"
+    if (Test-Path $prefs) {
+        try {
+            $cfg = Get-Content $prefs -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($cfg.modelGateway -and $cfg.modelGateway.token) {
+                $knownTokens = @($cfg.modelGateway.token)
+                Ok "using the local gateway token from prefs (value not printed)"
+            }
+        } catch { }
+    }
+}
+if ($knownTokens.Count -eq 0) {
+    Warn "no tokens to check (set RD_TOKENS); skipping the leak scan"
+}
 $worktreeHits = @()
 foreach ($token in $knownTokens) {
     $hit = (git grep -l -e $token 2>$null)
     if ($hit) { $worktreeHits += $hit }
 }
-if ($worktreeHits.Count -gt 0) {
+if ($knownTokens.Count -gt 0 -and $worktreeHits.Count -gt 0) {
     $worktreeHits | Sort-Object -Unique | ForEach-Object { Write-Host "   $_" }
     Die "the working tree still contains a real token; scrub it first"
+} elseif ($knownTokens.Count -gt 0) {
+    Ok "working tree has no known tokens"
 }
-Ok "working tree has no known tokens"
 
-$historyHits = @(git log main..HEAD -S "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN" --oneline)
+$historyHits = @()
+foreach ($token in $knownTokens) {
+    $historyHits += @(git log main..HEAD -S $token --oneline)
+}
 if ($historyHits.Count -gt 0) {
     Warn "$($historyHits.Count) commit(s) in the branch history still contain a token"
     Warn "squash merge keeps them out of main -> this is exactly why we squash"
