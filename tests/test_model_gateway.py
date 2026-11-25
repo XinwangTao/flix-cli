@@ -1082,12 +1082,15 @@ class ModelCatalogTests(unittest.TestCase):
 
                 async def models(request):
                     return web.json_response({"data": [
-                        {"id": "ccs-claude-a--glm-5.3", "display_name": "a"},
-                        {"id": "ccs-claude-b--glm-5.3", "display_name": "b"},
+                        {"id": "ccs-claude-peer--ccs-claude-a--glm-5.3", "display_name": "a"},
+                        {"id": "ccs-claude-peer--ccs-claude-b--glm-5.3", "display_name": "b"},
                     ]})
 
                 async def messages(request):
                     body = json.loads(await request.read() or b"{}")
+                    if body.get("max_tokens") == 1:
+                        return web.json_response({"type": "message",
+                                                  "model": "glm-5.3"})
                     calls.append(body.get("model", ""))
                     if "ccs-claude-a" in body.get("model", ""):
                         return web.json_response({"type": "error"},
@@ -1112,11 +1115,11 @@ class ModelCatalogTests(unittest.TestCase):
                             headers=headers)
                         self.assertEqual(first.status, 200)
                         # First candidate died, the second one answered.
-                        self.assertEqual(calls, ["ccs-claude-a--glm-5.3",
-                                                 "ccs-claude-b--glm-5.3"])
+                        self.assertEqual(calls, ["ccs-claude-peer--ccs-claude-a--glm-5.3",
+                                                 "ccs-claude-peer--ccs-claude-b--glm-5.3"])
                         health = model_gateway.route_health()
-                        self.assertFalse(health["ccs-claude-a--glm-5.3"]["ok"])
-                        self.assertTrue(health["ccs-claude-b--glm-5.3"]["ok"])
+                        self.assertFalse(health["ccs-claude-peer--ccs-claude-a--glm-5.3"]["ok"])
+                        self.assertTrue(health["ccs-claude-peer--ccs-claude-b--glm-5.3"]["ok"])
                         # Next call goes straight to the known-good route.
                         calls.clear()
                         second = await client.post(
@@ -1124,7 +1127,7 @@ class ModelCatalogTests(unittest.TestCase):
                                                   "messages": []},
                             headers=headers)
                         self.assertEqual(second.status, 200)
-                        self.assertEqual(calls, ["ccs-claude-b--glm-5.3"])
+                        self.assertEqual(calls, ["ccs-claude-peer--ccs-claude-b--glm-5.3"])
                     finally:
                         await client.close()
                 finally:
@@ -1279,6 +1282,10 @@ class ModelCatalogTests(unittest.TestCase):
                     ]})
 
                 async def slow(request):
+                    body = json.loads(await request.read() or b"{}")
+                    if body.get("max_tokens") == 1:
+                        return web.json_response({"type": "message",
+                                                  "model": "glm-5.3"})
                     await asyncio.sleep(30)
                     return web.json_response({"type": "message"})
 
@@ -1926,6 +1933,72 @@ class ActiveAccountingTests(unittest.TestCase):
         model_gateway._sweep_active(stats, 60.0)
         self.assertEqual(sorted(stats["inflight"]), ["new"])
         self.assertEqual(stats["active"], 1)
+
+
+class RoutePoisoningTests(unittest.TestCase):
+    """整机压测后出现过「所有请求 503 没有可用路由」：上游偶发 5xx 把本来好好的
+    直连路由标成死亡，熔断窗口 10 分钟内所有人都用不了。"""
+
+    def setUp(self):
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_dead_route_gets_another_chance_after_backoff(self):
+        relay = "ccs-claude-peer--ccs-claude-x--glm-5.3-flash"
+        model_gateway._route_mark(relay, False, 1000)
+        self.assertTrue(model_gateway._route_dead_recently(relay))
+        # 退避窗口过去后必须再给一次机会，否则一次抖动就锁死 10 分钟
+        model_gateway._ROUTE_HEALTH[relay]["at"] = (
+            time.monotonic() - model_gateway.ROUTE_RETRY_S - 5)
+        self.assertFalse(model_gateway._route_dead_recently(relay))
+        # 但「路由健康」展示仍保留 10 分钟的记录，便于诊断
+        self.assertFalse(model_gateway._route_state(relay))
+
+    def test_direct_route_survives_upstream_5xx(self):
+        """直连路由收到 5xx 时不应被标死（上游过载 ≠ 路由坏了）。"""
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            async def models(request):
+                return web.json_response({"data": [
+                    {"id": "ccs-claude-openai--glm-5.3"}]})
+
+            async def boom(request):
+                return web.json_response({"type": "error"}, status=503)
+
+            app = web.Application()
+            app.router.add_get("/v1/models", models)
+            app.router.add_post("/v1/messages", boom)
+            upstream = TestServer(app)
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3", "messages": []},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertFalse(
+                            model_gateway._route_dead_recently(
+                                "ccs-claude-openai--glm-5.3"),
+                            "直连路由被上游 5xx 标死了")
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
 
 
 class UpstreamGateTests(unittest.TestCase):

@@ -370,6 +370,9 @@ _ROUTE_HEALTH: dict[str, dict] = {}
 # fails in milliseconds instead of waiting out another full timeout.
 _RELAY_PREFIX_HEALTH: dict[str, float] = {}
 ROUTE_HEALTH_TTL = 600.0
+# 失败的路由不能一棍子打死 10 分钟：上游偶发过载/限流会把「好的」直连路由也标死，
+# 之后所有人都收到 503（实测压测后就是如此）。过了这个窗口允许再试一次。
+ROUTE_RETRY_S = 60.0
 MAX_ROUTE_ATTEMPTS = 3
 # A hung relay can eat the whole 180 s budget before it is judged dead. A
 # 1-token probe reaches the same verdict in seconds, and its result is cached
@@ -405,6 +408,23 @@ def _route_mark(model_id: str, ok: bool, ms: int = 0) -> None:
             _RELAY_PREFIX_HEALTH.pop(prefix, None)
         else:
             _RELAY_PREFIX_HEALTH[prefix] = time.monotonic()
+
+
+def _route_dead_recently(model_id: str) -> bool:
+    """刚刚失败过、还在退避窗口内（这种才值得跳过）。"""
+    body = _ROUTE_HEALTH.get(model_id)
+    if not body or body.get("ok"):
+        return False
+    age = time.monotonic() - float(body.get("at") or 0)
+    if age > ROUTE_HEALTH_TTL:
+        return False
+    if age > ROUTE_RETRY_S:
+        return False          # 退避已过，给一次机会
+    prefix = _relay_prefix(model_id)
+    if prefix and _relay_prefix_state(prefix) is False:
+        failed_at = _RELAY_PREFIX_HEALTH.get(prefix) or 0.0
+        return (time.monotonic() - failed_at) <= ROUTE_RETRY_S
+    return True
 
 
 def _route_state(model_id: str) -> bool | None:
@@ -528,9 +548,10 @@ async def _usable_targets(cfg: dict, session: aiohttp.ClientSession,
     """
     kept: list[str] = []
     for target in targets:
-        if _route_state(target) is False:
+        if _route_dead_recently(target):
             continue
-        if _relay_prefix(target) and _route_state(target) is None:
+        if _relay_prefix(target) and _route_state(target) is not True:
+            # 中继：没验证过 / 退避窗口已过，都用 1-token 探测判定
             if not await _probe_route(cfg, session, target):
                 continue
         kept.append(target)
@@ -1247,6 +1268,9 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         if (entry["model"] and targets
                 and any(_relay_prefix(target) for target in targets)):
             targets = await _usable_targets(cfg, request.app[SESSION], targets)
+        if (entry["model"] and targets
+                and all(_route_dead_recently(x) for x in targets)):
+            targets = []
         if entry["model"] and not targets:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {entry['model']} known "
@@ -1299,7 +1323,9 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                         if (upstream.status >= 500 and target
                                 and attempt + 1 < len(targets)):
                             last_status = upstream.status
-                            _route_mark(target, False, call_ms)
+                            # 直连路由的上游 5xx 多半是 provider 过载，别标死它
+                            if _relay_prefix(target):
+                                _route_mark(target, False, call_ms)
                             stats["last_error"] = (
                                 f"route {target} HTTP {upstream.status}; "
                                 "retrying another route")
@@ -2016,6 +2042,8 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                    or [requested])[:MAX_ROUTE_ATTEMPTS]
         if any(_relay_prefix(target) for target in targets):
             targets = await _usable_targets(cfg, request.app[SESSION], targets)
+        if targets and all(_route_dead_recently(x) for x in targets):
+            targets = []
         if not targets:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {requested} known "
@@ -2062,7 +2090,9 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                             last_message, _kind = oai_error_from_upstream(
                                 err_payload)
                             last_status = upstream.status
-                            _route_mark(target, upstream.status < 500)
+                            # 只在中继上把 5xx 记为路由死亡；直连交给退避
+                            _route_mark(target, upstream.status < 500
+                                        or not _relay_prefix(target))
                             if upstream.status >= 500 and attempt + 1 < len(targets):
                                 stats["last_error"] = (f"route {target} HTTP "
                                                        f"{upstream.status}; retrying")
