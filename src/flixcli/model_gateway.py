@@ -315,6 +315,10 @@ _ROUTE_HEALTH: dict[str, dict] = {}
 _RELAY_PREFIX_HEALTH: dict[str, float] = {}
 ROUTE_HEALTH_TTL = 600.0
 MAX_ROUTE_ATTEMPTS = 3
+# A hung relay can eat the whole 180 s budget before it is judged dead. A
+# 1-token probe reaches the same verdict in seconds, and its result is cached
+# with the route health, so this cost is paid once per prefix per 10 minutes.
+RELAY_PROBE_TIMEOUT = 8.0
 
 
 def _relay_prefix(model_id: str) -> str:
@@ -435,6 +439,45 @@ def _order_candidates(model_ids: list[str]) -> list[str]:
     ordered = sorted(enumerate(model_ids),
                      key=lambda pair: (_route_priority(pair[1]), pair[0]))
     return [model_id for _, model_id in ordered]
+
+
+async def _probe_route(cfg: dict, session: aiohttp.ClientSession,
+                       model_id: str,
+                       timeout: float = RELAY_PROBE_TIMEOUT) -> bool:
+    """One-token request to judge a relay route fast; result is cached."""
+    try:
+        async with session.post(
+                cfg["upstream"].rstrip("/") + "/v1/messages",
+                json={"model": model_id, "max_tokens": 1,
+                      "messages": [{"role": "user", "content": "ping"}]},
+                headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+                         "x-api-key": "relaydesk"},
+                timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            await resp.read()
+            ok = resp.status < 400
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        ok = False
+    _route_mark(model_id, ok, int(timeout * 1000))
+    return ok
+
+
+async def _usable_targets(cfg: dict, session: aiohttp.ClientSession,
+                          targets: list[str]) -> list[str]:
+    """Drop known-dead routes and probe unverified relay routes cheaply.
+
+    Direct routes are this host's own providers and are not probed: an extra
+    round trip there would just add latency for a very unlikely failure. A
+    relay route is a different machine and can hang, so it earns a probe.
+    """
+    kept: list[str] = []
+    for target in targets:
+        if _route_state(target) is False:
+            continue
+        if _relay_prefix(target) and _route_state(target) is None:
+            if not await _probe_route(cfg, session, target):
+                continue
+        kept.append(target)
+    return kept
 
 
 def _rewrite_model_body(body: bytes, requested: str,
@@ -1047,7 +1090,9 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         # Every candidate already failed recently: answering now is honest and
         # instant, instead of making the phone wait out another 180 s timeout.
         if (entry["model"] and targets
-                and all(_route_state(target) is False for target in targets)):
+                and any(_relay_prefix(target) for target in targets)):
+            targets = await _usable_targets(cfg, request.app[SESSION], targets)
+        if entry["model"] and not targets:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {entry['model']} known "
                                    "unreachable")
@@ -1783,7 +1828,9 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         catalog = await catalog_async(cfg, request.app[SESSION])
         targets = (resolve_candidates(requested, catalog)
                    or [requested])[:MAX_ROUTE_ATTEMPTS]
-        if targets and all(_route_state(target) is False for target in targets):
+        if any(_relay_prefix(target) for target in targets):
+            targets = await _usable_targets(cfg, request.app[SESSION], targets)
+        if not targets:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {requested} known "
                                    "unreachable")

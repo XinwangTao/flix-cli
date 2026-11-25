@@ -1870,6 +1870,154 @@ class RouteBreakerTests(unittest.TestCase):
         asyncio.run(run())
 
 
+    def test_unknown_relay_routes_are_probed_then_skipped(self):
+        """A hung relay must be judged by a cheap probe, not by burning the
+        whole request budget."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                calls: list[dict] = []
+
+                async def models(request):
+                    return web.json_response({"data": [
+                        {"id": "ccs-claude-cn222--ccs-claude-x--kimi-k2.7-code"},
+                        {"id": "ccs-claude-cn222k3--ccs-claude-x--kimi-k2.7-code"},
+                    ]})
+
+                async def failing(request):
+                    calls.append(json.loads(await request.read() or b"{}"))
+                    return web.json_response({"type": "error"}, status=503)
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", failing)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    store = Store(Path(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        started = asyncio.get_event_loop().time()
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "kimi-k2.7-code",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        elapsed = asyncio.get_event_loop().time() - started
+                        self.assertEqual(resp.status, 503)
+                        self.assertLess(elapsed, 3.0,
+                                        "探测没有在预算内判定死路由")
+                        # One 1-token probe per relay candidate, then no more.
+                        self.assertEqual(len(calls), 2)
+                        self.assertTrue(all(call.get("max_tokens") == 1
+                                            for call in calls))
+                        calls.clear()
+                        second = await client.post(
+                            "/v1/messages",
+                            json={"model": "kimi-k2.7-code",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(second.status, 503)
+                        self.assertEqual(calls, [], "已知死路由仍去上游")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_working_relay_is_probed_then_serves_the_call(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                calls: list[dict] = []
+
+                async def models(request):
+                    return web.json_response({"data": [
+                        {"id": "ccs-claude-cn222--ccs-claude-x--kimi-k2.7-code"},
+                    ]})
+
+                async def messages(request):
+                    calls.append(json.loads(await request.read() or b"{}"))
+                    return web.json_response(ANTHROPIC_REPLY)
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", messages)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    store = Store(Path(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "kimi-k2.7-code",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(calls[0].get("max_tokens"), 1)
+                        # The second call is the client's real request.
+                        self.assertNotEqual(calls[-1].get("max_tokens"), 1)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_direct_route_is_never_probed(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    store = Store(Path(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        calls = [row for row in seen
+                                 if row["kind"] == "messages"]
+                        self.assertEqual(len(calls), 1)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class BodyReadTests(unittest.TestCase):
     """Body reading must tolerate slow (but flowing) uploads and reject big ones
     without buffering them first."""
