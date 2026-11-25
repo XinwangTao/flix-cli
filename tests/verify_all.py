@@ -35,7 +35,14 @@ def step(name: str, args: list[str], env: dict | None = None) -> None:
 def run(name: str, args: list[str], extra_env: dict) -> tuple[bool, str, float]:
     env = {**os.environ, **extra_env}
     began = time.time()
-    proc = subprocess.run([PY, *args], cwd=ROOT, env=env,
+    # .ps1 files are run by PowerShell, everything else by the current Python.
+    target = args[0]
+    if target.lower().endswith(".ps1"):
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                   "-File", target, *args[1:]]
+    else:
+        command = [PY, *args]
+    proc = subprocess.run(command, cwd=ROOT, env=env,
                           capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     elapsed = time.time() - began
@@ -60,6 +67,7 @@ def main() -> int:
     step("文档环境变量自检", ["scripts/check_doc_env_vars.py"], env_local)
     step("控制字符自检", ["scripts/check_control_chars.py"], env_local)
     step("缺失 import 自检", ["scripts/check_missing_imports.py"], env_local)
+    step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)
     step("exe 与源码新鲜度", ["scripts/check_dist_fresh.py"], env_local)
     step("模型验收（本机 16 项）", ["tests/acceptance_lan_models.py"], env_local)
     step("README 声明核对", ["tests/check_readme_claims.py"], env_local)
