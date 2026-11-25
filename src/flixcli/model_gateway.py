@@ -1691,6 +1691,8 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
     # stable numeric index per call inside delta.tool_calls.
     tool_index_by_block: dict[int, int] = {}
     next_tool_index = 0
+    text_sent = 0
+    reasoning_text: list[str] = []
     try:
         async for event in _sse_payloads(upstream):
             etype = event.get("type")
@@ -1719,6 +1721,7 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
             elif etype == "content_block_delta":
                 delta = event.get("delta") or {}
                 if delta.get("type") == "text_delta" and delta.get("text"):
+                    text_sent += len(delta["text"])
                     await _oai_write(resp, _oai_chunk(
                         chunk_id, model, created,
                         {"content": delta["text"]}))
@@ -1727,6 +1730,7 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
                     # Reasoning models emit thinking first; keep it visible to
                     # clients that render reasoning_content, and do not let it
                     # starve the answer content.
+                    reasoning_text.append(delta["thinking"])
                     await _oai_write(resp, _oai_chunk(
                         chunk_id, model, created,
                         {"reasoning_content": delta["thinking"]}))
@@ -1748,6 +1752,14 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
                 usage = event.get("usage") or usage
             elif etype == "message_stop":
                 break
+        # A reasoning model can spend a small max_tokens entirely on thinking.
+        # A phone client that cannot render reasoning_content would show a
+        # blank stream, so replay the reasoning as the answer in that case
+        # (matching what the non-streaming path already does).
+        if not text_sent and not next_tool_index and reasoning_text:
+            await _oai_write(resp, _oai_chunk(
+                chunk_id, model, created,
+                {"content": "".join(reasoning_text)}))
         await _oai_write(resp, _oai_chunk(chunk_id, model, created, {},
                                           finish or "stop"))
         if include_usage and usage:
@@ -2159,6 +2171,7 @@ min-height:20px}
         var s = b.stats || {};
         var up = b.upstream_ok === false ? '<span class="bad">上游不可达</span>'
           : (b.upstream_ok === true ? '<span class="ok">上游正常</span>' : '上游未探测');
+        var prefixes = Object.keys(b.relay_prefixes || {});
         statsEl.innerHTML =
           '<div class="grid"><div>网关 ' + up + '</div>' +
           '<div>模型 ' + esc(b.models || 0) + ' 个</div>' +
@@ -2166,6 +2179,10 @@ min-height:20px}
           '<div>成功 ' + esc(s.ok || 0) + ' / 失败 ' + esc(s.failed || 0) + '</div>' +
           '<div>进行中 ' + esc(s.active || 0) + '</div>' +
           '<div>已运行 ' + Math.floor((s.uptime || 0) / 60) + ' 分钟</div></div>' +
+          (prefixes.length
+            ? '<div class="bad" style="margin-top:6px">中继失败前缀 ' +
+              prefixes.length + ' 个（对端 VPN/服务可能未连，这些路由暂不尝试）</div>'
+            : '') +
           (b.last_error ? '<div class="bad" style="margin-top:6px">最近错误：' +
             esc(b.last_error) + '</div>' : '');
       })

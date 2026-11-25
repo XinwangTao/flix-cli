@@ -807,6 +807,63 @@ class ModelCatalogTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_reasoning_only_stream_still_yields_content(self):
+        """A model that spends max_tokens on thinking must not give an OpenAI
+        client a blank stream (the non-stream path already falls back)."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                async def models(request):
+                    return web.json_response(CATALOG)
+
+                async def messages(request):
+                    resp = web.StreamResponse(headers={"Content-Type":
+                                                       "text/event-stream"})
+                    await resp.prepare(request)
+                    events = [
+                        {"type": "message_start",
+                         "message": {"id": "m", "model": "glm-5.3",
+                                     "usage": {"input_tokens": 3,
+                                               "output_tokens": 0}}},
+                        {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "thinking_delta",
+                                   "thinking": "only thinking here"}},
+                        {"type": "message_delta",
+                         "delta": {"stop_reason": "max_tokens"},
+                         "usage": {"input_tokens": 3, "output_tokens": 9}},
+                        {"type": "message_stop"},
+                    ]
+                    for event in events:
+                        await resp.write(b"event: " + event["type"].encode() +
+                                         b"\ndata: " +
+                                         json.dumps(event).encode() + b"\n\n")
+                    await resp.write_eof()
+                    return resp
+
+                app = web.Application()
+                app.router.add_get("/v1/models", models)
+                app.router.add_post("/v1/messages", messages)
+                upstream = TestServer(app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3", "stream": True,
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        text = await resp.text()
+                        self.assertIn('"content": "only thinking here"', text)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
     def test_unknown_model_passes_through_when_catalog_is_unavailable(self):
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
