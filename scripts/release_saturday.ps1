@@ -48,8 +48,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Always operate on the repo this script lives in, not on wherever the caller is.
+# Worth printing: someone may run it from the primary worktree (which is on main)
+# and assume that is what gets released.
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
+Write-Host "repo: $repo" -ForegroundColor DarkGray
+Write-Host "  (this script always acts on the worktree it lives in)" -ForegroundColor DarkGray
 
 function Step($msg) { Write-Host "`n== $msg" -ForegroundColor Cyan }
 function Ok($msg) { Write-Host "   OK   $msg" -ForegroundColor Green }
