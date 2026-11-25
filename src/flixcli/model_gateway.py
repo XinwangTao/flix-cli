@@ -1438,9 +1438,19 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
             stats["failed"] += 1
             stats["last_error"] = (f"all routes for {entry['model']} known "
                                    "unreachable")
-            return fail(503, "overloaded_error",
-                        f"没有可用路由：{entry['model']} 的候选路由近期都失败过，"
-                        "等中继恢复后自动重试（10 分钟窗口）")
+            # 区分两种原因，否则用户只会「等 10 分钟」，而实际是整条中继不通：
+            #   a) 候选路由全挂在不可用的中继前缀上 -> 该换模型
+            #   b) 路由本身刚失败过 -> 稍后自动重试
+            candidates = (resolve_candidates(entry["model"], catalog)
+                          or [entry["model"]])
+            if candidates and all(_relay_prefix(t) for t in candidates):
+                hint = (f"{entry['model']} 只在对端中继上，而那条中继当前不通。"
+                        "换一个本机直连的模型（GET /v1/models 看现在能用的），"
+                        "或等对端网关恢复")
+            else:
+                hint = (f"{entry['model']} 的候选路由近期都失败过，会自动重试；"
+                        "也可以换一个模型试")
+            return fail(503, "overloaded_error", f"没有可用路由：{hint}")
         timeout_s = float(cfg.get("upstream_timeout_s")
                           or DEFAULT_UPSTREAM_TIMEOUT_S)
         if degraded:
