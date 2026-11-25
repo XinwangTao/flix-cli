@@ -411,6 +411,53 @@ def check_page_consistency(health: dict | None, served: list[str]) -> None:
            else f"状态卡与下拉都是 {expected} 个")
 
 
+def check_headers(model: str) -> None:
+    """响应头：JSON 必须带 charset，流式必须是 text/event-stream。
+
+    这两条都曾经真出过问题：早期 JSON 不带 charset，PowerShell 客户端里中文乱码；
+    流式的 content-type 若不对，客户端会把它当成一次性响应而不实时显示。
+    """
+    problems: list[str] = []
+    cases = [
+        ("/v1/messages", "anthropic", False),
+        ("/v1/messages", "anthropic", True),
+        ("/v1/chat/completions", "openai", False),
+        ("/v1/chat/completions", "openai", True),
+    ]
+    for path, proto, stream in cases:
+        body = {"model": model, "max_tokens": 24,
+                "messages": [{"role": "user", "content": "hi"}]}
+        if stream:
+            body["stream"] = True
+        headers = ({**openai_headers()} if proto == "openai"
+                   else {**anthropic_headers()})
+        try:
+            data = json.dumps(body).encode()
+            request = urllib.request.Request(
+                BASE + path, data=data,
+                headers={**headers, "content-type": "application/json"})
+            with urllib.request.urlopen(request, timeout=120) as resp:
+                ctype = resp.headers.get("content-type", "")
+                label = f"{path} {'流式' if stream else '非流式'}"
+                if stream:
+                    if "event-stream" not in ctype.lower():
+                        problems.append(f"{label}: content-type={ctype}")
+                elif "json" in ctype.lower() and "charset" not in ctype.lower():
+                    problems.append(f"{label}: 缺 charset（{ctype}）")
+                if stream:
+                    for chunk in resp:
+                        if len(chunk):
+                            break
+                else:
+                    resp.read()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{path} {proto}: {type(exc).__name__}")
+    record("响应头", not problems,
+           "；".join(problems) if problems
+           else "JSON 带 charset、流式为 event-stream")
+
+
+
 def check_concurrency(model: str, clients: int = 3) -> None:
     import threading
     outcomes: list[bool] = []
@@ -539,6 +586,7 @@ def main() -> int:
     check_unknown_model()
     check_page()
     check_page_consistency(health, ids)
+    check_headers(model)
     check_concurrency(model)
     check_abort_cleanup()
 
