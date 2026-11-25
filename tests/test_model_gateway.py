@@ -2155,6 +2155,62 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class SelfTestPageTests(unittest.TestCase):
+    """自检页是用户第一眼看到的东西：它只该列出当前真能用的模型。
+
+    实测发现页面里有一个从未被 JS 读取的 `var MODELS`，塞进了完整目录
+    （含已死中继），与 <option> 列表口径不一致，还白占 2.5 KB。
+    """
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_page_lists_only_the_visible_models(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            upstream = TestServer(_catalog_app([]))
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0, enabled=True)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        model_gateway._route_mark(
+                            "ccs-claude-openai--glm-5.3", False, 100)
+                        page = await (await client.get(
+                            "/", params={"token": cfg["token"]})).text()
+                        # 精确匹配 option value：glm-5.3 是 glm-5.3-flash 的前缀，
+                        # 用子串断言会误判（实测踩过）。
+                        self.assertNotIn('value="ccs-claude-openai--glm-5.3"', page,
+                                         "死路由出现在自检页里")
+                        self.assertIn("ccs-claude-openai--kimi-k2.7-code", page)
+                        self.assertNotIn("{{MODELS_JSON}}", page,
+                                         "模板占位符没被替换")
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+    def test_page_still_declares_models_json_hook(self):
+        """模板里保留 MODELS_JSON 占位替换，但脚本不应再声明未使用的 MODELS。"""
+        self.assertNotIn("var MODELS = ", model_gateway.PAGE)
+
+
 class CatalogCacheTests(unittest.TestCase):
     """缓存必须存上游原始目录：过滤后的结果写回缓存会让缓存越用越小，
     被隐藏的中继模型就永远回不来了（实测 39 -> 11 后再也不恢复）。"""

@@ -2395,7 +2395,6 @@ min-height:20px}
 (function () {
   var BASE = {{BASE_JSON}};
   var TOKEN = {{TOKEN_JSON}};
-  var MODELS = {{MODELS_JSON}};
   var out = document.getElementById('result');
   var statsEl = document.getElementById('stats');
 
@@ -2710,8 +2709,7 @@ async def _index(request: web.Request) -> web.Response:
     page = (PAGE
             .replace("{{BASE_JSON}}", json.dumps(base))
             .replace("{{TOKEN_JSON}}", json.dumps(cfg["token"]))
-            .replace("{{MODELS_JSON}}", json.dumps(catalog.get("ids") or [],
-                                                   ensure_ascii=False))
+            .replace("{{MODELS_JSON}}", "[]")  # 模板已不使用 MODELS
             .replace("{{MODEL_OPTIONS}}", _model_options(catalog))
             .replace("{{OTHER_URLS}}", html.escape(other_text))
             .replace("{{BASE}}", html.escape(base))
