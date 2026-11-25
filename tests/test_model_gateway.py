@@ -2073,6 +2073,77 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class WarmRelayProbeTests(unittest.TestCase):
+    """启动时把每个中继前缀各探一次，让模型列表立刻收敛到可用集合。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_each_prefix_is_probed_once_at_startup(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            seen: list[str] = []
+
+            async def models(request):
+                return web.json_response({"data": [
+                    {"id": "ccs-claude-p1--ccs-claude-x--glm-5.3"},
+                    {"id": "ccs-claude-p1--ccs-claude-x--kimi"},
+                    {"id": "ccs-claude-p2--ccs-claude-x--glm-5.3"},
+                    {"id": "ccs-claude-openai--glm-5.3"},
+                ]})
+
+            async def messages(request):
+                body = json.loads(await request.read() or b"{}")
+                seen.append(body.get("model", ""))
+                return web.json_response({"type": "error"}, status=503)
+
+            app = web.Application()
+            app.router.add_get("/v1/models", models)
+            app.router.add_post("/v1/messages", messages)
+            upstream = TestServer(app)
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0, enabled=True)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        for _ in range(200):
+                            if len(seen) >= 2:
+                                break
+                            await asyncio.sleep(0.02)
+                        # 两个前缀各一次，直连不探
+                        self.assertEqual(len(seen), 2, seen)
+                        prefixes = {model_gateway._relay_prefix(m)
+                                    for m in seen}
+                        self.assertEqual(prefixes, {"ccs-claude-p1--",
+                                                    "ccs-claude-p2--"})
+                        # 探测判死后，列表应当把两组中继都隐藏掉
+                        body = await (await client.get(
+                            "/v1/models",
+                            headers={"x-api-key": cfg["token"]})).json()
+                        ids = [row["id"] for row in body["data"]]
+                        self.assertEqual(ids, ["ccs-claude-openai--glm-5.3"])
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+
 class RoutePoisoningTests(unittest.TestCase):
     """整机压测后出现过「所有请求 503 没有可用路由」：上游偶发 5xx 把本来好好的
     直连路由标成死亡，熔断窗口 10 分钟内所有人都用不了。"""
@@ -2086,8 +2157,10 @@ class RoutePoisoningTests(unittest.TestCase):
         model_gateway._route_mark(relay, False, 1000)
         self.assertTrue(model_gateway._route_dead_recently(relay))
         # 退避窗口过去后必须再给一次机会，否则一次抖动就锁死 10 分钟
-        model_gateway._ROUTE_HEALTH[relay]["at"] = (
-            time.monotonic() - model_gateway.ROUTE_RETRY_S - 5)
+        stale = time.monotonic() - model_gateway.ROUTE_RETRY_S - 5
+        model_gateway._ROUTE_HEALTH[relay]["at"] = stale
+        for prefix in list(model_gateway._RELAY_PREFIX_HEALTH):
+            model_gateway._RELAY_PREFIX_HEALTH[prefix] = stale
         self.assertFalse(model_gateway._route_dead_recently(relay))
         # 但「路由健康」展示仍保留 10 分钟的记录，便于诊断
         self.assertFalse(model_gateway._route_state(relay))

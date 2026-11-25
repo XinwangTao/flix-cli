@@ -336,6 +336,34 @@ def resolve_model(model: str, catalog: dict) -> str:
     return candidates[0] if candidates else str(model or "").strip()
 
 
+async def _warm_relay_prefixes(app: web.Application, catalog: dict,
+                              per_prefix_timeout: float = 8.0) -> None:
+    """每个中继前缀各探一个代表模型，结果进路由健康缓存。
+
+    并发发、失败不抛：启动阶段只做「摸底」，让 /v1/models 立刻收敛到可用集合。
+    """
+    representatives: list[str] = []
+    seen_prefixes: set[str] = set()
+    for model_id in catalog.get("ids") or []:
+        prefix = _relay_prefix(model_id)
+        if not prefix or prefix in seen_prefixes:
+            continue
+        seen_prefixes.add(prefix)
+        representatives.append(model_id)
+    if not representatives:
+        return
+    try:
+        await asyncio.gather(*(
+            _probe_route(app[CFG], app[SESSION], model_id,
+                         timeout=per_prefix_timeout)
+            for model_id in representatives),
+            return_exceptions=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - 摸底失败不影响启动
+        pass
+
+
 async def _warm_catalog(app: web.Application) -> None:
     """Fill the catalog cache once at startup; failures are harmless.
 
@@ -350,6 +378,10 @@ async def _warm_catalog(app: web.Application) -> None:
     except Exception:  # noqa: BLE001 - warm-up is best effort
         return
     stats = app.get(STATS)
+    if catalog and catalog.get("ids"):
+        # 顺带把每个中继前缀验一遍：不验的话，列表里每个前缀都要等用户真的
+        # 点一次才被判定为死路，手机选择器会长期显示一堆用不了的模型。
+        await _warm_relay_prefixes(app, catalog)
     if isinstance(stats, dict):
         if catalog and catalog.get("ids"):
             stats["upstream_ok"] = True
@@ -414,20 +446,23 @@ def _route_mark(model_id: str, ok: bool, ms: int = 0) -> None:
 
 
 def _route_dead_recently(model_id: str) -> bool:
-    """刚刚失败过、还在退避窗口内（这种才值得跳过）。"""
+    """刚刚失败过、还在退避窗口内（这种才值得跳过）。
+
+    两种来源都要看：这条路由自己的失败记录，以及它所属中继前缀的失败记录
+    （同前缀的兄弟模型没有自己的记录，但前缀死了它们一样不可用）。
+    """
+    now = time.monotonic()
     body = _ROUTE_HEALTH.get(model_id)
-    if not body or body.get("ok"):
-        return False
-    age = time.monotonic() - float(body.get("at") or 0)
-    if age > ROUTE_HEALTH_TTL:
-        return False
-    if age > ROUTE_RETRY_S:
-        return False          # 退避已过，给一次机会
+    if body and not body.get("ok"):
+        age = now - float(body.get("at") or 0)
+        if age <= ROUTE_RETRY_S:
+            return True
+        # 自己的退避已过；但若前缀刚死，仍然跳过
     prefix = _relay_prefix(model_id)
     if prefix and _relay_prefix_state(prefix) is False:
-        failed_at = _RELAY_PREFIX_HEALTH.get(prefix) or 0.0
-        return (time.monotonic() - failed_at) <= ROUTE_RETRY_S
-    return True
+        failed_at = float(_RELAY_PREFIX_HEALTH.get(prefix) or 0.0)
+        return (now - failed_at) <= ROUTE_RETRY_S
+    return False
 
 
 def _route_state(model_id: str) -> bool | None:
