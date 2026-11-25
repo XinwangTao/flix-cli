@@ -2758,7 +2758,9 @@ class UpstreamGateTests(unittest.TestCase):
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
                 async def never(request):
-                    await asyncio.sleep(5)
+                    # 必须远长于 queue_wait_s(5)：原来也 sleep 5，两者同时到期会
+                    # 变成竞态（3.12 上稳定失败，3.11 上侥幸过）。
+                    await asyncio.sleep(30)
                     return web.json_response(ANTHROPIC_REPLY)
 
                 app = web.Application()
@@ -2795,7 +2797,12 @@ class UpstreamGateTests(unittest.TestCase):
                         self.assertEqual(second.status, 429)
                         self.assertEqual(second.headers.get("retry-after"), "5")
                         first.cancel()
-                        with contextlib.suppress(Exception):
+                        # CancelledError 继承 BaseException，suppress(Exception) 抓不住。
+                        # 上游 sleep 5 时 first 先完成、取消是空操作，看不出问题；
+                        # 一旦上游 sleep 变长它还在跑，这里就会把 CancelledError
+                        # 冲出测试（3.12 上更早暴露）。
+                        with contextlib.suppress(Exception,
+                                                 asyncio.CancelledError):
                             await first
                     finally:
                         await client.close()
