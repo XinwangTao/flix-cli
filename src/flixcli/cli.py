@@ -1603,9 +1603,16 @@ def _models_doctor(store, args) -> int:
 
     # 4. 网关健康
     live = probe(port, cfg["token"], timeout=3.0)
-    add("网关健康", bool(live.get("listening")),
-        f"listening={live.get('listening')} models={live.get('models', 0)}",
-        "端口在但不响应 = 进程卡死，杀掉后由看门狗拉起")
+    if live.get("unauthorized"):
+        add("网关健康", False,
+            "端口上的网关不认这个令牌（它只回了最小 /health）",
+            "有两种可能：① 令牌被轮换过（「重置令牌」或 prefs 重建）；"
+            "② 这个端口上跑的是**另一个安装**（不同用户/不同 APPDATA）。"
+            "用桌面端「复制手机配置」拿到当前令牌，或先停掉那个网关再重试")
+    else:
+        add("网关健康", bool(live.get("listening")),
+            f"listening={live.get('listening')} models={live.get('models', 0)}",
+            "端口在但不响应 = 进程卡死，杀掉后由看门狗拉起")
     stats = live.get("stats") or {}
     if stats:
         add("请求统计", True,
@@ -1658,8 +1665,11 @@ def _models_doctor(store, args) -> int:
                 f"{model} -> {data.get('model')} "
                 f"{(time.monotonic() - started):.1f}s {text.strip()[:20]!r}")
         except Exception as exc:  # noqa: BLE001
-            add("真实补全", False, f"{model}: {type(exc).__name__}: {exc}",
-                "看 /health 的 last_error，以及 flix models status")
+            hint = ("看 /health 的 last_error，以及 flix models status")
+            if live.get("unauthorized"):
+                hint = ("401 是因为端口上的网关不认当前令牌——"
+                        "见上面「网关健康」那一条")
+            add("真实补全", False, f"{model}: {type(exc).__name__}: {exc}", hint)
     else:
         add("真实补全", None, "跳过（网关未运行或没有可用模型）")
 

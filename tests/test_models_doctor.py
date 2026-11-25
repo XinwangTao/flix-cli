@@ -15,6 +15,7 @@ from unittest import mock
 
 from flixcli import cli
 from flixcli.config import Store
+from flixcli import model_gateway
 from flixcli.model_gateway import save_config
 
 # 一个确定没人监听的端口：doctor 的「端口未监听」路径应可确定复现，
@@ -75,6 +76,62 @@ class ModelsDoctorTests(unittest.TestCase):
                       if row["name"] == "共享开关")
         self.assertFalse(switch["ok"])
         self.assertIn("hint", switch)
+
+
+class TokenMismatchTests(unittest.TestCase):
+    """端口上有网关、但令牌对不上时，doctor 必须说清楚，而不是报「活的但 0 个模型」。
+
+    实测：全新安装（或令牌被轮换后）跑 doctor，未授权的 /health 只回 {"ok": true}，
+    旧逻辑读成 models=0，看着像「网关活着但没模型」；补全那两项报 401，hint 还指向
+    「看 last_error」——真正的原因是令牌不匹配，用户根本猜不到。
+    """
+
+    def test_probe_flags_unauthorized(self):
+        """probe() 在只拿到最小 /health 时给出 unauthorized 标记。"""
+        from unittest import mock
+
+        import urllib.request
+
+        class FakeResponse:
+            def __init__(self, body):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            return FakeResponse(b'{"ok": true}')
+
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            live = model_gateway.probe(18993, "rd-token", timeout=1.0)
+        self.assertTrue(live.get("listening"))
+        self.assertTrue(live.get("unauthorized"),
+                        "最小 /health 必须被识别成令牌不通")
+
+    def test_probe_authorized_is_not_flagged(self):
+        from unittest import mock
+
+        import urllib.request
+
+        class FakeResponse:
+            def read(self):
+                return b'{"ok": true, "models": 11, "stats": {}}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.object(urllib.request, "urlopen", lambda req, timeout=None: FakeResponse()):
+            live = model_gateway.probe(18993, "rd-token", timeout=1.0)
+        self.assertFalse(live.get("unauthorized"))
 
 
 class DoctorPrefsIntegrityTests(unittest.TestCase):

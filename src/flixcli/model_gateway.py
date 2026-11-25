@@ -2861,7 +2861,12 @@ def probe(port: int, token: str = "", timeout: float = 3.0) -> dict:
         req.add_header("x-api-key", token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return {"listening": True, **json.loads(resp.read().decode())}
+            payload = json.loads(resp.read().decode())
+            # 未授权的 /health 只回 {"ok": true}，没有 models/stats 等字段。
+            # 不区分的话，上层会把它读成「网关活着但 0 个模型」，看着像故障。
+            if token and "models" not in payload and "stats" not in payload:
+                return {"listening": True, "unauthorized": True, **payload}
+            return {"listening": True, **payload}
     except urllib.error.URLError as exc:
         return {"listening": False, "detail": str(exc.reason)}
     except (OSError, ValueError) as exc:
