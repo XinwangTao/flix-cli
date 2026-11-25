@@ -8,6 +8,11 @@
     python tests/acceptance_lan_models.py <host>     # 指定地址，如 192.168.237.7
 
 退出码：0 全过；1 有失败项。
+
+注意：本套件**会故意制造失败请求**（401 无令牌/错令牌、400 未知模型、
+中途断开）。跑完之后 `/health` 的 `failed` / `rejected` 会因为这些用例而上涨，
+`flix models doctor --watch` 也可能把这段时间的增量报成「新增失败」——
+那是测试自己造成的，不是线上问题。
 """
 from __future__ import annotations
 
