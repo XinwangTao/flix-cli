@@ -171,9 +171,38 @@ if ($historyHits.Count -gt 0) {
     Ok "branch history looks clean too"
 }
 
+# ---------------------------------------------------------------- where is main
+# git refuses `checkout main` when another worktree already has it. This repo does:
+# the primary worktree stays on main while this script runs from a feature
+# worktree. So merge *there* instead of checking out here.
+$mainWorktree = ""
+$wtPath = ""
+foreach ($line in (& git worktree list --porcelain 2>&1)) {
+    if ($line -like "worktree *") { $wtPath = $line.Substring(9).Trim() }
+    elseif ($line -like "branch refs/heads/main") { $mainWorktree = $wtPath }
+}
+$here = (Get-Location).Path
+$normHere = $here -replace "\\", "/"
+$useOther = $false
+if ($mainWorktree) {
+    $normMain = $mainWorktree -replace "\\", "/"
+    if ($normMain -ne $normHere) {
+        $dirty = (git -C $mainWorktree status --porcelain | Measure-Object -Line).Lines
+        if ($dirty -gt 0) { Die "main worktree $mainWorktree is not clean ($dirty files)" }
+        $useOther = $true
+        Ok "main lives in another worktree: $mainWorktree (clean)"
+    }
+} else {
+    Ok "no worktree holds main yet"
+}
+
 # ---------------------------------------------------------------- plan
 Step "4/6 plan"
-Write-Host "   1) git checkout main"
+if ($useOther) {
+    Write-Host "   1) (merge inside $mainWorktree)"
+} else {
+    Write-Host "   1) git checkout main"
+}
 Write-Host "   2) git merge --squash $branch"
 Write-Host "   3) git commit -m <message from scripts/release_message.txt>"
 Write-Host "   4) git tag -a $Version -m 'RelayDesk $Version'"
@@ -189,9 +218,15 @@ if (-not $Execute) {
 
 # ---------------------------------------------------------------- execute
 Step "5/6 merge + tag"
-Invoke-Git checkout main | Out-Null
-Ok "on main"
-Invoke-Git merge --squash $branch | Out-Null
+$target = $here
+if ($useOther) {
+    $target = $mainWorktree
+    Ok "merging inside $target (main is checked out there)"
+} else {
+    Invoke-Git checkout main | Out-Null
+    Ok "on main"
+}
+Invoke-Git -C $target merge --squash $branch | Out-Null
 Ok "squash-merged $branch"
 $msgFile = Join-Path $PSScriptRoot "release_message.txt"
     if (Test-Path $msgFile) {
@@ -201,9 +236,9 @@ $msgFile = Join-Path $PSScriptRoot "release_message.txt"
     }
     $msgTmp = Join-Path $env:TEMP "relaydesk-commit-msg.txt"
     [IO.File]::WriteAllText($msgTmp, $msg, (New-Object System.Text.UTF8Encoding($false)))
-    Invoke-Git commit -F $msgTmp | Out-Null
+    Invoke-Git -C $target commit -F $msgTmp | Out-Null
 Ok "committed"
-$merged = (git log --oneline -1)
+$merged = (git -C $target log --oneline -1)
 Write-Host "   $merged"
 Invoke-Git tag -a $Version -m "RelayDesk $Version" | Out-Null
 Ok "tagged $Version"
