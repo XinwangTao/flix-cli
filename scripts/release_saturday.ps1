@@ -58,11 +58,15 @@ function Die($msg) { Write-Host "   FAIL $msg" -ForegroundColor Red; exit 1 }
 function Dry($msg) { Write-Host "   DRY  $msg" -ForegroundColor DarkGray }
 
 function Invoke-Git {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args)
-    $out = & git @Args 2>&1
+    # NOTE: this wrapper cannot take short flags like -a / -m: PowerShell tries to
+    # bind them as parameters of this function before they reach git ("A positional
+    # parameter cannot be found that accepts argument 'tag'"). Long options like
+    # --squash are fine. For anything with a short flag, call git directly.
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$GitArgs)
+    $out = & git @GitArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Host ($out | Out-String) -ForegroundColor Red
-        Die ("git " + ($Args -join " ") + " failed")
+        Die ("git " + ($GitArgs -join " ") + " failed")
     }
     return $out
 }
@@ -226,7 +230,11 @@ if ($useOther) {
     Invoke-Git checkout main | Out-Null
     Ok "on main"
 }
-Invoke-Git -C $target merge --squash $branch | Out-Null
+$mergeOut = & git -C $target merge --squash $branch 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ($mergeOut | Out-String) -ForegroundColor Red
+    Die "squash merge failed"
+}
 Ok "squash-merged $branch"
 $msgFile = Join-Path $PSScriptRoot "release_message.txt"
     if (Test-Path $msgFile) {
@@ -236,11 +244,19 @@ $msgFile = Join-Path $PSScriptRoot "release_message.txt"
     }
     $msgTmp = Join-Path $env:TEMP "relaydesk-commit-msg.txt"
     [IO.File]::WriteAllText($msgTmp, $msg, (New-Object System.Text.UTF8Encoding($false)))
-    Invoke-Git -C $target commit -F $msgTmp | Out-Null
+    $commitOut = & git -C $target commit -F $msgTmp 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ($commitOut | Out-String) -ForegroundColor Red
+        Die "commit failed"
+    }
 Ok "committed"
 $merged = (git -C $target log --oneline -1)
 Write-Host "   $merged"
-Invoke-Git tag -a $Version -m "RelayDesk $Version" | Out-Null
+$tagOut = & git tag -a $Version -m "RelayDesk $Version" 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ($tagOut | Out-String) -ForegroundColor Red
+    Die "tag failed"
+}
 Ok "tagged $Version"
 
 # Verify the merged tree really carries no token before pushing.
