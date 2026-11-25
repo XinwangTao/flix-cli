@@ -1197,6 +1197,8 @@ def cmd_models(args) -> int:
             changes["upstream"] = args.upstream
         if getattr(args, "allow_remote_upstream", False):
             changes["allow_remote_upstream"] = True
+        if getattr(args, "upstream_token", None):
+            changes["upstream_token"] = args.upstream_token
         if getattr(args, "max_concurrent", None) is not None:
             changes["max_concurrent"] = args.max_concurrent
         try:
@@ -1630,7 +1632,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reset", action="store_true",
                    help="token: mint a new token")
     p.add_argument("--allow-remote-upstream", action="store_true",
-                   help="allow an upstream outside 127.0.0.1 (default: loopback only)")
+                   help="allow an upstream outside 127.0.0.1 (default: loopback "
+                        "only); needed for LAN cascading")
+    p.add_argument("--upstream-token", default=None, metavar="TOKEN",
+                   help="token to present to the upstream when it is itself a "
+                        "RelayDesk gateway (LAN cascade); your own client token "
+                        "is never forwarded")
     p.add_argument("--max-concurrent", type=int, default=None,
                    help="in-flight cap before answering 429; 0 = no cap (default)")
 

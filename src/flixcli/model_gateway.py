@@ -123,6 +123,10 @@ CONFIG_TEMPLATE = {
     # Off by default: a reachable gateway that can be pointed anywhere is an
     # SSRF pivot for anyone holding the token.
     "allow_remote_upstream": False,
+    # Token to present to the upstream when it is itself a RelayDesk gateway
+    # (LAN cascading: a machine without VPN points its own gateway at a peer
+    # that has one). Our client-facing token is never forwarded.
+    "upstream_token": "",
     # Whole-call budget for a non-streaming request; a stream is bounded per
     # read instead (a long answer must be allowed to finish).
     "upstream_timeout_s": DEFAULT_UPSTREAM_TIMEOUT_S,
@@ -233,7 +237,8 @@ def catalog_sync(cfg: dict, timeout: float = 4.0) -> dict:
     req = urllib.request.Request(
         upstream + "/v1/models",
         headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
-                 "x-api-key": "relaydesk"})
+                 "x-api-key": (cfg.get("upstream_token")
+                                or "relaydesk")})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
@@ -257,7 +262,8 @@ async def catalog_async(cfg: dict, session: aiohttp.ClientSession,
         async with session.get(
                 upstream + "/v1/models",
                 headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
-                         "x-api-key": "relaydesk"},
+                         "x-api-key": (cfg.get("upstream_token")
+                                        or "relaydesk")},
                 timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
             payload = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
@@ -485,7 +491,8 @@ async def _probe_route(cfg: dict, session: aiohttp.ClientSession,
                 json={"model": model_id, "max_tokens": 1,
                       "messages": [{"role": "user", "content": "ping"}]},
                 headers={"anthropic-version": DEFAULT_ANTHROPIC_VERSION,
-                         "x-api-key": "relaydesk"},
+                         "x-api-key": (cfg.get("upstream_token")
+                                        or "relaydesk")},
                 timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
             await resp.read()
             ok = resp.status < 400
@@ -596,6 +603,7 @@ def _merged(raw: dict | None) -> dict:
     cfg["upstream_timeout_s"] = min(UPSTREAM_TIMEOUT_MAX,
                                     max(UPSTREAM_TIMEOUT_MIN, timeout_s))
     cfg["allow_remote_upstream"] = bool(cfg["allow_remote_upstream"])
+    cfg["upstream_token"] = str(cfg.get("upstream_token") or "").strip()
     return cfg
 
 
@@ -1115,6 +1123,10 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         # cc-switch picks the protocol by this header: without it /v1/models
         # answers the Codex catalog and the phone picker reads nothing.
         headers.setdefault("anthropic-version", DEFAULT_ANTHROPIC_VERSION)
+        if cfg.get("upstream_token"):
+            # Cascading: the upstream is another RelayDesk gateway and wants
+            # *its* token. The client's token is ours and must not leak there.
+            headers["x-api-key"] = cfg["upstream_token"]
         url = _target_url(cfg, request)
         stats["requests"] += 1
         stats["last"] = int(time.time())
@@ -1900,6 +1912,8 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                    "anthropic-version": DEFAULT_ANTHROPIC_VERSION}
         if request.headers.get("anthropic-beta"):
             headers["anthropic-beta"] = request.headers["anthropic-beta"]
+        if cfg.get("upstream_token"):
+            headers["x-api-key"] = cfg["upstream_token"]
         stats["requests"] += 1
         stats["last"] = int(time.time())
         catalog = await catalog_async(cfg, request.app[SESSION])

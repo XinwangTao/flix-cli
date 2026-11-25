@@ -1898,6 +1898,96 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class CascadeUpstreamTests(unittest.TestCase):
+    """A gateway whose upstream is *another* RelayDesk gateway (LAN cascade).
+
+    .200 has no VPN; it points its own gateway at .7, which does. Without
+    forwarding the upstream token the second hop answers 401, so this is the
+    feature that makes the免VPN topology work.
+    """
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str, **extra) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0, **extra)
+        finally:
+            store.close()
+
+    def test_upstream_token_defaults_to_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(tmp, "http://127.0.0.1:15721")
+            self.assertEqual(cfg["upstream_token"], "")
+
+    def test_upstream_token_is_sent_and_client_token_is_not_leaked(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"),
+                                    upstream_token="peer-secret")
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/messages",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        call = [row for row in seen
+                                if row["kind"] == "messages"][-1]
+                        self.assertEqual(call["headers"].get("x-api-key"),
+                                         "peer-secret")
+                        self.assertNotEqual(call["headers"].get("x-api-key"),
+                                            cfg["token"])
+                        # The catalog fetch must be authenticated too.
+                        models = [row for row in seen
+                                  if row["kind"] == "models"]
+                        self.assertEqual(models[-1]["headers"].get("x-api-key"),
+                                         "peer-secret")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_openai_path_also_forwards_upstream_token(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"),
+                                    upstream_token="peer-secret")
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        sent = seen[-1]
+                        self.assertEqual(sent["headers"].get("x-api-key"),
+                                         "peer-secret")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class ContentTypeTests(unittest.TestCase):
     """JSON must declare UTF-8: cc-switch omits it, and legacy clients then
     decode Chinese answers as Latin-1 (mojibake)."""
