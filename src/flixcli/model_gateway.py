@@ -933,7 +933,7 @@ def share_info(store) -> dict | None:
 # Authorization 里漏了 Bearer 前缀、或用 Azure 风格的 api-key 头。
 AUTH_HINT = ("invalid gateway token. Send it either as "
              "x-api-key: <token> or as Authorization: Bearer <token> "
-             "(a bare token without the Bearer prefix, or an pi-key header, "
+             "(a bare token without the Bearer prefix, or an api-key header, "
              "is not accepted). Copy the value from RelayDesk settings or the "
              "self-test page.")
 

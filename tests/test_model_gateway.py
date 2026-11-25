@@ -2812,6 +2812,30 @@ class UpstreamGateTests(unittest.TestCase):
         asyncio.run(run())
 
 
+class AuthHintTests(unittest.TestCase):
+    """401 的说明必须同时给出两种正确的发送方式。
+
+    实测 9 种鉴权头，7 种能过；被拒的两种是「Authorization 里漏了 Bearer 前缀」
+    与「Azure 风格的 api-key 头」。过去只说「invalid gateway token」，用户会去
+    反复检查令牌对不对，而令牌其实没问题。
+    """
+
+    def test_hint_names_both_accepted_headers(self):
+        hint = model_gateway.AUTH_HINT
+        self.assertIn("x-api-key", hint)
+        self.assertIn("Bearer", hint)
+
+    def test_hint_has_no_control_characters(self):
+        hint = model_gateway.AUTH_HINT
+        bad = [ch for ch in hint if ord(ch) < 32]
+        self.assertEqual(bad, [], f"提示里混入了控制字符: {bad!r}")
+
+    def test_hint_mentions_the_two_common_mistakes(self):
+        hint = model_gateway.AUTH_HINT
+        self.assertIn("api-key", hint)
+        self.assertIn("bare token", hint)
+
+
 class CascadeUpstreamTests(unittest.TestCase):
     """A gateway whose upstream is *another* RelayDesk gateway (LAN cascade).
 
