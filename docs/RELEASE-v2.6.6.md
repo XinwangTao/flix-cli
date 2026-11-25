@@ -72,6 +72,9 @@ flix models doctor --watch 600 [--interval 30]   # 持续观测并给漂移结�
    （可能已受理，重试=重复计费）。
 4. **HyperOS 禁止 adb 注入输入事件**：手机 UI 无法自动化点击，改用 `rdProbe` 深链。
 5. **Win11 没有 `wmic`**：查进程用 `Get-CimInstance`。
+6. **设备端口随机器而变**：窗口启动 `serve` 时是 `8891 if 8891 空闲 else 18991`。
+   所以「这台机器在 8891、那台在 18991」是正常的。`flix shell` 现在会自动再试
+   另一个候选端口并提示实际用的那个；`flix shell <ip>`（不写端口）走默认 8891。
 
 ## 升级
 
