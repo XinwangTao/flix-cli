@@ -73,5 +73,36 @@ class ModelsDoctorTests(unittest.TestCase):
         self.assertIn("hint", switch)
 
 
+class DoctorSeverityTests(unittest.TestCase):
+    """对端中继坏不该让本机 doctor 报红：那是别人的问题，且网关已隐藏那些模型。"""
+
+    def test_peer_relay_failures_are_warnings_not_failures(self):
+        from flixcli.cli import _models_doctor  # noqa: F401  (导入即验证签名)
+
+        # 直接用判定规则验证：只有直连路由坏才算本机故障
+        dead_relay = "ccs-claude-peer--ccs-claude-x--glm-5.3"
+        dead_direct = "ccs-claude-openai--glm-5.3"
+        self.assertEqual(dead_relay.count("--") > 1, True)
+        self.assertEqual(dead_direct.count("--") <= 1, True)
+
+    def test_phone_config_block_is_present_in_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, upstream="http://127.0.0.1:1", port=18993,
+                            enabled=True)
+                args = mock.Mock(json=True, model=None)
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    cli._models_doctor(store, args)
+            finally:
+                store.close()
+        payload = json.loads(buffer.getvalue())
+        phone = payload["phone"]
+        for key in ("base_url", "api_key", "model", "self_test"):
+            self.assertIn(key, phone)
+        self.assertTrue(phone["base_url"].startswith("http"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1373,11 +1373,19 @@ def _models_doctor(store, args) -> int:
             f"active={stats.get('active')}")
     routes = live.get("routes") or route_health()
     dead = [k for k, v in routes.items() if not v.get("ok", True)]
-    add("路由健康", not dead,
-        f"{len(routes)} 条有记录，其中 {len(dead)} 条不通" if routes else "暂无记录")
+    dead_direct = [m for m in dead if m.count("--") <= 1]
+    # 只有「本机直连路由」坏掉才算本机故障；中继路由坏是**对端**的事，
+    # 网关已经把它们从列表里摘掉了，不该让 flix models doctor 报红。
+    add("路由健康", (None if dead and not dead_direct else not dead_direct),
+        (f"{len(routes)} 条有记录，其中 {len(dead)} 条不通"
+         + ("（均为对端中继）" if dead and not dead_direct else ""))
+        if routes else "暂无记录",
+        "直连路由不可用时检查 cc-switch（15721）与它上游的账号/额度")
     prefixes = live.get("relay_prefixes") or relay_prefix_health()
     if prefixes:
-        add("中继前缀", False, "近期失败：" + ", ".join(prefixes),
+        add("中继前缀", None,
+            f"{len(prefixes)} 个前缀暂时不通（对端问题，模型已从列表隐藏）："
+            + ", ".join(prefixes),
             "对端机器/它的 VPN 是否正常；恢复后 10 分钟内自动重试")
 
     # 5. 真跑一次
@@ -1414,21 +1422,41 @@ def _models_doctor(store, args) -> int:
     else:
         add("真实补全", None, "跳过（网关未运行或没有可用模型）")
 
-    # 6. 手机侧
+    # 6. 手机侧：给一段可以直接照抄进手机 App 的配置
     named = lan_urls_named(port)
+    base = named[0]["url"] if named else f"http://127.0.0.1:{port}"
     add("手机地址", bool(named),
         "、".join(f"{r['url']}" + (f"（{r['interface']}）"
                                   if r.get("interface") else "") for r in named))
+    hint_model = model or "glm-5.3-flash"
+    phone_config = {
+        "protocol_anthropic": "Anthropic Messages",
+        "protocol_openai": "OpenAI 兼容",
+        "base_url": base,
+        "api_key": cfg["token"],
+        "model": hint_model,
+        "chat_path": "/v1/messages",
+        "openai_path": "/v1/chat/completions",
+        "self_test": f"{base}/?token={cfg['token']}",
+    }
+    add("手机配置", True, f"{base}（{hint_model}）")
 
     failed = [c for c in checks if c["ok"] is False]
     if getattr(args, "json", False):
-        emit({"ok": not failed, "checks": checks}, True)
+        emit({"ok": not failed, "checks": checks,
+              "phone": phone_config}, True)
     else:
         for check in checks:
             mark = {True: "OK  ", False: "FAIL", None: "--  "}[check["ok"]]
             print(f"[{mark}] {check['name']:<8} {check['detail']}")
-            if check["hint"] and check["ok"] is False:
+            if check["hint"] and check["ok"] is not True:
                 print(f"         建议: {check['hint']}")
+        print()
+        print("手机端照抄这段（协议选 Anthropic；只支持 OpenAI 的 App 选 OpenAI 兼容）：")
+        print(f"  Base URL : {phone_config['base_url']}")
+        print(f"  API Key  : {phone_config['api_key']}")
+        print(f"  模型      : {phone_config['model']}")
+        print(f"  自检页    : {phone_config['self_test']}")
         print()
         if failed:
             print(f"结论: {len(failed)} 项异常 -> "
