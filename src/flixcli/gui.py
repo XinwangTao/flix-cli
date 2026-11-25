@@ -2044,14 +2044,24 @@ class MainWindow(QMainWindow):
                               else "上游未探测"))
             if live.get("models"):
                 upstream += f"（{live['models']} 个模型）"
-            dead = [model_id for model_id, row
-                    in (live.get("routes") or {}).items()
-                    if not row.get("ok", True)]
-            if dead:
-                upstream += f"｜不通路由 {len(dead)} 条"
+            # 只把**直连**路由不通当成本机故障来说；中继不通是对端的事，
+            # 而且网关已把那些模型从列表隐藏了。这和 `flix models doctor` 的
+            # 严重度口径一致 —— 面板若照抄「不通路由 N 条」，会让人以为本机坏了。
+            routes = live.get("routes") or {}
+            dead_direct = [model_id for model_id, row in routes.items()
+                           if not row.get("ok", True)
+                           and model_id.count("--") <= 1]
+            dead_relay = [model_id for model_id, row in routes.items()
+                          if not row.get("ok", True)
+                          and model_id.count("--") > 1]
+            if dead_direct:
+                upstream += f"｜直连路由不通 {len(dead_direct)} 条"
             prefixes = live.get("relay_prefixes") or {}
             if prefixes:
-                upstream += f"｜中继失败前缀 {len(prefixes)} 个"
+                upstream += (f"｜对端中继 {len(prefixes)} 个前缀暂不可用"
+                             "（相关模型已隐藏）")
+            elif dead_relay:
+                upstream += f"｜对端中继路由不通 {len(dead_relay)} 条"
             no = "\n请求 "
             self.model_status.setText(
                 self.model_status.text() + no +

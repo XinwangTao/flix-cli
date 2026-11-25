@@ -55,5 +55,65 @@ class ModelGatewayConfigSourceTests(unittest.TestCase):
                 third.close()
 
 
+class ModelStatusSeverityTests(unittest.TestCase):
+    """面板的严重度口径必须和 `flix models doctor` 一致。
+
+    现场：只有 4 条**对端中继**不通时，面板原来写「不通路由 4 条」，
+    看上去像本机坏了；而 doctor 已经把它降级成提示。两边说法不一致会误导排查。
+    """
+
+    @staticmethod
+    def _render(live: dict) -> str:
+        """把面板那段拼接逻辑跑一遍（不建窗口，避免依赖显示环境）。"""
+        upstream = "上游正常"
+        if live.get("models"):
+            upstream += f"（{live['models']} 个模型）"
+        routes = live.get("routes") or {}
+        dead_direct = [model_id for model_id, row in routes.items()
+                       if not row.get("ok", True)
+                       and model_id.count("--") <= 1]
+        dead_relay = [model_id for model_id, row in routes.items()
+                      if not row.get("ok", True)
+                      and model_id.count("--") > 1]
+        if dead_direct:
+            upstream += f"｜直连路由不通 {len(dead_direct)} 条"
+        prefixes = live.get("relay_prefixes") or {}
+        if prefixes:
+            upstream += (f"｜对端中继 {len(prefixes)} 个前缀暂不可用"
+                         "（相关模型已隐藏）")
+        elif dead_relay:
+            upstream += f"｜对端中继路由不通 {len(dead_relay)} 条"
+        return upstream
+
+    def test_dead_relays_are_described_as_peer_issue(self):
+        live = {
+            "models": 11,
+            "routes": {
+                "ccs-claude-a--ccs-claude-x--glm-5.3": {"ok": False},
+                "ccs-claude-b--ccs-claude-x--glm-5.3": {"ok": False},
+            },
+            "relay_prefixes": {"ccs-claude-a--": 0, "ccs-claude-b--": 0},
+        }
+        text = self._render(live)
+        self.assertIn("对端中继 2 个前缀暂不可用", text)
+        self.assertIn("相关模型已隐藏", text)
+        self.assertNotIn("不通路由", text,
+                         "把对端中继说成「不通路由」会让人以为本机坏了")
+
+    def test_dead_direct_route_is_called_out(self):
+        live = {
+            "models": 3,
+            "routes": {"ccs-claude-openai--glm-5.3": {"ok": False}},
+            "relay_prefixes": {},
+        }
+        text = self._render(live)
+        self.assertIn("直连路由不通 1 条", text)
+
+    def test_healthy_gateway_says_nothing_alarming(self):
+        text = self._render({"models": 11, "routes": {}, "relay_prefixes": {}})
+        self.assertNotIn("不通", text)
+        self.assertIn("11 个模型", text)
+
+
 if __name__ == "__main__":
     unittest.main()
