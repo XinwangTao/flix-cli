@@ -1453,13 +1453,14 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                             stats["ok"] += 1
                         if (request.path.rstrip("/") == "/v1/models"
                                 and upstream.status < 400):
-                            payload = _normalize_models_payload(payload)
-                            # Keep the last good catalog: when cc-switch restarts
-                            # the phone picker still has model ids to offer.
+                            # 缓存必须用**上游原始**目录：`_normalize_models_payload`
+                            # 会把已知不通的中继路由过滤掉，若拿过滤后的结果写缓存，
+                            # 缓存会一次次变小，那些模型就再也回不来了（实测 39→11）。
                             with contextlib.suppress(ValueError,
                                                      UnicodeDecodeError):
                                 _store_catalog(cfg["upstream"].rstrip("/"),
                                                _parse_catalog(json.loads(payload)))
+                            payload = _normalize_models_payload(payload)
                         out_headers.pop("content-type", None)
                         entry["status"] = upstream.status
                         # aiohttp rejects a charset inside `content_type`, so the

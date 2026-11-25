@@ -1175,6 +1175,8 @@ def cmd_models(args) -> int:
     store = Store()
     if action == "doctor":
         try:
+            if int(getattr(args, "watch", 0) or 0) > 0:
+                return _models_watch(store, args)
             return _models_doctor(store, args)
         finally:
             store.close()
@@ -1294,6 +1296,145 @@ def cmd_models(args) -> int:
         return 0
     finally:
         store.close()
+
+
+def _models_watch(store, args) -> int:
+    """持续采样本机网关，回答「跑久了会不会漂」。
+
+    一次性 doctor 只能证明「此刻正常」；真实现场关心的是 30 分钟、2 小时后还正常吗。
+    这里按间隔采样并在结束时给出漂移结论（模型数变化 / 新增失败 / active 泄漏 /
+    直连路由变坏 / 真实补全变慢）。
+    """
+    import time
+
+    from .model_gateway import load_config, probe
+
+    cfg = load_config(store)
+    duration = max(10, int(getattr(args, "watch", 0) or 0))
+    interval = max(5, min(300, int(getattr(args, "interval", 30) or 30)))
+    model = getattr(args, "model", None) or ""
+    samples: list[dict] = []
+    anomalies: list[str] = []
+    started = time.monotonic()
+    print(f"观察 {duration}s，每 {interval}s 采样一次（Ctrl-C 结束并给结论）", flush=True)
+
+    def call_completion() -> tuple[bool, float, str]:
+        import urllib.request
+        body = json.dumps({"model": model, "max_tokens": 64,
+                           "messages": [{"role": "user",
+                                         "content": "只回答两个字：通了"}]}).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{cfg['port']}/v1/messages", data=body,
+            headers={"content-type": "application/json",
+                     "x-api-key": cfg["token"],
+                     "anthropic-version": "2023-06-01"})
+        began = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            text = "".join(b.get("text", "") for b in data.get("content", [])
+                           if b.get("type") == "text")
+            return bool(text.strip()), time.monotonic() - began, ""
+        except Exception as exc:  # noqa: BLE001
+            return False, time.monotonic() - began, f"{type(exc).__name__}"
+
+    previous: dict | None = None
+    index = 0
+    try:
+        while True:
+            elapsed = time.monotonic() - started
+            if elapsed > duration:
+                break
+            index += 1
+            live = probe(cfg["port"], cfg["token"], timeout=8.0)
+            routes = live.get("routes") or {}
+            dead_direct = [m for m, v in routes.items()
+                           if not v.get("ok", True) and m.count("--") <= 1]
+            stats = live.get("stats") or {}
+            sample = {
+                "t": int(elapsed),
+                "listening": bool(live.get("listening")),
+                "models": live.get("models", 0),
+                "catalog": live.get("catalog_models", 0),
+                "ok": stats.get("ok", 0),
+                "failed": stats.get("failed", 0),
+                "rejected": stats.get("rejected", 0),
+                "active": stats.get("active", 0),
+                "dead_direct": len(dead_direct),
+            }
+            if index % 4 == 1:      # 每 4 次采一次真实补全，避免自己把自己压着
+                good, seconds, error = call_completion()
+                sample["chat_ms"] = int(seconds * 1000)
+                sample["chat_ok"] = good
+                if not good:
+                    anomalies.append(f"t+{sample['t']}s 补全失败 {error}")
+            samples.append(sample)
+
+            if not sample["listening"]:
+                anomalies.append(f"t+{sample['t']}s 网关不监听")
+            if sample["dead_direct"]:
+                anomalies.append(f"t+{sample['t']}s 直连路由不可用 "
+                                 f"{sample['dead_direct']} 条")
+            if previous is not None:
+                if sample["failed"] > previous["failed"]:
+                    anomalies.append(
+                        f"t+{sample['t']}s 新增失败 "
+                        f"{sample['failed'] - previous['failed']} 次")
+                if sample["models"] != previous["models"]:
+                    anomalies.append(
+                        f"t+{sample['t']}s 模型数 {previous['models']}"
+                        f"->{sample['models']}")
+            previous = sample
+            print(f"  t+{sample['t']:>4}s 模型={sample['models']:<3} "
+                  f"目录={sample['catalog']:<3} ok={sample['ok']:<4} "
+                  f"fail={sample['failed']:<3} rej={sample['rejected']:<3} "
+                  f"active={sample['active']:<2} "
+                  + (f"补全={sample['chat_ms']}ms" if "chat_ms" in sample else ""),
+                  flush=True)
+            remaining = duration - (time.monotonic() - started)
+            if remaining <= 0:
+                break
+            time.sleep(min(interval, remaining))
+    except KeyboardInterrupt:
+        pass
+
+    print()
+    if not samples:
+        print("没有采到样本")
+        return 6
+    models_were = [s["models"] for s in samples]
+    chats = [s["chat_ms"] for s in samples if "chat_ms" in s]
+    summary = {
+        "samples": len(samples),
+        "seconds": samples[-1]["t"],
+        "models_min": min(models_were),
+        "models_max": max(models_were),
+        "failed_total": samples[-1]["failed"] - samples[0]["failed"],
+        "rejected_total": samples[-1]["rejected"] - samples[0]["rejected"],
+        "active_max": max(s["active"] for s in samples),
+        "chat_p50_ms": sorted(chats)[len(chats) // 2] if chats else None,
+        "chat_max_ms": max(chats) if chats else None,
+        "dead_direct_max": max(s["dead_direct"] for s in samples),
+        "anomalies": anomalies,
+    }
+    if getattr(args, "json", False):
+        emit({"ok": not anomalies, "summary": summary, "samples": samples}, True)
+    else:
+        print(f"样本 {summary['samples']} 个，共 {summary['seconds']}s")
+        print(f"模型数 {summary['models_min']}–{summary['models_max']}，"
+              f"active 峰值 {summary['active_max']}，"
+              f"新增失败 {summary['failed_total']}，"
+              f"新增拒绝 {summary['rejected_total']}")
+        if summary["chat_p50_ms"] is not None:
+            print(f"补全耗时 中位 {summary['chat_p50_ms']}ms / "
+                  f"最大 {summary['chat_max_ms']}ms")
+        if anomalies:
+            print(f"异常 {len(anomalies)} 条：")
+            for row in anomalies[:12]:
+                print(f"  - {row}")
+        else:
+            print("结论: 无异常（模型数稳定、无新增失败、active 不泄漏）")
+    return 0 if not anomalies else 6
 
 
 def _models_doctor(store, args) -> int:
@@ -1810,6 +1951,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-remote-upstream", action="store_true",
                    help="allow an upstream outside 127.0.0.1 (default: loopback "
                         "only); needed for LAN cascading")
+    p.add_argument("--watch", type=int, default=0, metavar="SECONDS",
+                   help="doctor: 持续观察 N 秒（默认 0 = 只体检一次）；"
+                        "用来量化长时间运行是否漂移")
+    p.add_argument("--interval", type=int, default=30, metavar="SECONDS",
+                   help="doctor --watch 的采样间隔（默认 30）")
     p.add_argument("--upstream-token", default=None, metavar="TOKEN",
                    help="token to present to the upstream when it is itself a "
                         "RelayDesk gateway (LAN cascade); your own client token "

@@ -2073,6 +2073,59 @@ class NoRetryOn504Tests(unittest.TestCase):
         asyncio.run(run())
 
 
+class CatalogCacheTests(unittest.TestCase):
+    """缓存必须存上游原始目录：过滤后的结果写回缓存会让缓存越用越小，
+    被隐藏的中继模型就永远回不来了（实测 39 -> 11 后再也不恢复）。"""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_serving_models_does_not_shrink_the_cached_catalog(self):
+        async def run():
+            import tempfile
+            from pathlib import Path as P
+
+            upstream = TestServer(_catalog_app([]))
+            await upstream.start_server()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Store(P(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store,
+                            upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        headers = {"x-api-key": cfg["token"]}
+                        served = await (await client.get("/v1/models",
+                                                         headers=headers)).json()
+                        self.assertEqual(len(served["data"]), 3)
+                        cache = model_gateway._cached_catalog(cfg["upstream"])
+                        self.assertEqual(len(cache["ids"]), 3,
+                                         "缓存被过滤结果覆盖了")
+                        # 死掉一条之后：对外只剩 2 条，但缓存仍有 3 条
+                        model_gateway._route_mark("ccs-claude-openai--glm-5.3",
+                                                  False, 100)
+                        served2 = await (await client.get("/v1/models",
+                                                          headers=headers)).json()
+                        self.assertEqual(len(served2["data"]), 2)
+                        cache2 = model_gateway._cached_catalog(cfg["upstream"])
+                        self.assertEqual(len(cache2["ids"]), 3)
+                    finally:
+                        await client.close()
+            finally:
+                await upstream.close()
+
+        asyncio.run(run())
+
+
 class HealthModelCountTests(unittest.TestCase):
     """/health 的 models 必须是客户端真正能选的条数，否则会出现
     「health 说 39、/v1/models 只给 11」这种自相矛盾（实测踩过）。"""
