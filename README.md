@@ -183,7 +183,8 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   网关接受完整 id、**短名**（`glm-5.3-flash`）和旧版 `claude-*` 别名
   （`claude-sonnet-4-5`→glm-5.3、`claude-opus-4-1`→glm-5.3-flash、
   `claude-haiku-4-5`→kimi-k2.7-code、`claude-fable-5`→deepseek-v4.1-flash），
-  短名会解析到实际可用的那条路由。
+  短名会解析到实际可用的那条路由。目录里没有的名字会**直接 400 并列出可用模型**
+  （避免 cc-switch 静默兜底成别的模型）；目录暂时拉不到时保持透传。
 - 路由回退：同一模型常有多条路由（本机直连 / 经另一台机器的中继）。某条路由 5xx 时
   自动换下一条再回给手机；失败路由记住 10 分钟，期间短名优先走好的那条，
   `/v1/models` 的 `display_name` 标注「（当前不通）」。成功响应的

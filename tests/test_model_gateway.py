@@ -773,7 +773,9 @@ class ModelCatalogTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_unknown_model_is_forwarded_verbatim(self):
+    def test_unknown_model_is_rejected_with_the_available_list(self):
+        """cc-switch silently substitutes a default model for unknown names;
+        the gateway must reject instead, and say what is available."""
         async def run():
             with tempfile.TemporaryDirectory() as tmp:
                 seen: list[dict] = []
@@ -784,13 +786,101 @@ class ModelCatalogTests(unittest.TestCase):
                     client = TestClient(TestServer(make_model_app(None, cfg)))
                     await client.start_server()
                     try:
-                        await client.post(
-                            "/v1/messages", json={"model": "some-exotic",
-                                                  "messages": []},
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "some-exotic",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
                             headers={"x-api-key": cfg["token"]})
-                        call = [row for row in seen
-                                if row["kind"] == "messages"][-1]
-                        self.assertEqual(call["body"]["model"], "some-exotic")
+                        self.assertEqual(resp.status, 400)
+                        body = await resp.json()
+                        message = body["error"]["message"]
+                        self.assertIn("some-exotic", message)
+                        self.assertIn("glm-5.3", message)
+                        self.assertEqual(
+                            [row for row in seen
+                             if row["kind"] == "messages"], [])
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_unknown_model_passes_through_when_catalog_is_unavailable(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+
+                async def models(request):
+                    return web.json_response({"data": []})
+
+                async def messages(request):
+                    seen.append({"kind": "messages",
+                                 "body": json.loads(await request.read()
+                                                    or b"{}")})
+                    return web.json_response(ANTHROPIC_REPLY)
+
+                upstream_app = web.Application()
+                upstream_app.router.add_get("/v1/models", models)
+                upstream_app.router.add_post("/v1/messages", messages)
+                upstream = TestServer(upstream_app)
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "some-exotic",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(seen[-1]["body"]["model"],
+                                         "some-exotic")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_catalog_matching_accepts_ids_short_names_and_legacy_aliases(self):
+        catalog = model_gateway._parse_catalog(CATALOG)
+        self.assertTrue(model_gateway.catalog_matches(
+            "ccs-claude-openai--glm-5.3", catalog))
+        self.assertTrue(model_gateway.catalog_matches("glm-5.3", catalog))
+        self.assertTrue(model_gateway.catalog_matches("GLM-5.3", catalog))
+        self.assertTrue(model_gateway.catalog_matches(
+            "claude-haiku-4-5", catalog))  # legacy alias
+        self.assertFalse(model_gateway.catalog_matches("gpt-4o", catalog))
+        self.assertFalse(model_gateway.catalog_matches("", catalog))
+        self.assertIn("glm-5.3", model_gateway.model_hint(catalog))
+
+    def test_openai_unknown_model_returns_model_not_found(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "gpt-4o",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 400)
+                        body = await resp.json()
+                        self.assertEqual(body["error"]["code"],
+                                         "model_not_found")
+                        self.assertIn("gpt-4o", body["error"]["message"])
                     finally:
                         await client.close()
                 finally:

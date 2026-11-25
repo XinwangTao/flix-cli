@@ -266,6 +266,40 @@ async def catalog_async(cfg: dict, session: aiohttp.ClientSession,
     return _store_catalog(upstream, _parse_catalog(payload))
 
 
+def catalog_matches(model: str, catalog: dict) -> bool:
+    """Whether a requested name can be routed to a catalog entry.
+
+    Used to reject unknown names *before* the upstream silently substitutes a
+    default model (the failure mode that made `glm-5.3-flash` answer as
+    `dsv41`). Aliases and short names count as matches.
+    """
+    name = str(model or "").strip()
+    if not name or not (catalog or {}).get("ids"):
+        return False
+    if name in (catalog.get("by_id") or {}):
+        return True
+    short_names = catalog.get("short") or {}
+    if name in short_names:
+        return True
+    legacy = LEGACY_MODEL_ALIASES.get(name)
+    if legacy and legacy in short_names:
+        return True
+    lowered = name.lower()
+    return any(short.lower() == lowered for short in short_names)
+
+
+def model_hint(catalog: dict, limit: int = 8) -> str:
+    """Comma-separated short names for an error message, direct routes first."""
+    seen: list[str] = []
+    for model_id in _order_model_ids(list((catalog or {}).get("ids") or [])):
+        short = _short_model(model_id)
+        if short and short not in seen:
+            seen.append(short)
+        if len(seen) >= limit:
+            break
+    return "、".join(seen)
+
+
 def resolve_model(model: str, catalog: dict) -> str:
     """Map what the phone typed onto a real upstream model id.
 
@@ -1083,6 +1117,17 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                         entry["model"] = parsed["model"]
         if entry["model"]:
             catalog = await catalog_async(cfg, request.app[SESSION])
+            if catalog.get("ids") and not catalog_matches(entry["model"],
+                                                          catalog):
+                # cc-switch would silently fall back to a default model here
+                # (that is how `glm-5.3-flash` used to answer as `dsv41`), so
+                # answering 400 with the real list is both honest and faster.
+                stats["failed"] += 1
+                stats["last_error"] = (f"unknown model {entry['model']}")
+                return fail(400, "invalid_request_error",
+                            f"未知模型 {entry['model']}：cc-switch 目录里没有。"
+                            f"可用模型：{model_hint(catalog)}"
+                            "（GET /v1/models 或 flix models list 看全部）")
             targets = (resolve_candidates(entry["model"], catalog)
                        or [entry["model"]])[:MAX_ROUTE_ATTEMPTS]
         if request.path.rstrip("/") != "/v1/messages":
@@ -1826,6 +1871,13 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         stats["requests"] += 1
         stats["last"] = int(time.time())
         catalog = await catalog_async(cfg, request.app[SESSION])
+        if catalog.get("ids") and not catalog_matches(requested, catalog):
+            stats["failed"] += 1
+            stats["last_error"] = f"unknown model {requested}"
+            return fail(400, f"未知模型 {requested}：cc-switch 目录里没有。"
+                             f"可用模型：{model_hint(catalog)}"
+                             "（GET /v1/models 或 flix models list 看全部）",
+                        "invalid_request_error", "model_not_found")
         targets = (resolve_candidates(requested, catalog)
                    or [requested])[:MAX_ROUTE_ATTEMPTS]
         if any(_relay_prefix(target) for target in targets):
