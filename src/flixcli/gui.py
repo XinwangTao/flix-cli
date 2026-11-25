@@ -2151,7 +2151,8 @@ class MainWindow(QMainWindow):
         thread.start()
 
     def _copy_model_text(self, url: str, token: str, rows: list) -> None:
-        lines = ["协议：Anthropic Messages",
+        lines = ["协议：Anthropic Messages，或 OpenAI（只支持 OpenAI 的客户端选它，"
+                 "Base URL 填同一个地址）",
                  f"Base URL：{url}",
                  f"API Key：{token}"]
         if rows:

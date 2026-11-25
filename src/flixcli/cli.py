@@ -1178,6 +1178,8 @@ def cmd_models(args) -> int:
             print(f"并发上限: {payload.get('max_concurrent') or '无限制'}")
             print(f"地址: {', '.join(payload['urls'])}")
             print(f"令牌: {payload['token']}")
+            print("协议: Anthropic Messages（/v1/messages）+ OpenAI 兼容"
+                  "（/v1/chat/completions，手机端多数客户端用这个）")
             if payload["listening"]:
                 upstream_ok = payload.get("upstream_ok")
                 upstream_text = ("正常" if upstream_ok
