@@ -6,6 +6,18 @@
 ## [未发布]
 
 ### 新增
+- **模型共享网关支持工具调用**（OpenAI `tools` ↔ Anthropic `tool_use`）：
+  `tools`/`tool_choice`（auto→auto、required→any、指定函数→tool、none→不下发）；
+  assistant 的 `tool_calls` 转 `tool_use`，`role=tool` 的 `tool_call_id` 合并成一条
+  user 消息里的 `tool_result`（连续多条工具结果也支持）；响应中的 `tool_use` 转回
+  `tool_calls` + `finish_reason=tool_calls`，流式按 OpenAI
+  `delta.tool_calls[].function.arguments` 分片下发。实测两轮工具往返
+  （模型发工具调用 → 回传结果 → 模型给出最终回答）在手机协议下通过。
+- **连接被拒时同路由重试一次**：cc-switch 自动更新会瞬时关闭监听，之前这次请求直接
+  502；`ClientConnectorError` 说明请求没发出去，现在同路由等待 0.4s 重试一次，
+  两种协议都生效。
+- GUI 设置页新增「打开自检页」按钮：一键在本机浏览器打开网关页面（实时模型、
+  双协议、发送测试），不必用手机也能自查。
 - **模型共享网关支持 OpenAI 协议**（`POST /v1/chat/completions`）：手机端大多数
   LLM 客户端只支持 OpenAI，而上游 cc-switch 只有 Anthropic 路由，网关现在做双向
   翻译——`messages`（system/developer→顶层 system、文本与 `image_url` part、
@@ -14,7 +26,6 @@
   `chat.completion.chunk` + `[DONE]` 返回。推理模型的 thinking 放
   `reasoning_content`，正文为空时退化为 `content`（手机端不会白屏）。
   `GET /v1/models` 同时带 Anthropic 与 OpenAI 两套字段，两种客户端都能读。
-  不提供工具调用：`role=tool` 回 400，`tools` 忽略。
 - **错令牌按来源限流**：同一来源 60s 内 10 次 401 后锁 30s（429 + `Retry-After`），
   按 `request.remote` 分开计数，一个在猜令牌的邻居不影响正常手机；成功鉴权即清零。
 - 自检页新增协议切换（Anthropic / OpenAI）与流式开关，两种协议都能在手机上直接跑通。

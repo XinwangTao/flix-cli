@@ -1920,12 +1920,20 @@ class MainWindow(QMainWindow):
         self.model_qr_button.setToolTip("手机 RelayDesk 扫码：一次完成配对与模型配置")
         self.model_qr_button.setCursor(Qt.PointingHandCursor)
         self.model_qr_button.clicked.connect(self.show_model_qr)
+        self.model_page_button = QPushButton("打开自检页")
+        self.model_page_button.setObjectName("secondaryButton")
+        self.model_page_button.setToolTip(
+            "在本机浏览器打开手机自检页：显示该手机能用的地址、实时模型列表，"
+            "并可一键发送测试（Anthropic / OpenAI 两种协议）")
+        self.model_page_button.setCursor(Qt.PointingHandCursor)
+        self.model_page_button.clicked.connect(self.open_model_page)
         self.model_token_button = QPushButton("重置令牌")
         self.model_token_button.setObjectName("secondaryButton")
         self.model_token_button.setCursor(Qt.PointingHandCursor)
         self.model_token_button.clicked.connect(self.reset_model_token)
         model_row.addWidget(self.model_copy_button)
         model_row.addWidget(self.model_qr_button)
+        model_row.addWidget(self.model_page_button)
         model_row.addWidget(self.model_token_button)
         model_row.addStretch()
         card_box.addLayout(model_row)
@@ -2191,6 +2199,21 @@ class MainWindow(QMainWindow):
         available through "复制手机配置".
         """
         self.show_connect_qr()
+
+    def open_model_page(self):
+        """Open the self-test page in the local browser.
+
+        Same page the phone gets: live model list, both protocols, and a real
+        request, which makes "网关照常吗" a two-second check without a phone.
+        """
+        from .model_gateway import port_open
+        cfg = self._model_cfg()
+        if not port_open(cfg["port"]):
+            self.model_status.setText("网关未运行：先开启「模型共享」再试")
+            return
+        url = f"http://127.0.0.1:{cfg['port']}/?token={cfg['token']}"
+        QDesktopServices.openUrl(QUrl(url))
+        self.model_status.setText("已在本机浏览器打开自检页（手机上把地址换成局域网 IP 即可）")
 
     # The switch has to live where the daemon reads it: the GUI keeps window
     # preferences in ~/.relaydesk_gui.json, while Store.auto_connect_enabled()

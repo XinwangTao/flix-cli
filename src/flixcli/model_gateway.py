@@ -821,6 +821,7 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
         deadline = time.monotonic() + timeout_s
         last_status = 0
         last_error = ""
+        connect_retried: set[str] = set()
         for attempt, target in enumerate(targets):
             remaining = deadline - time.monotonic()
             if attempt and remaining <= 1.0:
@@ -938,6 +939,19 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                 last_error = f"upstream unreachable: {type(exc).__name__}"
                 stats["upstream_ok"] = False
                 stats["last_error"] = last_error
+                # cc-switch restarts (auto-update) close the listener for a
+                # moment. A refused *connect* proves the request never ran, so
+                # one same-route retry is safe and turns a random 502 into a
+                # normal answer.
+                if (stream is None
+                        and isinstance(exc, aiohttp.ClientConnectorError)
+                        and target not in connect_retried):
+                    connect_retried.add(target)
+                    stats["last_error"] = (f"route {target} refused "
+                                           "connection; retrying once")
+                    await asyncio.sleep(0.4)
+                    targets.insert(attempt + 1, target)
+                    continue
                 if target:
                     _route_mark(target, False,
                                 int((time.monotonic() - started) * 1000))
@@ -1041,6 +1055,61 @@ def _oai_blocks(content) -> list[dict]:
     return blocks
 
 
+def _tool_result_content(content) -> str:
+    """OpenAI tool message content -> the string Anthropic tool_result wants."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in ("text",
+                                                                 "input_text"):
+                parts.append(str(part.get("text") or ""))
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return json.dumps(content, ensure_ascii=False)
+
+
+def _oai_tools_to_anthropic(tools) -> list[dict]:
+    """OpenAI ``tools`` -> Anthropic tool definitions (function only)."""
+    out: list[dict] = []
+    if not isinstance(tools, list):
+        return out
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        # Some clients send {"type": "function", "name": ...} without nesting.
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        schema = fn.get("parameters")
+        if not isinstance(schema, dict):
+            schema = {"type": "object", "properties": {}}
+        entry = {"name": name, "input_schema": schema}
+        if fn.get("description"):
+            entry["description"] = str(fn["description"])
+        out.append(entry)
+    return out
+
+
+def _oai_tool_choice(choice) -> dict | None:
+    """OpenAI ``tool_choice`` -> Anthropic ``tool_choice``."""
+    if isinstance(choice, dict):
+        fn = choice.get("function") if isinstance(choice.get("function"),
+                                                  dict) else choice
+        name = str(fn.get("name") or "").strip()
+        return {"type": "tool", "name": name} if name else None
+    if choice == "auto":
+        return {"type": "auto"}
+    if choice == "required":
+        return {"type": "any"}
+    return None  # "none" is handled by dropping the tools entirely
+
+
 def oai_request_to_anthropic(payload: dict, model: str) -> dict:
     """Translate a chat-completions request; raises ValueError when unusable."""
     messages = payload.get("messages")
@@ -1048,6 +1117,16 @@ def oai_request_to_anthropic(payload: dict, model: str) -> dict:
         raise ValueError("messages 不能为空")
     system_parts: list[str] = []
     converted: list[dict] = []
+    pending_results: list[dict] = []
+
+    def flush_results() -> None:
+        nonlocal pending_results
+        if pending_results:
+            # Consecutive tool messages become one user turn: Anthropic wants
+            # tool_result blocks inside a user message, after the assistant.
+            converted.append({"role": "user", "content": pending_results})
+            pending_results = []
+
     for message in messages:
         if not isinstance(message, dict):
             raise ValueError("messages 里有非法元素")
@@ -1061,20 +1140,46 @@ def oai_request_to_anthropic(payload: dict, model: str) -> dict:
                     if block["type"] == "text":
                         system_parts.append(block["text"])
             continue
+        if role == "tool":
+            pending_results.append({
+                "type": "tool_result",
+                "tool_use_id": str(message.get("tool_call_id") or ""),
+                "content": _tool_result_content(message.get("content")),
+            })
+            continue
+        flush_results()
         if role not in ("user", "assistant"):
-            raise ValueError(f"暂不支持 role={role}（本网关只做对话，不做工具调用）")
+            raise ValueError(f"暂不支持 role={role}")
         blocks = _oai_blocks(message.get("content"))
         if role == "assistant":
-            # Keep a visible trace of tool calls instead of dropping them: the
-            # next user turn usually refers to them.
             for call in message.get("tool_calls") or []:
-                if isinstance(call, dict):
-                    fn = call.get("function") or {}
-                    blocks.append({"type": "text",
-                                   "text": f"[tool_call {fn.get('name', '')} "
-                                           f"{fn.get('arguments', '')}]"})
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") or {}
+                name = str(fn.get("name") or "").strip()
+                if not name:
+                    continue
+                arguments = fn.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        parsed = json.loads(arguments or "{}")
+                    except ValueError:
+                        parsed = {"_raw": arguments}
+                elif isinstance(arguments, dict):
+                    parsed = arguments
+                else:
+                    parsed = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": str(call.get("id")
+                              or f"call_{secrets.token_hex(6)}"),
+                    "name": name,
+                    "input": parsed if isinstance(parsed, dict) else {
+                        "_raw": parsed},
+                })
         if blocks:
             converted.append({"role": role, "content": blocks})
+    flush_results()
     if not converted:
         raise ValueError("messages 里没有可发送的用户内容")
     try:
@@ -1096,6 +1201,14 @@ def oai_request_to_anthropic(payload: dict, model: str) -> dict:
         body["stop_sequences"] = [str(item) for item in stop][:4]
     if payload.get("stream"):
         body["stream"] = True
+    tools = _oai_tools_to_anthropic(payload.get("tools"))
+    if payload.get("tool_choice") == "none":
+        tools = []
+    if tools:
+        body["tools"] = tools
+        mapped = _oai_tool_choice(payload.get("tool_choice"))
+        if mapped:
+            body["tool_choice"] = mapped
     return body
 
 
@@ -1127,17 +1240,41 @@ def _split_anthropic_content(data: dict) -> tuple[str, str]:
     return "".join(text_parts), "".join(thinking_parts)
 
 
+def _anthropic_tool_calls(data: dict) -> list[dict]:
+    """Anthropic tool_use blocks -> OpenAI ``tool_calls``."""
+    calls: list[dict] = []
+    for block in data.get("content") or []:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        calls.append({"id": block.get("id") or f"call_{secrets.token_hex(6)}",
+                      "type": "function",
+                      "function": {
+                          "name": str(block.get("name") or ""),
+                          "arguments": json.dumps(block.get("input") or {},
+                                                  ensure_ascii=False)}})
+    return calls
+
+
 def anthropic_to_oai_response(data: dict, model: str) -> dict:
     text, reasoning = _split_anthropic_content(data)
-    finish = FINISH_REASONS.get(str(data.get("stop_reason") or "end_turn"),
-                                "stop")
+    calls = _anthropic_tool_calls(data)
+    stop = FINISH_REASONS.get(str(data.get("stop_reason") or "end_turn"),
+                              "stop")
+    if calls:
+        finish = "tool_calls"
+    else:
+        finish = stop
     # Some reasoning models spend a small max_tokens entirely on thinking; a
     # phone client that cannot render reasoning_content would show a blank
-    # answer. Fall back to the reasoning text so there is always something to
-    # read (a client that understands reasoning_content still gets it).
-    message: dict = {"role": "assistant", "content": text or reasoning}
+    # answer. Fall back to the reasoning text when there is no answer and no
+    # tool call to return (a client that understands reasoning_content still
+    # gets it).
+    message: dict = {"role": "assistant",
+                     "content": text or (None if calls else reasoning)}
     if reasoning:
         message["reasoning_content"] = reasoning
+    if calls:
+        message["tool_calls"] = calls
     return {"id": data.get("id") or f"chatcmpl-{secrets.token_hex(8)}",
             "object": "chat.completion",
             "created": int(time.time()),
@@ -1220,6 +1357,10 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
     usage: dict | None = None
     finish: str | None = None
     started = False
+    # Anthropic streams each tool call as its own content block; OpenAI wants a
+    # stable numeric index per call inside delta.tool_calls.
+    tool_index_by_block: dict[int, int] = {}
+    next_tool_index = 0
     try:
         async for event in _sse_payloads(upstream):
             etype = event.get("type")
@@ -1231,6 +1372,20 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
                     started = True
                     await _oai_write(resp, _oai_chunk(
                         chunk_id, model, created, {"role": "assistant"}))
+            elif etype == "content_block_start":
+                block = event.get("content_block") or {}
+                if block.get("type") == "tool_use":
+                    block_index = int(event.get("index") or 0)
+                    tool_index_by_block[block_index] = next_tool_index
+                    await _oai_write(resp, _oai_chunk(
+                        chunk_id, model, created,
+                        {"tool_calls": [{
+                            "index": next_tool_index,
+                            "id": block.get("id") or "",
+                            "type": "function",
+                            "function": {"name": block.get("name") or "",
+                                         "arguments": ""}}]}))
+                    next_tool_index += 1
             elif etype == "content_block_delta":
                 delta = event.get("delta") or {}
                 if delta.get("type") == "text_delta" and delta.get("text"):
@@ -1245,9 +1400,21 @@ async def _pipe_oai_stream(request: web.Request, upstream, target: str,
                     await _oai_write(resp, _oai_chunk(
                         chunk_id, model, created,
                         {"reasoning_content": delta["thinking"]}))
+                elif delta.get("type") == "input_json_delta":
+                    block_index = int(event.get("index") or 0)
+                    tool_index = tool_index_by_block.get(block_index, 0)
+                    await _oai_write(resp, _oai_chunk(
+                        chunk_id, model, created,
+                        {"tool_calls": [{
+                            "index": tool_index,
+                            "function": {"arguments":
+                                         delta.get("partial_json") or ""}}]}))
             elif etype == "message_delta":
                 stop = (event.get("delta") or {}).get("stop_reason")
-                finish = FINISH_REASONS.get(str(stop or "end_turn"), "stop")
+                if str(stop) == "tool_use" or next_tool_index:
+                    finish = "tool_calls"
+                else:
+                    finish = FINISH_REASONS.get(str(stop or "end_turn"), "stop")
                 usage = event.get("usage") or usage
             elif etype == "message_stop":
                 break
@@ -1287,6 +1454,11 @@ async def _oai_one_shot_stream(request: web.Request, data: dict,
     if text:
         await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created,
                                           {"content": text}))
+    calls = payload["choices"][0]["message"].get("tool_calls") or []
+    for index, call in enumerate(calls):
+        await _oai_write(resp, _oai_chunk(
+            chunk_id, payload["model"], created,
+            {"tool_calls": [{"index": index, **call}]}))
     await _oai_write(resp, _oai_chunk(chunk_id, payload["model"], created, {},
                                       payload["choices"][0]["finish_reason"]))
     if include_usage and payload.get("usage"):
@@ -1372,6 +1544,7 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         deadline = time.monotonic() + timeout_s
         last_status = 0
         last_message = ""
+        connect_retried: set[str] = set()
         for attempt, target in enumerate(targets):
             remaining = deadline - time.monotonic()
             if attempt and remaining <= 1.0:
@@ -1453,6 +1626,17 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
                 stats["upstream_ok"] = False
                 last_message = f"upstream unreachable: {type(exc).__name__}"
                 stats["last_error"] = last_message
+                # Same reasoning as the Anthropic path: a refused connect means
+                # the request never reached cc-switch, so retry the same route
+                # once (covers the auto-update restart window).
+                if (isinstance(exc, aiohttp.ClientConnectorError)
+                        and target not in connect_retried):
+                    connect_retried.add(target)
+                    stats["last_error"] = (f"route {target} refused "
+                                           "connection; retrying once")
+                    await asyncio.sleep(0.4)
+                    targets.insert(attempt + 1, target)
+                    continue
                 _route_mark(target, False)
                 if attempt + 1 < len(targets):
                     continue

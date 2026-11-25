@@ -171,7 +171,12 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   `max_completion_tokens`、`temperature`、`top_p`、`stop`、`stream`、
   `stream_options.include_usage`；响应按 OpenAI 形状返回，推理模型的 thinking 放在
   `reasoning_content`，正文没产出时退化为 `content`（避免手机端空白）。
-  **不提供工具调用**（`tools`/`function_call` 忽略，`role=tool` 回 400）。
+- **工具调用**：OpenAI `tools`/`tool_choice` 翻译成 Anthropic `tools`/`tool_choice`
+  （`auto`→auto、`required`→any、指定函数→tool、`none`→不下发工具）；
+  assistant 的 `tool_calls` 转 `tool_use`，`role=tool`（含 `tool_call_id`）合并成一条
+  user 消息里的 `tool_result`（支持连续多条工具结果）。响应里的 `tool_use` 转回
+  `tool_calls`、`finish_reason=tool_calls`；流式时按 OpenAI 的
+  `delta.tool_calls[].function.arguments` 分片下发。`function_call`（旧字段）不处理。
 - 模型名：`GET /v1/models` 是 cc-switch 当前 Claude 侧的实时目录（完整 id 形如
   `ccs-claude-<路由>--<模型>`），同时带 Anthropic（`type`/`display_name`）与
   OpenAI（`object`/`owned_by`/`created`）字段，两种客户端都能读。

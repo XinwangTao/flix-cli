@@ -1242,13 +1242,73 @@ class OpenAICompatTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in body["messages"]],
                          ["user", "assistant", "user"])
 
-    def test_unsupported_role_is_rejected_with_openai_error(self):
+    def test_unknown_role_is_rejected_but_tool_role_is_translated(self):
         with self.assertRaises(ValueError):
             model_gateway.oai_request_to_anthropic(
-                {"messages": [{"role": "tool", "content": "x"}]}, "m")
+                {"messages": [{"role": "function", "content": "x"}]}, "m")
         with self.assertRaises(ValueError):
             model_gateway.oai_request_to_anthropic(
                 {"messages": [{"role": "system", "content": "only"}]}, "m")
+        body = model_gateway.oai_request_to_anthropic(
+            {"messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": None,
+                 "tool_calls": [{"id": "call_1", "type": "function",
+                                 "function": {"name": "get_weather",
+                                              "arguments": "{\"city\":\"SH\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "22C"},
+            ]}, "m")
+        self.assertEqual(body["messages"][1]["content"][0]["type"], "tool_use")
+        self.assertEqual(body["messages"][1]["content"][0]["input"],
+                         {"city": "SH"})
+        result = body["messages"][2]["content"][0]
+        self.assertEqual(result["type"], "tool_result")
+        self.assertEqual(result["tool_use_id"], "call_1")
+        self.assertEqual(result["content"], "22C")
+
+    def test_tools_and_tool_choice_are_translated(self):
+        payload = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function",
+                       "function": {"name": "get_weather",
+                                    "description": "look up weather",
+                                    "parameters": {"type": "object",
+                                                   "properties": {"city":
+                                                                  {"type":
+                                                                   "string"}}}}}],
+            "tool_choice": "required",
+        }
+        body = model_gateway.oai_request_to_anthropic(payload, "m")
+        self.assertEqual(body["tools"][0]["name"], "get_weather")
+        self.assertEqual(body["tools"][0]["input_schema"]["type"], "object")
+        self.assertEqual(body["tool_choice"], {"type": "any"})
+        forced = model_gateway.oai_request_to_anthropic(
+            {**payload, "tool_choice": {"type": "function",
+                                        "function": {"name": "get_weather"}}},
+            "m")
+        self.assertEqual(forced["tool_choice"],
+                         {"type": "tool", "name": "get_weather"})
+        none = model_gateway.oai_request_to_anthropic(
+            {**payload, "tool_choice": "none"}, "m")
+        self.assertNotIn("tools", none)
+
+    def test_response_tool_use_becomes_openai_tool_calls(self):
+        data = {"content": [
+                    {"type": "text", "text": "checking"},
+                    {"type": "tool_use", "id": "toolu_1",
+                     "name": "get_weather", "input": {"city": "SH"}}],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 9, "output_tokens": 4}}
+        out = model_gateway.anthropic_to_oai_response(data, "m")
+        choice = out["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        call = choice["message"]["tool_calls"][0]
+        self.assertEqual(call["id"], "toolu_1")
+        self.assertEqual(call["type"], "function")
+        self.assertEqual(call["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(call["function"]["arguments"]),
+                         {"city": "SH"})
+        self.assertEqual(choice["message"]["content"], "checking")
 
     def test_chat_completions_returns_openai_shape(self):
         async def run():
@@ -1395,6 +1455,194 @@ class OpenAICompatTests(unittest.TestCase):
                         self.assertEqual(row["owned_by"], "cc-switch")
                         self.assertIn("display_name", row)
                     finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
+def _tool_upstream(seen: list[dict], *, stream: bool = False):
+    """cc-switch stand-in that answers with an Anthropic tool_use block."""
+    reply = {"id": "msg_tool", "type": "message", "role": "assistant",
+             "model": "glm-5.3",
+             "content": [{"type": "tool_use", "id": "toolu_9",
+                          "name": "get_weather", "input": {"city": "SH"}}],
+             "stop_reason": "tool_use",
+             "usage": {"input_tokens": 5, "output_tokens": 3}}
+
+    async def models(request):
+        return web.json_response(CATALOG)
+
+    async def messages(request):
+        seen.append(json.loads(await request.read() or b"{}"))
+        if not stream:
+            return web.json_response(reply)
+        resp = web.StreamResponse(headers={"Content-Type":
+                                           "text/event-stream"})
+        await resp.prepare(request)
+        events = [
+            {"type": "message_start",
+             "message": {"id": "msg_t", "model": "glm-5.3",
+                         "usage": {"input_tokens": 5, "output_tokens": 0}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "toolu_9",
+                               "name": "get_weather", "input": {}}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '{"city": '}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '"SH"}'}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta",
+             "delta": {"stop_reason": "tool_use"},
+             "usage": {"input_tokens": 5, "output_tokens": 3}},
+            {"type": "message_stop"},
+        ]
+        for event in events:
+            await resp.write(b"event: " + event["type"].encode() +
+                             b"\ndata: " + json.dumps(event).encode() + b"\n\n")
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)
+    app.router.add_post("/v1/messages", messages)
+    return app
+
+
+class OpenAIToolTests(unittest.TestCase):
+    """Function calling: the last piece phone clients expect from OpenAI."""
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+
+    def _cfg(self, tmp: str, upstream: str) -> dict:
+        store = Store(Path(tmp) / "db.sqlite")
+        try:
+            return save_config(store, upstream=upstream, port=0)
+        finally:
+            store.close()
+
+    def _tool_request(self, **extra) -> dict:
+        return {"model": "glm-5.3",
+                "messages": [{"role": "user", "content": "weather in SH?"}],
+                "tools": [{"type": "function",
+                           "function": {"name": "get_weather",
+                                        "parameters": {"type": "object",
+                                                       "properties": {
+                                                           "city": {
+                                                               "type": "string"}}}}}],
+                **extra}
+
+    def test_tools_reach_upstream_and_tool_calls_come_back(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_tool_upstream(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json=self._tool_request(tool_choice="auto"),
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        body = await resp.json()
+                        choice = body["choices"][0]
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        call = choice["message"]["tool_calls"][0]
+                        self.assertEqual(call["id"], "toolu_9")
+                        self.assertEqual(call["function"]["name"],
+                                         "get_weather")
+                        self.assertEqual(json.loads(
+                            call["function"]["arguments"]), {"city": "SH"})
+                        sent = seen[-1]
+                        self.assertEqual(sent["tools"][0]["name"],
+                                         "get_weather")
+                        self.assertIn("input_schema", sent["tools"][0])
+                        self.assertEqual(sent["tool_choice"], {"type": "auto"})
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+    def test_tool_call_streaming_uses_openai_delta_shape(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_tool_upstream(seen, stream=True))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json=self._tool_request(stream=True),
+                            headers={"x-api-key": cfg["token"]})
+                        self.assertEqual(resp.status, 200)
+                        text = await resp.text()
+                        self.assertIn('"tool_calls"', text)
+                        self.assertIn('"name": "get_weather"', text)
+                        self.assertIn('\\"city\\": ', text)
+                        self.assertIn('"finish_reason": "tool_calls"', text)
+                        self.assertIn("[DONE]", text)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
+    def test_connection_refused_is_retried_once_on_the_same_route(self):
+        """cc-switch auto-update closes the listener for a moment; a connect
+        refusal must not surface as a 502 when the retry succeeds."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_openai_upstream(seen))
+                await upstream.start_server()
+                real_post = aiohttp.ClientSession.post
+                calls = {"n": 0}
+
+                def flaky_post(self, *args, **kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise aiohttp.ClientConnectorError(
+                            None, OSError("connection refused"))
+                    return real_post(self, *args, **kwargs)
+
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        aiohttp.ClientSession.post = flaky_post
+                        resp = await client.post(
+                            "/v1/chat/completions",
+                            json={"model": "glm-5.3",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        aiohttp.ClientSession.post = real_post
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(calls["n"], 2)
+                        body = await resp.json()
+                        self.assertEqual(
+                            body["choices"][0]["message"]["content"], "OK")
+                    finally:
+                        aiohttp.ClientSession.post = real_post
                         await client.close()
                 finally:
                     await upstream.close()
