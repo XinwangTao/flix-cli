@@ -127,6 +127,7 @@ CONFIG_TEMPLATE = {
 CFG = web.AppKey("cfg", dict)
 STATS = web.AppKey("stats", dict)
 SESSION = web.AppKey("session", aiohttp.ClientSession)
+WARM = web.AppKey("warm", object)
 
 PASS_HEADERS = ("content-type", "request-id", "retry-after",
                 "anthropic-ratelimit-requests-limit",
@@ -270,6 +271,17 @@ def resolve_model(model: str, catalog: dict) -> str:
     """
     candidates = resolve_candidates(model, catalog)
     return candidates[0] if candidates else str(model or "").strip()
+
+
+async def _warm_catalog(app: web.Application) -> None:
+    """Fill the catalog cache once at startup; failures are harmless."""
+    await asyncio.sleep(0)  # let the server finish binding first
+    try:
+        await catalog_async(app[CFG], app[SESSION])
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - warm-up is best effort
+        pass
 
 
 # -- route health ------------------------------------------------------------
@@ -2135,8 +2147,18 @@ def make_model_app(store, cfg: dict | None = None) -> web.Application:
         app[SESSION] = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None, connect=10,
                                           sock_read=900))
+        if cfg.get("enabled"):
+            # Warm the catalog in the background: right after a restart
+            # /health and the phone page then show real models instead of
+            # "未探测 / 0 个" until someone happens to call.
+            app[WARM] = asyncio.create_task(_warm_catalog(app))
 
     async def _on_cleanup(app: web.Application) -> None:
+        task = app.get(WARM)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         await app[SESSION].close()
 
     app.on_startup.append(_on_start)

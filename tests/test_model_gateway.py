@@ -1650,6 +1650,39 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+    def test_enabled_gateway_warms_the_catalog_at_startup(self):
+        """After a restart /health and the phone page must already know the
+        models; waiting for the first request shows '0 个' and looks broken."""
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    cfg["enabled"] = True
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        for _ in range(100):
+                            if any(row["kind"] == "models" for row in seen):
+                                break
+                            await asyncio.sleep(0.02)
+                        self.assertTrue(
+                            any(row["kind"] == "models" for row in seen),
+                            "网关启动后没有预热模型目录")
+                        health = await (await client.get(
+                            "/health",
+                            headers={"x-api-key": cfg["token"]})).json()
+                        self.assertEqual(health["models"], 3)
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
+
 class LanAddressTests(unittest.TestCase):
     """The phone must be told *which* NIC each address belongs to."""
 
