@@ -2643,6 +2643,7 @@ def status_payload(store) -> dict:
     if models is None:
         models = len(catalog.get("ids") or [])
     routes = live.get("routes") if listening else None
+    prefixes = live.get("relay_prefixes") if listening else None
     return {"ok": True, "enabled": bool(cfg["enabled"]), "port": cfg["port"],
             "upstream": cfg["upstream"], "token": cfg["token"],
             "max_body_mb": cfg["max_body_mb"],
@@ -2653,7 +2654,10 @@ def status_payload(store) -> dict:
             "models": models,
             "model_ids": (catalog.get("ids") or [])[:40],
             "routes": routes if routes is not None else route_health(),
-            "relay_prefixes": relay_prefix_health(),
+            # The CLI's own process has no knowledge of what the running
+            # gateway has probed; take it from /health when it is up.
+            "relay_prefixes": (prefixes if prefixes is not None
+                               else relay_prefix_health()),
             "upstream_timeout_s": cfg.get("upstream_timeout_s"),
             "listening": listening,
             "upstream_ok": live.get("upstream_ok"),
