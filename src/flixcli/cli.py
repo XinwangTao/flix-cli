@@ -1549,8 +1549,9 @@ def _models_doctor(store, args) -> int:
         f"超时={cfg.get('upstream_timeout_s')}s "
         f"级联令牌={'已设置' if cfg.get('upstream_token') else '未设置'}",
         "关闭共享时先看 enabled")
-    add("共享开关", bool(cfg.get("enabled")),
-        "已开启" if cfg.get("enabled") else "未开启",
+    # 共享关着是用户的选择，不是故障：用提示级，不计入失败。
+    add("共享开关", True if cfg.get("enabled") else None,
+        "已开启" if cfg.get("enabled") else "未开启（不共享给局域网）",
         "flix models start 或设置页「模型共享」")
     # prefs 损坏会被备份成 *.bad-<时间戳> 并**轮换令牌**（配置本身救不回来）。
     # 后果是「手机突然全部 401」，而这条信息以前只在 stderr 出现一次、GUI 里看不到。
@@ -1575,9 +1576,14 @@ def _models_doctor(store, args) -> int:
             listening = True
     except OSError:
         listening = False
-    add("端口监听", listening, f"127.0.0.1:{port} " +
-        ("可连" if listening else "连不上"),
-        "重启本机服务：RelayDesk.exe serve --device-port 18991 --api-port 18998")
+    if not listening and not cfg.get("enabled"):
+        # 共享关着、端口空着 —— 这是关掉共享后的正常状态，不该报成故障
+        add("端口监听", None, f"127.0.0.1:{port} 未监听（共享已关闭，正常）",
+            "要共享就开关一次「模型共享」或 flix models start")
+    else:
+        add("端口监听", listening, f"127.0.0.1:{port} " +
+            ("可连" if listening else "连不上"),
+            "flix models start 或设置页「模型共享」开关")
 
     # 3. 上游直连
     upstream = cfg["upstream"]
@@ -1609,6 +1615,12 @@ def _models_doctor(store, args) -> int:
             "有两种可能：① 令牌被轮换过（「重置令牌」或 prefs 重建）；"
             "② 这个端口上跑的是**另一个安装**（不同用户/不同 APPDATA）。"
             "用桌面端「复制手机配置」拿到当前令牌，或先停掉那个网关再重试")
+    elif not live.get("listening"):
+        # 端口没在听时，「端口监听」那条已经报了根因；这里只补一句指引，
+        # 不再重复记一条失败（否则同一件事报两次，看着像两个故障）。
+        add("网关健康", None, "网关没在跑（见上面「端口监听」）",
+            "flix models start 或设置页「模型共享」开关；开机自启的机器检查 "
+            "RelayDeskServe 启动项")
     else:
         add("网关健康", bool(live.get("listening")),
             f"listening={live.get('listening')} models={live.get('models', 0)}",
@@ -1741,11 +1753,16 @@ def _models_doctor(store, args) -> int:
             if check["hint"] and check["ok"] is not True:
                 print(f"         建议: {check['hint']}")
         print()
-        print("手机端照抄这段（协议选 Anthropic；只支持 OpenAI 的 App 选 OpenAI 兼容）：")
-        print(f"  Base URL : {phone_config['base_url']}")
-        print(f"  API Key  : {phone_config['api_key']}")
-        print(f"  模型      : {phone_config['model']}")
-        print(f"  自检页    : {phone_config['self_test']}")
+        if live.get("listening") and cfg.get("enabled"):
+            print("手机端照抄这段（协议选 Anthropic；只支持 OpenAI 的 App 选 OpenAI 兼容）：")
+            print(f"  Base URL : {phone_config['base_url']}")
+            print(f"  API Key  : {phone_config['api_key']}")
+            print(f"  模型      : {phone_config['model']}")
+            print(f"  自检页    : {phone_config['self_test']}")
+        else:
+            # 别把用不了的令牌递给用户照抄：网关没跑或共享关着时，这些配置用不上。
+            why = "共享已关闭" if not cfg.get("enabled") else "网关没在跑"
+            print(f"手机端配置暂不可用（{why}）：先开启「模型共享」，再回来抄这段。")
         print()
         if failed:
             print(f"结论: {len(failed)} 项异常 -> "
