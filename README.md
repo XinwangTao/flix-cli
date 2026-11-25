@@ -230,6 +230,8 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   对端中继不通只作提示（不算本机故障）。
   `flix models doctor --watch 600` 持续观察并给漂移结论
   （模型数变化、新增失败、active 泄漏、补全变慢）。
+  `python tests/acceptance_lan_models.py` 一条命令跑完 14 项功能验收
+  （双协议、流式、工具调用、鉴权、并发、断开清理、自检页），发布前后各跑一次。
 
 ## 自动更新
 
