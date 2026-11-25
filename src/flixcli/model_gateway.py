@@ -2439,15 +2439,24 @@ min-height:20px}
     btn.addEventListener('click', function () {
       var el = document.getElementById(btn.getAttribute('data-copy'));
       var text = el.textContent;
-      var done = function () { btn.textContent = '已复制'; setTimeout(function () {
-        btn.textContent = '复制'; }, 1500); };
+      // 只有真成功才说「已复制」。实测安卓 http 页面里
+      // navigator.clipboard 不可用、execCommand('copy') 返回 false，
+      // 而旧代码把返回值丢了、无条件显示「已复制」——按钮在说谎。
+      var report = function (ok) {
+        btn.textContent = ok ? '已复制' : '请长按手动复制';
+        setTimeout(function () { btn.textContent = '复制'; },
+                   ok ? 1500 : 2500);
+      };
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, done);
+        navigator.clipboard.writeText(text).then(
+          function () { report(true); },
+          function () { report(false); });
       } else {
         var ta = document.createElement('textarea');
         ta.value = text; document.body.appendChild(ta); ta.select();
-        try { document.execCommand('copy'); } catch (e) {}
-        document.body.removeChild(ta); done();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(ta); report(ok);
       }
     });
   });
