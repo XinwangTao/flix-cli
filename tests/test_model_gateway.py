@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -850,6 +852,8 @@ class ModelCatalogTests(unittest.TestCase):
                         self.assertIn("发送测试", text)
                         self.assertIn("/v1/messages", text)
                         self.assertIn("/v1/chat/completions", text)
+                        self.assertIn("tooltest", text)
+                        self.assertIn("工具调用通过", text)
                         # A real newline inside this JS string literal breaks
                         # the whole page script (it must stay an escape).
                         self.assertIn(r"未产生正文）\n\n", text)
@@ -1674,6 +1678,44 @@ class OpenAIToolTests(unittest.TestCase):
         asyncio.run(run())
 
 
+    def test_page_script_is_valid_javascript(self):
+        """A Python template expands backslash-n into a real newline, which
+        silently kills the whole page script. We were bitten twice; let node
+        parse the rendered script when it is installed."""
+        node = shutil.which("node")
+        for candidate in (r"E:\APP\nodejs\node.exe", r"C:\Program Files\nodejs\node.exe"):
+            if not node and Path(candidate).exists():
+                node = candidate
+        if not node:
+            self.skipTest("node 不可用，跳过 JS 语法校验")
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                upstream = TestServer(_catalog_app(seen))
+                await upstream.start_server()
+                try:
+                    cfg = self._cfg(tmp, str(upstream.make_url("")).rstrip("/"))
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        text = await (await client.get(
+                            f"/?token={cfg['token']}")).text()
+                        script = text.split("<script>", 1)[1]
+                        script = script.split("</script>", 1)[0]
+                        path = Path(tmp) / "page.js"
+                        path.write_text(script, encoding="utf-8")
+                        proc = subprocess.run([node, "--check", str(path)],
+                                              capture_output=True, text=True)
+                        self.assertEqual(proc.returncode, 0,
+                                         f"页面脚本语法错误: {proc.stderr[:400]}")
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
+
     def test_enabled_gateway_warms_the_catalog_at_startup(self):
         """After a restart /health and the phone page must already know the
         models; waiting for the first request shows '0 个' and looks broken."""
@@ -1745,6 +1787,87 @@ class LanAddressTests(unittest.TestCase):
                 self.assertIn("interface", payload["urls_named"][0])
             finally:
                 store.close()
+
+
+class RouteBreakerTests(unittest.TestCase):
+    """A hung relay prefix must fail fast on the next request, not stall again."""
+
+    RELAY_A = "ccs-claude-cn222--ccs-claude-openai-2--kimi-k2.7-code"
+    RELAY_B = "ccs-claude-cn222--ccs-claude-openai-2--glm-5.3"
+
+    def setUp(self):
+        model_gateway._CATALOG_CACHE.update(upstream="", catalog=None,
+                                            at=0.0, fail_at=0.0)
+        model_gateway._ROUTE_HEALTH.clear()
+        model_gateway._RELAY_PREFIX_HEALTH.clear()
+
+    def test_prefix_failure_marks_sibling_routes_unusable(self):
+        model_gateway._route_mark(self.RELAY_A, False)
+        self.assertFalse(model_gateway._route_state(self.RELAY_A))
+        # Same peer prefix, different model: also treated as dead.
+        self.assertFalse(model_gateway._route_state(self.RELAY_B))
+        self.assertIn("ccs-claude-cn222--",
+                      model_gateway.relay_prefix_health())
+
+    def test_a_successful_relay_call_clears_the_prefix(self):
+        model_gateway._route_mark(self.RELAY_A, False)
+        model_gateway._route_mark(self.RELAY_B, True)
+        self.assertNotIn("ccs-claude-cn222--",
+                         model_gateway.relay_prefix_health())
+        self.assertTrue(model_gateway._route_state(self.RELAY_B))
+
+    def test_direct_route_beats_a_healthy_relay(self):
+        direct = "ccs-claude-openai--glm-5.3"
+        relay = "ccs-claude-cn222--ccs-claude-openai-2--glm-5.3"
+        model_gateway._route_mark(relay, True)
+        self.assertEqual(model_gateway._order_candidates([relay, direct])[0],
+                         direct)
+        model_gateway._route_mark(direct, False)
+        self.assertEqual(model_gateway._order_candidates([relay, direct])[0],
+                         relay)
+
+    def test_all_routes_known_dead_answers_503_immediately(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                seen: list[dict] = []
+                relay_a = "ccs-claude-cn222--ccs-claude-openai-2--kimi-k2.7-code"
+                relay_b = "ccs-claude-cn222k3--ccs-claude-openai-2--kimi-k2.7-code"
+                upstream = TestServer(_catalog_app(
+                    seen, {"data": [{"id": relay_a},
+                                    {"id": relay_b}]}))
+                await upstream.start_server()
+                try:
+                    store = Store(Path(tmp) / "db.sqlite")
+                    try:
+                        cfg = save_config(
+                            store, upstream=str(upstream.make_url("")).rstrip("/"),
+                            port=0)
+                    finally:
+                        store.close()
+                    model_gateway._route_mark(relay_a, False)
+                    model_gateway._route_mark(relay_b, False)
+                    client = TestClient(TestServer(make_model_app(None, cfg)))
+                    await client.start_server()
+                    try:
+                        started = asyncio.get_event_loop().time()
+                        resp = await client.post(
+                            "/v1/messages",
+                            json={"model": "kimi-k2.7-code",
+                                  "messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-api-key": cfg["token"]})
+                        elapsed = asyncio.get_event_loop().time() - started
+                        self.assertEqual(resp.status, 503)
+                        self.assertLess(elapsed, 2.0, "已知死路由仍去上游等待")
+                        self.assertEqual(
+                            [row for row in seen if row["kind"] == "messages"],
+                            [])
+                    finally:
+                        await client.close()
+                finally:
+                    await upstream.close()
+
+        asyncio.run(run())
 
 
 class BodyReadTests(unittest.TestCase):

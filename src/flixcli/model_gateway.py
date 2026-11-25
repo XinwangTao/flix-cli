@@ -291,9 +291,16 @@ async def _warm_catalog(app: web.Application) -> None:
     except Exception:  # noqa: BLE001 - warm-up is best effort
         return
     stats = app.get(STATS)
-    if isinstance(stats, dict) and catalog and catalog.get("ids"):
-        stats["upstream_ok"] = True
-        stats["last_error"] = ""
+    if isinstance(stats, dict):
+        if catalog and catalog.get("ids"):
+            stats["upstream_ok"] = True
+            stats["last_error"] = ""
+        else:
+            # Cold-start diagnosis: without this, a stopped cc-switch looks
+            # like a healthy gateway with an empty model list.
+            stats["upstream_ok"] = False
+            stats["last_error"] = ("启动预热失败：拉取模型目录没有结果"
+                                   "（cc-switch 未运行或未监听 15721？）")
 
 
 # -- route health ------------------------------------------------------------
@@ -302,8 +309,29 @@ async def _warm_catalog(app: web.Application) -> None:
 # quota). Learned from real answers: a dead route otherwise costs the phone a
 # full client timeout on every try.
 _ROUTE_HEALTH: dict[str, dict] = {}
+# A relay route hangs because the *peer prefix* is broken (its cc-switch can
+# list models but not generate). Remember per prefix, so the next alias request
+# fails in milliseconds instead of waiting out another full timeout.
+_RELAY_PREFIX_HEALTH: dict[str, float] = {}
 ROUTE_HEALTH_TTL = 600.0
 MAX_ROUTE_ATTEMPTS = 3
+
+
+def _relay_prefix(model_id: str) -> str:
+    """``ccs-claude-cn222--ccs-claude-x--m`` -> ``ccs-claude-cn222--``."""
+    text = str(model_id or "")
+    if text.count("--") < 2:
+        return ""
+    return text.split("--", 1)[0] + "--"
+
+
+def _relay_prefix_state(prefix: str) -> bool | None:
+    failed_at = _RELAY_PREFIX_HEALTH.get(prefix)
+    if failed_at is None:
+        return None
+    if time.monotonic() - failed_at > ROUTE_HEALTH_TTL:
+        return None
+    return False
 
 
 def _route_mark(model_id: str, ok: bool, ms: int = 0) -> None:
@@ -311,14 +339,25 @@ def _route_mark(model_id: str, ok: bool, ms: int = 0) -> None:
     body["ok"] = bool(ok)
     body["at"] = time.monotonic()
     body["ms"] = int(ms)
+    prefix = _relay_prefix(model_id)
+    if prefix:
+        if ok:
+            _RELAY_PREFIX_HEALTH.pop(prefix, None)
+        else:
+            _RELAY_PREFIX_HEALTH[prefix] = time.monotonic()
 
 
 def _route_state(model_id: str) -> bool | None:
     """True/False when learned recently, None when unknown or stale."""
     body = _ROUTE_HEALTH.get(model_id)
-    if not body or time.monotonic() - float(body.get("at") or 0) > ROUTE_HEALTH_TTL:
-        return None
-    return bool(body.get("ok"))
+    state = None
+    if body and time.monotonic() - float(body.get("at") or 0) <= ROUTE_HEALTH_TTL:
+        state = bool(body.get("ok"))
+    if state is not False:
+        prefix = _relay_prefix(model_id)
+        if prefix and _relay_prefix_state(prefix) is False:
+            return False
+    return state
 
 
 def route_health() -> dict:
@@ -331,6 +370,28 @@ def route_health() -> dict:
         out[model_id] = {"ok": bool(body.get("ok")), "ms": body.get("ms", 0),
                          "age": age}
     return out
+
+
+def relay_prefix_health() -> dict:
+    now = time.monotonic()
+    return {prefix: {"ok": False, "age": int(now - at)}
+            for prefix, at in _RELAY_PREFIX_HEALTH.items()
+            if now - at <= ROUTE_HEALTH_TTL}
+
+
+def _route_priority(model_id: str) -> int:
+    """0 best .. 4 worst: working local routes beat working relays, dead last.
+
+    A healthy relay is still one network hop to another machine, and a local
+    direct route is the cheapest path to a model. Only a *failed* direct route
+    lets a relay overtake it.
+    """
+    state = _route_state(model_id)
+    if state is False:
+        return 4
+    if _is_direct_route(model_id):
+        return 0 if state is True else 1
+    return 2 if state is True else 3
 
 
 def _is_direct_route(model_id: str) -> bool:
@@ -370,14 +431,9 @@ def resolve_candidates(model: str, catalog: dict) -> list[str]:
 
 
 def _order_candidates(model_ids: list[str]) -> list[str]:
-    """Healthy routes first, then local direct routes, dead ones last."""
-    def score(model_id: str) -> tuple[int, int]:
-        state = _route_state(model_id)
-        health_rank = 0 if state is True else (2 if state is False else 1)
-        route_rank = 0 if _is_direct_route(model_id) else 1
-        return (health_rank, route_rank)
+    """Best path first: working local route, local guess, working relay, dead."""
     ordered = sorted(enumerate(model_ids),
-                     key=lambda pair: (score(pair[1]), pair[0]))
+                     key=lambda pair: (_route_priority(pair[1]), pair[0]))
     return [model_id for _, model_id in ordered]
 
 
@@ -760,7 +816,7 @@ def _model_entry(model_id: str, display: str) -> dict:
 
 
 def _order_model_ids(model_ids: list[str]) -> list[str]:
-    """Best-first ordering for a phone picker: healthy, then direct, dead last.
+    """Best-first ordering for a phone picker: local routes, then relays, dead last.
 
     The upstream lists routes in stack order, and the relay route is often
     first while also being the one that hangs. A phone client preselects the
@@ -768,11 +824,8 @@ def _order_model_ids(model_ids: list[str]) -> list[str]:
     """
     index_of = {model_id: i for i, model_id in enumerate(model_ids)}
 
-    def score(model_id: str) -> tuple[int, int, int]:
-        state = _route_state(model_id)
-        health_rank = 0 if state is True else (2 if state is False else 1)
-        route_rank = 0 if _is_direct_route(model_id) else 1
-        return (health_rank, route_rank, index_of.get(model_id, 0))
+    def score(model_id: str) -> tuple[int, int]:
+        return (_route_priority(model_id), index_of.get(model_id, 0))
 
     return sorted(model_ids, key=score)
 
@@ -991,6 +1044,16 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                        or [entry["model"]])[:MAX_ROUTE_ATTEMPTS]
         if request.path.rstrip("/") != "/v1/messages":
             targets = targets[:1]  # only model calls get the fallback tour
+        # Every candidate already failed recently: answering now is honest and
+        # instant, instead of making the phone wait out another 180 s timeout.
+        if (entry["model"] and targets
+                and all(_route_state(target) is False for target in targets)):
+            stats["failed"] += 1
+            stats["last_error"] = (f"all routes for {entry['model']} known "
+                                   "unreachable")
+            return fail(503, "overloaded_error",
+                        f"没有可用路由：{entry['model']} 的候选路由近期都失败过，"
+                        "等中继恢复后自动重试（10 分钟窗口）")
         timeout_s = float(cfg.get("upstream_timeout_s")
                           or DEFAULT_UPSTREAM_TIMEOUT_S)
         # One budget for the whole call, shared by every route attempt: the
@@ -1720,6 +1783,12 @@ async def _openai_chat(request: web.Request) -> web.StreamResponse:
         catalog = await catalog_async(cfg, request.app[SESSION])
         targets = (resolve_candidates(requested, catalog)
                    or [requested])[:MAX_ROUTE_ATTEMPTS]
+        if targets and all(_route_state(target) is False for target in targets):
+            stats["failed"] += 1
+            stats["last_error"] = (f"all routes for {requested} known "
+                                   "unreachable")
+            return fail(503, f"没有可用路由：{requested} 的候选路由近期都失败过，"
+                             "等中继恢复后自动重试（10 分钟窗口）", "api_error")
         timeout_s = float(cfg.get("upstream_timeout_s")
                           or DEFAULT_UPSTREAM_TIMEOUT_S)
         deadline = time.monotonic() + timeout_s
@@ -1867,6 +1936,7 @@ async def _health(request: web.Request) -> web.Response:
          "last_error": stats.get("last_error", ""),
          "upstream_timeout_s": cfg.get("upstream_timeout_s"),
          "routes": health,
+         "relay_prefixes": relay_prefix_health(),
          "stats": stats}, headers=dict(CORS_HEADERS))
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -1936,6 +2006,9 @@ min-height:20px}
   <label><input type="checkbox" id="stream" checked> 流式显示（SSE）</label>
   <button id="send">发送测试</button>
   <div id="result" class="result"></div>
+  <button id="tooltest" class="ghost" style="width:100%;margin-top:10px;padding:9px">
+    演示工具调用（两轮：模型调用工具 → 回传结果 → 最终回答）</button>
+  <div id="toolresult" class="result"></div>
 </div>
 
 <div class="card">
@@ -2129,6 +2202,64 @@ min-height:20px}
     }).then(function () {
       btn.disabled = false; btn.textContent = '发送测试'; health();
     });
+  });
+
+  // Tool-call demo: two real round trips through the gateway, from the phone.
+  // Newlines are joined with String.fromCharCode(10): writing a backslash-n
+  // here would be expanded by the Python template and break the whole script.
+  var NL = String.fromCharCode(10);
+  document.getElementById('tooltest').addEventListener('click', async function () {
+    var btn = this;
+    var out = document.getElementById('toolresult');
+    var model = currentModel();
+    if (!model) { out.textContent = '先选一个模型（需支持 function calling）'; return; }
+    var label = btn.textContent;
+    btn.disabled = true; btn.textContent = '执行中…';
+    var tools = [{type: 'function', function: {name: 'get_time',
+      description: '查询某个城市的当前时间',
+      parameters: {type: 'object', properties: {city: {type: 'string'}},
+                   required: ['city']}}}];
+    var base = {model: model, max_tokens: 300, tools: tools,
+                tool_choice: 'auto'};
+    var headers = {'content-type': 'application/json',
+                   'authorization': 'Bearer ' + TOKEN};
+    var prompt = '现在北京几点？请调用 get_time 工具，city 传 Beijing。';
+    try {
+      out.textContent = '1) 请求模型调用 get_time…';
+      var r1 = await fetch('/v1/chat/completions', {method: 'POST', headers: headers,
+        body: JSON.stringify(Object.assign({}, base,
+          {messages: [{role: 'user', content: prompt}]}))});
+      var j1 = await r1.json();
+      var msg = ((j1.choices || [])[0] || {}).message || {};
+      var calls = msg.tool_calls || [];
+      if (!calls.length) {
+        out.textContent = ['模型没有发起工具调用（该模型可能不支持）。',
+                           '返回内容：',
+                           msg.content || JSON.stringify(j1).slice(0, 300)].join(NL);
+        return;
+      }
+      var call = calls[0];
+      var now = new Date().toLocaleString();
+      out.textContent = ['1) 模型发起 ' + call.function.name + '(' +
+                         call.function.arguments + ')',
+                         '2) 回传工具结果…'].join(NL);
+      var r2 = await fetch('/v1/chat/completions', {method: 'POST', headers: headers,
+        body: JSON.stringify(Object.assign({}, base, {messages: [
+          {role: 'user', content: prompt},
+          {role: 'assistant', content: null, tool_calls: [call]},
+          {role: 'tool', tool_call_id: call.id,
+           content: now + '（Asia/Shanghai）'}
+        ]}))});
+      var j2 = await r2.json();
+      var final = (((j2.choices || [])[0] || {}).message || {}).content || '（空）';
+      out.innerHTML = '<span class="ok">工具调用通过</span>' + NL +
+        esc('1) ' + call.function.name + '(' + call.function.arguments + ')') +
+        NL + esc('2) 回传：' + now) + NL + esc('3) 模型最终回答：' + NL + final);
+    } catch (e) {
+      out.textContent = '失败：' + e;
+    } finally {
+      btn.disabled = false; btn.textContent = label;
+    }
   });
 
   var count = document.getElementById('model');
