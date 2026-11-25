@@ -1348,6 +1348,21 @@ def cmd_models(args) -> int:
         store.close()
 
 
+def _watch_baseline(samples: list[dict]) -> tuple[int, dict]:
+    """找出计数器最后一次归零的位置，返回（重启次数，基线样本）。
+
+    计数器是进程内的，网关重启就归零。直接拿末样本减首样本会算出负数
+    （实测出现过「新增失败 -2」这种看不懂的数）。所以以「最后一次重启之后
+    的第一个样本」当基线；没重启过就是第一个样本。
+    """
+    restart_at = [index for index, (prev, cur)
+                  in enumerate(zip(samples, samples[1:]))
+                  if cur["ok"] < prev["ok"] or cur["failed"] < prev["failed"]]
+    if not restart_at:
+        return 0, samples[0]
+    return len(restart_at), samples[restart_at[-1] + 1]
+
+
 def _models_watch(store, args) -> int:
     """持续采样本机网关，回答「跑久了会不会漂」。
 
@@ -1466,13 +1481,18 @@ def _models_watch(store, args) -> int:
         return 6
     models_were = [s["models"] for s in samples]
     chats = [s["chat_ms"] for s in samples if "chat_ms" in s]
+    restarts, base = _watch_baseline(samples)
+    if restarts:
+        anomalies.append(
+            f"观测期间网关重启过 {restarts} 次（计数归零，增量按重启后计）")
     summary = {
         "samples": len(samples),
         "seconds": samples[-1]["t"],
         "models_min": min(models_were),
         "models_max": max(models_were),
-        "failed_total": samples[-1]["failed"] - samples[0]["failed"],
-        "rejected_total": samples[-1]["rejected"] - samples[0]["rejected"],
+        "restarts": restarts,
+        "failed_total": samples[-1]["failed"] - base["failed"],
+        "rejected_total": samples[-1]["rejected"] - base["rejected"],
         "active_max": max(s["active"] for s in samples),
         "chat_p50_ms": sorted(chats)[len(chats) // 2] if chats else None,
         "chat_max_ms": max(chats) if chats else None,
@@ -1483,6 +1503,9 @@ def _models_watch(store, args) -> int:
         emit({"ok": not anomalies, "summary": summary, "samples": samples}, True)
     else:
         print(f"样本 {summary['samples']} 个，共 {summary['seconds']}s")
+        if summary["restarts"]:
+            print(f"注意: 观测期间网关重启过 {summary['restarts']} 次，"
+                  "增量已按重启后重算")
         print(f"模型数 {summary['models_min']}–{summary['models_max']}，"
               f"active 峰值 {summary['active_max']}，"
               f"新增失败 {summary['failed_total']}，"

@@ -106,6 +106,43 @@ class DoctorProtocolCoverageTests(unittest.TestCase):
                 self.assertIsNone(row["ok"], row)
 
 
+class WatchBaselineTests(unittest.TestCase):
+    """观测期间网关重启会让计数器归零，增量不能直接相减。
+
+    实测出现过「新增失败 -2」这种看不懂的数：窗口内重启过，末样本减首样本
+    就成了负数。基线应取「最后一次重启之后的第一个样本」。
+    """
+
+    @staticmethod
+    def _sample(t: int, ok: int, failed: int) -> dict:
+        return {"t": t, "ok": ok, "failed": failed, "models": 11,
+                "catalog": 39, "rejected": 0, "active": 0,
+                "dead_direct": 0, "listening": True}
+
+    def test_steady_window_uses_the_first_sample(self):
+        from flixcli.cli import _watch_baseline
+        samples = [self._sample(0, 10, 0), self._sample(60, 12, 1),
+                   self._sample(120, 15, 1)]
+        restarts, base = _watch_baseline(samples)
+        self.assertEqual(restarts, 0)
+        self.assertEqual(base["ok"], 10)
+
+    def test_restart_makes_the_baseline_follow_it(self):
+        from flixcli.cli import _watch_baseline
+        samples = [self._sample(0, 94, 3), self._sample(60, 95, 3),
+                   self._sample(120, 10, 1), self._sample(180, 12, 1)]
+        restarts, base = _watch_baseline(samples)
+        self.assertEqual(restarts, 1)
+        self.assertEqual(base["ok"], 10, "基线应落在重启后的第一个样本")
+
+    def test_delta_never_goes_negative_after_a_restart(self):
+        from flixcli.cli import _watch_baseline
+        samples = [self._sample(0, 94, 3), self._sample(60, 10, 1),
+                   self._sample(120, 12, 2)]
+        _, base = _watch_baseline(samples)
+        self.assertGreaterEqual(samples[-1]["failed"] - base["failed"], 0)
+
+
 class DoctorSeverityTests(unittest.TestCase):
     """对端中继坏不该让本机 doctor 报红：那是别人的问题，且网关已隐藏那些模型。"""
 
