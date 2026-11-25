@@ -1173,6 +1173,11 @@ def cmd_models(args) -> int:
                                 status_payload)
     action = getattr(args, "action", None) or "status"
     store = Store()
+    if action == "doctor":
+        try:
+            return _models_doctor(store, args)
+        finally:
+            store.close()
     if action == "list":
         try:
             rows = models_list(store)
@@ -1289,6 +1294,148 @@ def cmd_models(args) -> int:
         return 0
     finally:
         store.close()
+
+
+def _models_doctor(store, args) -> int:
+    """一条命令把整条链路体检一遍：配置 / 监听 / 上游 / 路由 / 真跑一次。
+
+    现场排障时用户只知道「手机连不上」，而原因可能在六七个环节里。这里按顺序
+    逐项给结论，并给出可执行的下一步建议。
+    """
+    import socket
+    import time
+
+    from .model_gateway import (lan_urls_named, load_config, probe,
+                                route_health, relay_prefix_health)
+
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool | None, detail: str, hint: str = "") -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail, "hint": hint})
+
+    cfg = load_config(store)
+    port = cfg["port"]
+
+    # 1. 配置
+    add("配置", True,
+        f"port={port} upstream={cfg['upstream']} "
+        f"并发={cfg.get('upstream_concurrency')} 排队={cfg.get('queue_wait_s')}s "
+        f"超时={cfg.get('upstream_timeout_s')}s "
+        f"级联令牌={'已设置' if cfg.get('upstream_token') else '未设置'}",
+        "关闭共享时先看 enabled")
+    add("共享开关", bool(cfg.get("enabled")),
+        "已开启" if cfg.get("enabled") else "未开启",
+        "flix models start 或设置页「模型共享」")
+
+    # 2. 端口监听 + 谁在听
+    listening = False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            listening = True
+    except OSError:
+        listening = False
+    add("端口监听", listening, f"127.0.0.1:{port} " +
+        ("可连" if listening else "连不上"),
+        "重启本机服务：RelayDesk.exe serve --device-port 18991 --api-port 18998")
+
+    # 3. 上游直连
+    upstream = cfg["upstream"]
+    up_ok = False
+    up_detail = ""
+    try:
+        import urllib.error
+        import urllib.request
+        started = time.monotonic()
+        req = urllib.request.Request(
+            upstream.rstrip("/") + "/v1/models",
+            headers={"anthropic-version": "2023-06-01",
+                     "x-api-key": cfg.get("upstream_token") or "relaydesk"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        rows = payload.get("data") or payload.get("models") or []
+        up_ok = bool(rows)
+        up_detail = (f"{len(rows)} 个模型，{(time.monotonic() - started) * 1000:.0f}ms")
+    except Exception as exc:  # noqa: BLE001
+        up_detail = f"{type(exc).__name__}: {exc}"
+    add("上游可读", up_ok, up_detail,
+        "cc-switch 是否在跑（默认 15721）；级联时检查对端网关是否在线")
+
+    # 4. 网关健康
+    live = probe(port, cfg["token"], timeout=3.0)
+    add("网关健康", bool(live.get("listening")),
+        f"listening={live.get('listening')} models={live.get('models', 0)}",
+        "端口在但不响应 = 进程卡死，杀掉后由看门狗拉起")
+    stats = live.get("stats") or {}
+    if stats:
+        add("请求统计", True,
+            f"ok={stats.get('ok')} failed={stats.get('failed')} "
+            f"aborted={stats.get('aborted')} rejected={stats.get('rejected')} "
+            f"active={stats.get('active')}")
+    routes = live.get("routes") or route_health()
+    dead = [k for k, v in routes.items() if not v.get("ok", True)]
+    add("路由健康", not dead,
+        f"{len(routes)} 条有记录，其中 {len(dead)} 条不通" if routes else "暂无记录")
+    prefixes = live.get("relay_prefixes") or relay_prefix_health()
+    if prefixes:
+        add("中继前缀", False, "近期失败：" + ", ".join(prefixes),
+            "对端机器/它的 VPN 是否正常；恢复后 10 分钟内自动重试")
+
+    # 5. 真跑一次
+    model = getattr(args, "model", None) or ""
+    if not model:
+        try:
+            from .model_gateway import models_list
+            rows = models_list(store)
+            model = rows[0]["short"] if rows else ""
+        except Exception:  # noqa: BLE001
+            model = ""
+    if model and live.get("listening"):
+        try:
+            import urllib.request
+            body = json.dumps({"model": model, "max_tokens": 200,
+                               "messages": [{"role": "user",
+                                             "content": "只回答两个字：通了"}]}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/messages", data=body,
+                headers={"content-type": "application/json",
+                         "x-api-key": cfg["token"],
+                         "anthropic-version": "2023-06-01"})
+            started = time.monotonic()
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            text = "".join(b.get("text", "") for b in data.get("content", [])
+                           if b.get("type") == "text")
+            add("真实补全", bool(text.strip()),
+                f"{model} -> {data.get('model')} "
+                f"{(time.monotonic() - started):.1f}s {text.strip()[:20]!r}")
+        except Exception as exc:  # noqa: BLE001
+            add("真实补全", False, f"{model}: {type(exc).__name__}: {exc}",
+                "看 /health 的 last_error，以及 flix models status")
+    else:
+        add("真实补全", None, "跳过（网关未运行或没有可用模型）")
+
+    # 6. 手机侧
+    named = lan_urls_named(port)
+    add("手机地址", bool(named),
+        "、".join(f"{r['url']}" + (f"（{r['interface']}）"
+                                  if r.get("interface") else "") for r in named))
+
+    failed = [c for c in checks if c["ok"] is False]
+    if getattr(args, "json", False):
+        emit({"ok": not failed, "checks": checks}, True)
+    else:
+        for check in checks:
+            mark = {True: "OK  ", False: "FAIL", None: "--  "}[check["ok"]]
+            print(f"[{mark}] {check['name']:<8} {check['detail']}")
+            if check["hint"] and check["ok"] is False:
+                print(f"         建议: {check['hint']}")
+        print()
+        if failed:
+            print(f"结论: {len(failed)} 项异常 -> "
+                  f"{', '.join(c['name'] for c in failed)}")
+        else:
+            print("结论: 全部正常")
+    return 0 if not failed else 6
 
 
 async def _models_serve(store, cfg) -> int:
@@ -1624,7 +1771,8 @@ def main(argv: list[str] | None = None) -> int:
     p = add("models", "LAN model gateway for phones: Anthropic Messages "
                       "proxied to the local cc-switch proxy", cmd_models)
     p.add_argument("action", nargs="?", default="status",
-                   choices=["start", "stop", "status", "token", "list"])
+                   choices=["start", "stop", "status", "token", "list",
+                            "doctor"])
     p.add_argument("--port", type=int, default=None,
                    help="listen port (default 18993)")
     p.add_argument("--upstream", default=None,
