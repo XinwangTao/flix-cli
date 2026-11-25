@@ -3,7 +3,7 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
 可执行产物见 [Releases](https://github.com/XinwangTao/flix-cli/releases)。
 
-## [未发布]
+## [v2.6.5] - 2026-11-25
 
 ### 修复
 - **已知坏路由不再让手机白等**：对端 cc-switch 能列模型但生成会挂住（2026-11-25
