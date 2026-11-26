@@ -103,9 +103,24 @@ Ok "$ahead commits ahead of main"
 
 if (-not $SkipTests) {
     Step "2/6 unit tests (a few minutes)"
+    # The bare `python` on PATH here is Anaconda's and has no flixcli/hypothesis.
+    # Resolve a venv interpreter explicitly: env override, worktree .venv, then the
+    # primary worktree's .venv, and only then whatever `python` happens to be.
+    $candidates = @(
+        $env:RELAYDESK_PYTHON,
+        (Join-Path $repo ".venv\Scripts\python.exe"),
+        (Join-Path (Split-Path -Parent $repo) "flix-cli\.venv\Scripts\python.exe")
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    if ($candidates.Count -gt 0) {
+        $pyExe = $candidates[0]
+    } else {
+        $pyExe = "python"
+        Warn "no venv found; using bare 'python' (may lack flixcli/hypothesis)"
+    }
+    Ok "tests with $pyExe"
     $env:PYTHONPATH = "src"
     $log = Join-Path $env:TEMP "relaydesk-release-tests.log"
-    & python -m pytest tests -q --ignore=tests/e2e.py --ignore=tests/test_autoupdate_macos.py *> $log
+    & $pyExe -m pytest tests -q --ignore=tests/e2e.py --ignore=tests/test_autoupdate_macos.py *> $log
     $code = $LASTEXITCODE
     $tail = Get-Content $log -Tail 12
     Write-Host ($tail | Out-String)
