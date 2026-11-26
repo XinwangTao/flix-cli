@@ -106,13 +106,18 @@ if (-not $SkipTests) {
     # The bare `python` on PATH here is Anaconda's and has no flixcli/hypothesis.
     # Resolve a venv interpreter explicitly: env override, worktree .venv, then the
     # primary worktree's .venv, and only then whatever `python` happens to be.
+    # NOTE: wrap in @() — a pipeline that yields ONE item returns a bare string,
+    # and indexing that gives you the first character ("F"), which then gets run
+    # as a command. That is exactly what happened on the first attempt.
     $candidates = @(
-        $env:RELAYDESK_PYTHON,
-        (Join-Path $repo ".venv\Scripts\python.exe"),
-        (Join-Path (Split-Path -Parent $repo) "flix-cli\.venv\Scripts\python.exe")
-    ) | Where-Object { $_ -and (Test-Path $_) }
+        @(
+            $env:RELAYDESK_PYTHON,
+            (Join-Path $repo ".venv\Scripts\python.exe"),
+            (Join-Path (Split-Path -Parent $repo) "flix-cli\.venv\Scripts\python.exe")
+        ) | Where-Object { $_ -and (Test-Path $_) }
+    )
     if ($candidates.Count -gt 0) {
-        $pyExe = $candidates[0]
+        $pyExe = [string]$candidates[0]
     } else {
         $pyExe = "python"
         Warn "no venv found; using bare 'python' (may lack flixcli/hypothesis)"
