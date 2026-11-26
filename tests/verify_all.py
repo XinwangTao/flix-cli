@@ -66,6 +66,7 @@ def main() -> int:
     step("文档命令自检", ["scripts/check_doc_commands.py"], env_local)
     step("文档环境变量自检", ["scripts/check_doc_env_vars.py"], env_local)
     step("控制字符自检", ["scripts/check_control_chars.py"], env_local)
+    step("Markdown 结构自检", ["scripts/check_markdown.py"], env_local)
     step("缺失 import 自检", ["scripts/check_missing_imports.py"], env_local)
     step("路径转义自检", ["scripts/check_path_escapes.py"], env_local)
     step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)

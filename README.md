@@ -88,8 +88,8 @@ daemon 没有命令行参数，靠这一项）。对端设备通道不通时，�
 | WebRTC 信令面（offer/answer/ice/hangup） | REST `/webrtc/signal`、`/api/webrtc/*` | — | flixcli 间 [compat] |
 | Desktop API（self/devices/settings/events SSE/send-text） | `http://127.0.0.1:8898` | flix_status | 形状对齐 |
 | Windows 桌面控制台 | `flix gui`（PySide6 Essentials） | — | 自有 GUI |
-| Android ADB 设备/报告 | `flix adb devices|report` | flix_adb_devices / flix_adb_report | 本机 USB/无线 ADB |
-| ADB 文件往返 | `flix adb push|pull` | flix_adb_push / flix_adb_pull | 本机授权设备 |
+| Android ADB 设备/报告 | `flix adb devices` / `flix adb report` | flix_adb_devices / flix_adb_report | 本机 USB/无线 ADB |
+| ADB 文件往返 | `flix adb push` / `flix adb pull` | flix_adb_push / flix_adb_pull | 本机授权设备 |
 
 ## AI 接入（MCP）
 
