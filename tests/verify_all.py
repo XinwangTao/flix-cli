@@ -67,6 +67,7 @@ def main() -> int:
     step("文档环境变量自检", ["scripts/check_doc_env_vars.py"], env_local)
     step("控制字符自检", ["scripts/check_control_chars.py"], env_local)
     step("缺失 import 自检", ["scripts/check_missing_imports.py"], env_local)
+    step("路径转义自检", ["scripts/check_path_escapes.py"], env_local)
     step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)
     step("配置文件语法自检", ["scripts/check_config_syntax.py"], env_local)
     # 元检查：给每个检查器注入已知错误，确认它真的会失败（恒绿的网比没有更糟）
