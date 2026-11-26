@@ -376,6 +376,10 @@ CATALOG_REFRESH_S = 90.0
 # 个死中继，约 7 秒后才收敛；用户此时打开选择器必然踩坑）。
 _WARM_STATE: dict[str, float] = {"done_at": 0.0}
 
+# 上游目录回了非 JSON（中间代理插的错误页）的次数。只用于诊断，
+# 不参与路由决策——出现在 /health 的 last_error 里就够定位了。
+_MODELS_BAD_BODY: dict[str, int] = {}
+
 
 async def _warm_catalog(app: web.Application) -> None:
     """Keep the catalog and the relay health fresh for the life of the process.
@@ -1139,7 +1143,11 @@ def _normalize_models_payload(payload: bytes) -> bytes:
     try:
         data = json.loads(payload)
     except (ValueError, UnicodeDecodeError):
-        return payload
+        # 上游塞了非 JSON（中间代理的错误页）。原样透传会让手机的下拉框
+        # 拿到一段 HTML 并解析失败；这里换成明确的「空目录」，客户端至少
+        # 能正常渲染成「暂无模型」。详细原因在 /health 的 last_error 里。
+        _MODELS_BAD_BODY["n"] = _MODELS_BAD_BODY.get("n", 0) + 1
+        return json.dumps({"object": "list", "data": []}).encode()
     rows = data.get("data") if isinstance(data, dict) else None
     if isinstance(rows, list) and rows and all(
             isinstance(row, dict) and row.get("id") for row in rows):
@@ -1167,7 +1175,10 @@ def _normalize_models_payload(payload: bytes) -> bytes:
         return json.dumps(out, ensure_ascii=False).encode("utf-8")
     catalog = _parse_catalog(data)
     if not catalog["ids"]:
-        return payload
+        # 上游给了合法 JSON 但没有可识别的模型（`{}`、`{"data": []}`、或
+        # 完全不认识的形状）。统一成标准的空列表：客户端期望 `data` 是数组，
+        # 直接把 `{}` 透过去会让某些手机 App 的下拉框崩在解析上。
+        return json.dumps({"object": "list", "data": []}).encode()
     ordered = visible_model_ids(
         catalog, pending_relays_hidden=not _WARM_STATE["done_at"])
     out = {
