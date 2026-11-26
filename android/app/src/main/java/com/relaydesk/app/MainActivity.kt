@@ -173,8 +173,8 @@ class MainActivity : Activity() {
     }
 
     private fun dlgTheme(): Int = if (wantsLightTheme())
-        android.R.style.Theme_Material_Light_Dialog_Alert
-    else android.R.style.Theme_Material_Dialog_Alert
+        R.style.Theme_RelayDesk_Dialog_Light
+    else R.style.Theme_RelayDesk_Dialog
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(if (wantsLightTheme()) R.style.Theme_RelayDesk_Light else R.style.Theme_RelayDesk)
@@ -1330,12 +1330,28 @@ class MainActivity : Activity() {
 
     private fun manualAddDialog() {
         val input = EditText(this).apply {
-            hint = "IP:端口（默认 8891）"
+            hint = "192.168.1.20:8891"
+            setHintTextColor(getColor(R.color.textMuted))
             setTextColor(getColor(R.color.textPrimary))
+            textSize = Type.BODY
+            includeFontPadding = false
+            background = outlined(getColor(R.color.bgBubbleIn),
+                                  getColor(R.color.divider), dp(Radius.FIELD))
+            setPadding(dp(Dp.LG), dp(12), dp(Dp.LG), dp(12))
+            setSingleLine()
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            addView(input)
+            addView(label("留空端口则用 8891；不确定就带上端口。",
+                          Type.META, getColor(R.color.textMuted)).apply {
+                setPadding(dp(Dp.XS), dp(Dp.SM), 0, 0)
+            })
         }
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("手动添加设备")
-            .setView(input)
+            .setView(body)
             .setPositiveButton("添加") { _, _ ->
                 val raw = input.text.toString().trim().ifEmpty { return@setPositiveButton }
                 val (ip, port) = if (raw.contains(":")) {
