@@ -242,6 +242,16 @@ class Store:
                 elif _fresher(row, current):
                     by_key[key] = row
         rows = [*by_key.values(), *without_ip]
+        # 同一地址若有一台设备在线，其它同地址的**离线**行都是被取代的旧身份
+        # （换过 state 目录、伪造 announce、历史测试数据）。留着它们，界面上就是
+        # 一串同名设备，用户点到离线那条只会看到发送失败。
+        from .presence import is_online
+        online_ips = {(r.get("ip") or "").strip() for r in rows
+                      if is_online(r)}
+        if online_ips:
+            rows = [r for r in rows
+                    if is_online(r)
+                    or (r.get("ip") or "").strip() not in online_ips]
         # 同一台机器上 Flix 与 RelayDesk 的默认别名往往一样（都用机器名），界面上
         # 就是两行同名设备，点错就发给了另一个产品。给同名不同端口的行加端口后缀。
         seen_alias: dict[tuple[str, str], int] = {}
