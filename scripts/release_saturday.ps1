@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Saturday release: merge the feature branch into main (squash), tag, push.
 
@@ -277,12 +277,23 @@ $msgFile = Join-Path $PSScriptRoot "release_message.txt"
 Ok "committed"
 $merged = (git -C $target log --oneline -1)
 Write-Host "   $merged"
-$tagOut = & git tag -a $Version -m "RelayDesk $Version" 2>&1
+# 必须在 $target（main 所在 worktree）里打 tag。之前漏了 -C，tag 打在了特性
+# worktree 的 HEAD 上——树内容虽然一样，但 tag 指向的不是 main 的提交，
+# 推出去 Release 就挂在一个游离提交上。
+$tagOut = & git -C $target -c user.name="陶鑫旺" `
+    -c user.email="taoxinwang@example.com" `
+    tag -a $Version -m "RelayDesk $Version" 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($tagOut | Out-String) -ForegroundColor Red
     Die "tag failed"
 }
-Ok "tagged $Version"
+# 打完立刻核对：tag 必须指向 main 的 HEAD。
+$tagCommit = (& git -C $target rev-parse "$Version^{commit}" 2>&1 | Out-String).Trim()
+$headCommit = (& git -C $target rev-parse HEAD 2>&1 | Out-String).Trim()
+if ($tagCommit -ne $headCommit) {
+    Die ("tag $Version points at $tagCommit but main is at $headCommit")
+}
+Ok "tagged $Version (-> $($headCommit.Substring(0, 7)))"
 
 # Verify the merged tree really carries no token before pushing.
 $leak = ""
