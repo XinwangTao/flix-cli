@@ -43,7 +43,7 @@ object Dp {
 object Radius {
     const val CHIP = 8
     const val CARD = 16
-    const val BUBBLE = 18
+    const val BUBBLE = 20
     const val BUBBLE_TAIL = 6
     const val FIELD = 22
     const val CIRCLE = 999

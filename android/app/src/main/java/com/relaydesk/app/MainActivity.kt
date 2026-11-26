@@ -73,6 +73,7 @@ class MainActivity : Activity() {
     // chat screen
     private lateinit var chatScreen: LinearLayout
     private lateinit var chatTitle: TextView
+    private lateinit var chatAvatar: TextView
     private lateinit var chatSubtitle: TextView
     private lateinit var pairButton: Button
     private lateinit var atButton: TextView
@@ -465,50 +466,91 @@ class MainActivity : Activity() {
         }
         val chatHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(12), dp(16), dp(12))
+            setPadding(dp(Dp.SM), dp(10), dp(Dp.MD), dp(10))
             setBackgroundColor(getColor(R.color.bgHeader))
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(60)
         }
         val back = TextView(this).apply {
-            text = "‹"; setTextColor(getColor(R.color.textPrimary)); textSize = 24f
+            text = "‹"
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 26f
             gravity = Gravity.CENTER
-            background = tappable(getColor(R.color.iconBg), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                rightMargin = dp(8)
+            includeFontPadding = false
+            background = roundRect(getColor(R.color.iconBg), dp(Radius.CIRCLE))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                rightMargin = dp(Dp.SM)
             }
         }
         back.setOnClickListener { closeChat() }
+        // 顶栏头像与列表里的头像同源同形，进出会话时视觉是连续的。
+        chatAvatar = TextView(this).apply {
+            text = "?"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            background = circle(getColor(R.color.accent))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                rightMargin = dp(10)
+            }
+        }
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         chatTitle = TextView(this).apply {
-            setTextColor(getColor(R.color.textPrimary)); textSize = 17f; setTypeface(typeface, Typeface.BOLD)
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 16.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
         }
-        chatSubtitle = TextView(this).apply { setTextColor(getColor(R.color.textMuted)); textSize = 12f }
+        chatSubtitle = TextView(this).apply {
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.META + 0.5f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+            includeFontPadding = false
+        }
         titles.addView(chatTitle); titles.addView(chatSubtitle)
         // Tapping the title opens group management (rename / members / leave).
         titles.setOnClickListener {
             if (currentGroup != null) groupManageDialog() else toast("单聊没有群设置")
         }
         pairButton = Button(this).apply {
-            text = "配对"; textSize = 13f
-            setTextColor(Color.WHITE); backgroundTintList = android.content.res
-                .ColorStateList.valueOf(getColor(R.color.accent))
-            setPadding(dp(18), dp(4), dp(18), dp(4))
+            text = "配对"
+            textSize = 12.5f
+            setTextColor(getColor(R.color.textOnAccent))
+            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                getColor(R.color.accent))
+            setPadding(dp(14), 0, dp(14), 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32))
         }
         pairButton.setOnClickListener { pairCurrent() }
         val searchToggle = TextView(this).apply {
-            text = "⌕"; setTextColor(getColor(R.color.textPrimary)); textSize = 19f
+            text = "⌕"
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 19f
             gravity = Gravity.CENTER
-            background = tappable(getColor(R.color.iconBg), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                leftMargin = dp(6)
+            includeFontPadding = false
+            background = roundRect(getColor(R.color.iconBg), dp(Radius.CIRCLE))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                leftMargin = dp(Dp.SM)
             }
         }
         searchToggle.setOnClickListener { toggleSearch() }
-        chatHeader.addView(back); chatHeader.addView(titles)
-        chatHeader.addView(searchToggle); chatHeader.addView(pairButton)
+        chatHeader.addView(back)
+        chatHeader.addView(chatAvatar)
+        chatHeader.addView(titles)
+        chatHeader.addView(searchToggle)
+        chatHeader.addView(pairButton)
 
         transferState = TextView(this).apply {
             setTextColor(getColor(R.color.accent)); textSize = 12f
@@ -1162,83 +1204,84 @@ class MainActivity : Activity() {
             val name = group.optString("name").ifEmpty { "群聊" }
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                background = roundRect(getColor(R.color.bgPanel), dp(14))
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = if (dualPane && currentGroup?.optString("id") == gid)
+                    outlined(getColor(R.color.selectedBg), getColor(R.color.accent),
+                             dp(Radius.CARD), dp(2))
+                else
+                    roundRect(getColor(R.color.bgPanel), dp(Radius.CARD))
+                setPadding(dp(Dp.MD), dp(Dp.MD), dp(Dp.MD), dp(Dp.MD))
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(4))
+                minimumHeight = dp(Dp.ROW_MIN)
+                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(Dp.SM))
             }
-            if (dualPane && currentGroup?.optString("id") == gid) {
-                (row.background as android.graphics.drawable.GradientDrawable)
-                    .setStroke(dp(2), getColor(R.color.accent))
-            }
-            row.addView(TextView(this@MainActivity).apply {
-                text = "群"; setTextColor(Color.WHITE); textSize = 15f
-                setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            row.addView(label("群", 15f, Color.WHITE, bold = true,
+                               gravity = Gravity.CENTER).apply {
                 background = circle(avatarColor(gid))
-                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             })
             val textColumn = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, dp(8), 0)
+                setPadding(dp(Dp.MD), 0, dp(Dp.SM), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val titleRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            titleRow.addView(TextView(this@MainActivity).apply {
-                text = name; setTextColor(getColor(R.color.textPrimary)); textSize = 15f
-                setTypeface(typeface, Typeface.BOLD); maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = dp(200)
-            })
+            titleRow.addView(label(name, Type.TITLE, getColor(R.color.textPrimary),
+                                   bold = true).apply { maxWidth = dp(150) })
             if (group.optInt("pinned") > 0) {
-                titleRow.addView(TextView(this@MainActivity).apply {
-                    text = "置顶"; textSize = 10f
-                    setTextColor(getColor(R.color.accent))
-                    setPadding(dp(8), dp(2), 0, 0)
+                titleRow.addView(View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(6), 1)
                 })
+                titleRow.addView(chip("置顶", getColor(R.color.accent),
+                                      getColor(R.color.selectedBg)))
             }
-            titleRow.addView(TextView(this@MainActivity).apply {
-                text = if (group.optLong("leftAt", 0L) > 0) "已退出"
-                       else "${group.optInt("memberCount")} 人"
-                textSize = 10f
-                setTextColor(getColor(R.color.textMuted))
-                setPadding(dp(8), dp(2), 0, 0)
+            titleRow.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(6), 1)
             })
+            val leftGroup = group.optLong("leftAt", 0L) > 0
+            titleRow.addView(chip(
+                if (leftGroup) "已退出" else "${group.optInt("memberCount")} 人",
+                if (leftGroup) getColor(R.color.danger) else getColor(R.color.chipText),
+                getColor(R.color.chipBg)))
             textColumn.addView(titleRow)
-            textColumn.addView(TextView(this@MainActivity).apply {
-                text = groupPreview(group.optString("id"))
-                setTextColor(getColor(R.color.textMuted)); textSize = 12f
-                maxLines = 1; setPadding(0, dp(3), 0, 0)
-                ellipsize = android.text.TextUtils.TruncateAt.END
+            textColumn.addView(label(groupPreview(gid), Type.PREVIEW,
+                                     getColor(R.color.chipText)).apply {
+                setPadding(0, dp(Dp.XS), 0, 0)
             })
             row.addView(textColumn)
 
             val rightColumn = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.END
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+                minimumWidth = dp(48)
             }
             val last = store.groupLastMessage(gid)
             val lastTime = last?.optLong("time", 0L) ?: 0L
             rightColumn.addView(TextView(this@MainActivity).apply {
                 text = if (lastTime > 0) shortTime(lastTime) else ""
-                setTextColor(getColor(R.color.textMuted)); textSize = 10f
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.END }
+                textSize = Type.META
+                setTextColor(getColor(R.color.textMuted))
+                gravity = Gravity.END
+                maxLines = 1
+                ellipsize = null
+                includeFontPadding = false
             })
-            val unread = if (group.optLong("leftAt", 0L) > 0) 0 else store.groupUnread(gid,
+            val unread = if (leftGroup) 0 else store.groupUnread(gid,
                 fingerprint, prefs.getLong("lastread_group_$gid", 0L))
             if (unread > 0) {
-                rightColumn.addView(TextView(this@MainActivity).apply {
-                    text = if (unread > 99) "99+" else unread.toString()
-                    setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
-                    background = circle(getColor(R.color.accent))
-                    minWidth = dp(18); minHeight = dp(18)
-                    setPadding(dp(5), dp(2), dp(5), dp(2))
+                rightColumn.addView(label(
+                    if (unread > 99) "99+" else unread.toString(),
+                    Type.MICRO, getColor(R.color.textOnAccent), bold = true,
+                    gravity = Gravity.CENTER).apply {
+                    background = roundRect(getColor(R.color.accent), dp(Radius.CIRCLE))
+                    minWidth = dp(20); minHeight = dp(20)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(6); gravity = Gravity.END
+                        topMargin = dp(Dp.XS); gravity = Gravity.END
                     }
                 })
             }
@@ -1832,6 +1875,8 @@ class MainActivity : Activity() {
             val fresh = store.group(group.optString("id")) ?: group
             currentGroup = fresh
             chatTitle.text = fresh.optString("name").ifEmpty { "群聊" }
+            chatAvatar.text = "群"
+            chatAvatar.background = circle(getColor(R.color.accent))
             val members = store.groupMembers(fresh.optString("id"))
             if (fresh.optLong("leftAt", 0L) > 0) {
                 chatSubtitle.text = "已退出群聊 · 历史只读"
@@ -1851,6 +1896,13 @@ class MainActivity : Activity() {
         val fresh = store.devices().firstOrNull { it.optString("fingerprint") == fp } ?: peer
         currentPeer = fresh
         chatTitle.text = fresh.optString("alias").ifEmpty { fp.take(8) }
+        chatAvatar.text = (fresh.optString("alias").ifEmpty { fp }).take(1).uppercase()
+        // 顶栏头像跟着列表走：同一个指纹同一个色，同一个在线状态同一个环。
+        chatAvatar.background = if (isOnline(fresh))
+            ring(avatarColor(fp), getColor(R.color.online))
+        else
+            circle(avatarColor(fp))
+        chatAvatar.alpha = if (isOnline(fresh)) 1f else 0.6f
         val online = if (isOnline(fresh)) "在线" else seenText(fresh)
         chatSubtitle.text = "$online · ${fresh.optString("ip")}"
         chatSubtitle.setTextColor(if (isOnline(fresh)) getColor(R.color.online)
@@ -2019,14 +2071,21 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val msg = items[position]
             val outgoing = msg.optString("from") == fingerprint
-            val wrap = convertView as? FrameLayout ?: FrameLayout(this@MainActivity)
-            wrap.removeAllViews()
+            // 外层竖排：上面气泡/图片，下面时间小字。时间从气泡里拿出来后，
+            // 正文宽度不再被时间占掉，同一句话不会因为时间换行。
+            val outer = convertView as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            outer.removeAllViews()
+            val wrap = FrameLayout(this@MainActivity)
             val failed = msg.optInt("status") == 2
             if (msg.optInt("type") != Wire.TYPE_TEXT &&
                 Media.isImage(msg.optString("fileName")) &&
                 msg.optString("filePath").isNotEmpty()) {
                 bindImageBubble(wrap, msg, outgoing)
-                return wrap
+                outer.addView(wrap)
+                outer.addView(timeLine(msg, outgoing))
+                return outer
             }
             val bubble = TextView(this@MainActivity).apply {
                 textSize = Type.BODY
@@ -2062,7 +2121,24 @@ class MainActivity : Activity() {
                 true
             }
             wrap.addView(bubble)
-            return wrap
+            outer.addView(wrap)
+            outer.addView(timeLine(msg, outgoing))
+            return outer
+        }
+
+        /** 时间放在气泡下方：正文不被时间挤，读起来也更像聊天软件。 */
+        private fun timeLine(msg: JSONObject, outgoing: Boolean): TextView {
+            val stamp = timeFormat.format(Date(msg.optLong("time")))
+            return TextView(this@MainActivity).apply {
+                text = if (outgoing) "$stamp · 已送达" else stamp
+                textSize = Type.MICRO
+                setTextColor(getColor(R.color.textMuted))
+                gravity = if (outgoing) Gravity.END else Gravity.START
+                maxLines = 1
+                ellipsize = null
+                includeFontPadding = false
+                setPadding(dp(28), dp(1), dp(28), dp(6))
+            }
         }
     }
 
@@ -2130,10 +2206,10 @@ class MainActivity : Activity() {
                 msg.optString("filePath").isNotEmpty() -> " · 已保存，点按打开"
                 else -> " · 已接收"
             }
-            "▤  ${msg.optString("fileName")}\n${formatSize(msg.optLong("fileSize"))}$state\n$time"
+            "▤  ${msg.optString("fileName")}\n${formatSize(msg.optLong("fileSize"))}$state"
         } else {
             msg.optString("text") +
-                (if (failed(outgoing, status)) "\n⚠ 发送失败 · 点按重试" else "") + "\n$time"
+                (if (failed(outgoing, status)) "\n⚠ 发送失败 · 点按重试" else "")
         }
     }
 
