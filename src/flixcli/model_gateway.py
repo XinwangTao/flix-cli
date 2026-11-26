@@ -1562,6 +1562,31 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                                 _store_catalog(cfg["upstream"].rstrip("/"),
                                                _parse_catalog(json.loads(payload)))
                             payload = _normalize_models_payload(payload)
+                        # 上游可能"状态码 200 但内容不是 JSON"——常见于中间 LB
+                        # 塞进来的一张 HTML 错误页（第 126 轮见过 `Server: volcalb`
+                        # 的 HTML 504），也见过直接空体。原样转发会让客户端
+                        # 收到「200 但没有内容」，比明确的错误更难排查。
+                        # 只在非流式、且是补全类路径时校验；合法 JSON 不会误杀。
+                        if (upstream.status < 400
+                                and request.path.rstrip("/") in
+                                ("/v1/messages", "/v1/chat/completions")):
+                            body_ok = False
+                            if payload:
+                                with contextlib.suppress(ValueError,
+                                                         UnicodeDecodeError):
+                                    body_ok = isinstance(
+                                        json.loads(payload), dict)
+                            if not body_ok:
+                                stats["failed"] += 1
+                                stats["last_error"] = (
+                                    f"upstream answered {upstream.status} with a "
+                                    f"non-JSON body ({len(payload)} bytes)")
+                                return fail(
+                                    502, "api_error",
+                                    "上游返回了 HTTP 200 但内容不是 JSON "
+                                    f"（{len(payload)} 字节）——通常是中间的负载均衡"
+                                    "或代理插了一张错误页。稍后重试；持续出现请检查 "
+                                    "cc-switch 与它背后的服务")
                         out_headers.pop("content-type", None)
                         entry["status"] = upstream.status
                         # aiohttp rejects a charset inside `content_type`, so the
