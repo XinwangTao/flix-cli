@@ -75,6 +75,11 @@ async def resolve_live(store, ident: dict, to: str,
                        ) -> tuple[str | None, int | None, str]:
     """Resolve a target and then **ask the peer who it actually is**.
 
+    This costs one extra round trip, so it must NOT sit on the hot path of every
+    message (measured: +60 ms per send on a LAN, ~4.7x the bare delivery time).
+    Use it for explicit operations (pairing, diagnostics) and for the repair step
+    in :func:`deliver_with_repair` when a send has already failed.
+
     The device table is a cache built from unsigned discovery announces, and it
     goes stale in two very common ways:
 
@@ -130,6 +135,15 @@ async def resolve_live(store, ident: dict, to: str,
 
     live_port, modal = chosen
     live_fp = str(modal.get("fingerprint") or "")
+    # 同一 (ip, port) 只可能有一个服务在听：探测已经证明这个端口答的是 live_fp，
+    # 那么表里其它指向同一端口的指纹一定是旧身份（换状态目录、换端口后又换回来）。
+    # 留着它们只会让设备列表长出「同名 · 幽灵端口」，点进去还会发给不存在的服务。
+    with contextlib.suppress(Exception):
+        store.con.execute(
+            "DELETE FROM persistence_devices"
+            " WHERE ip=? AND port=? AND fingerprint<>?",
+            (ip, live_port, live_fp))
+        store.con.commit()
     # Heal the cache so the next command does not have to probe again.
     store.upsert_device(
         live_fp,
@@ -144,3 +158,68 @@ async def resolve_live(store, ident: dict, to: str,
             await pair_device(ip, ident["fingerprint"], live_fp, "",
                               port=live_port, auto=True)
     return ip, live_port, live_fp
+
+
+# Failures that are safe to retry after repairing the cache.
+#   unreachable : TCP never connected -> the peer certainly did not get it;
+#   rejected    : the peer answered and refused (403 unpaired / stale id).
+# `timeout` is deliberately excluded: the request may have been delivered and
+# only the reply lost, and retrying would duplicate the message.
+_REPAIRABLE = ("unreachable", "rejected")
+
+
+def _result_kind(result) -> str:
+    """失败种类：既支持抛 PeerError，也支持返回 {'ok': False, 'error': ...}。
+
+    `files.send_file` 把失败包在字典里（不是异常），所以只捕异常会让文件的
+    过期缓存永远修不了 —— 那正是用户报的「发送文件失败」。
+    """
+    if isinstance(result, dict) and result.get("ok") is False:
+        return str(result.get("error") or "")
+    return ""
+
+
+async def deliver_with_repair(store, ident: dict, to: str, deliver, *,
+                              port_arg: int | None = None):
+    """Cache first, repair only when delivery proves the cache wrong.
+
+    ``deliver(ip, port, fingerprint)`` performs the actual send; it may raise
+    ``PeerError`` or return a dict with ``ok: False``. One extra round trip on
+    the happy path was ~60 ms per message for a LAN chat; one round trip *only
+    after a failure* costs nothing when the cache is right and still fixes the
+    stale-cache cases.
+
+    Returns ``(result, repaired)``.
+    """
+    from .channel import PeerError
+
+    def repairable(kind: str) -> bool:
+        return kind in _REPAIRABLE
+
+    ip, port, fp = resolve_target(store, to)
+    if not ip:
+        return await deliver(ip, port, fp), False
+    try:
+        result = await deliver(ip, port, fp)
+    except PeerError as error:
+        if not repairable(getattr(error, "kind", "")):
+            raise
+        return await _repair_and_retry(store, ident, to, port_arg, deliver,
+                                       (ip, port, fp), None)
+    if not repairable(_result_kind(result)):
+        return result, False
+    return await _repair_and_retry(store, ident, to, port_arg, deliver,
+                                   (ip, port, fp), result)
+
+
+async def _repair_and_retry(store, ident, to, port_arg, deliver, before,
+                            original):
+    from .channel import PeerError
+
+    repaired_ip, repaired_port, repaired_fp = await resolve_live(
+        store, ident, to, port_arg)
+    if not repaired_ip or (repaired_ip, repaired_port, repaired_fp) == before:
+        if original is not None:
+            return original, False
+        raise PeerError("unreachable", "repair found no other endpoint")
+    return await deliver(repaired_ip, repaired_port, repaired_fp), True

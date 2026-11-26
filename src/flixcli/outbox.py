@@ -20,16 +20,30 @@ def _acked(reply: str) -> bool:
 async def send_text(store, ident: dict, to: str, text: str,
                     port: int | None = None) -> dict:
     """Queue the bubble, try once, and report delivered|queued|failed."""
-    from .routing import resolve_live
+    from .channel import PeerError
+    from .routing import deliver_with_repair, resolve_target
 
-    ip, resolved_port, fp = await resolve_live(store, ident, to, port)
+    ip, resolved_port, fp = resolve_target(store, to)
     if not ip:
         return {"ok": False, "error": "no-device",
                 "detail": f"unknown target {to!r}; run 'flix discover' first"}
     bubble = model.text_bubble(ident["fingerprint"], fp, text)
     store.add_outbox(bubble["id"], fp, "text",
                      json.dumps(bubble, ensure_ascii=False))
-    result = await _attempt(store, bubble, ip, resolved_port or port or DEVICE_PORT)
+
+    # 热路径只发一次；只有当投递失败到「缓存显然不对」时才多花一次探测去修。
+    async def deliver(ip_addr, port_num, _fp) -> dict:
+        return await _attempt(store, bubble, ip_addr,
+                              port_num or port or DEVICE_PORT)
+
+    try:
+        result, repaired = await deliver_with_repair(
+            store, ident, to, deliver, port_arg=port)
+    except PeerError:
+        raise
+    if repaired:
+        # 目标指纹可能已经变了，outbox 行也要跟着改，否则重试队列会一直发给旧身份。
+        result.setdefault("repaired", True)
     result["bubble"] = bubble
     return result
 

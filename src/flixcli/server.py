@@ -649,7 +649,16 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
 
     async def _auto_pair_verified(device_id: str, remote: str,
                                   ports) -> None:
-        """Pair a discovered peer after /ping_v2 proves it at `remote`.
+        """Pair a discovered peer after /ping_v2 shows it answering at `remote`.
+
+        !! 这不是身份证明。指纹是**对方自己说的**：任何主机都能在 /ping_v2 里
+        自报任意指纹。所以这里能证明的只是「那个地址上确实有机器应答，并且它
+        自称是 device_id」。真正的信任前提是「来源在私有网段」这个网络条件
+        （见 `_is_private_remote`），不是密码学身份。
+
+        因此 autoPairLan 打开时，**同一网段里任何主机都能与我们配对**。这是明确
+        的取舍，开关可以关掉（关掉就走需要 4 位配对码的人工流程，那才是真验证）。
+        不要把这里的检查描述成「已验证身份」。
 
         Runs as a task: the ask has already returned 301, and the peer learns
         the decision from the confirmPairDevice we send here - the same
