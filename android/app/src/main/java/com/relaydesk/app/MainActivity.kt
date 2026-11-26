@@ -360,11 +360,15 @@ class MainActivity : Activity() {
                 setOnClickListener { onClick() }
             }
         val refresh = headerButton("↻", 19f) { triggerRefresh() }
+        refresh.contentDescription = "重新发现设备"
         val add = headerButton("＋", 20f) {
+            // 无障碍：字形按钮必须给文字标签，否则读屏只念符号。
             if (listMode == MODE_GROUPS) createGroupDialog() else manualAddDialog()
         }
         val more = headerButton("⋮", 19f) { showHeaderMenu() }
+        more.contentDescription = "更多操作"
         headerMore = more
+        add.contentDescription = "添加设备或群聊"
         listHeader.addView(brandColumn)
         listHeader.addView(refresh)
         listHeader.addView(add)
@@ -517,6 +521,7 @@ class MainActivity : Activity() {
                 rightMargin = dp(Dp.SM)
             }
         }
+        back.contentDescription = "返回"
         back.setOnClickListener { closeChat() }
         // 顶栏头像与列表里的头像同源同形，进出会话时视觉是连续的。
         chatAvatar = TextView(this).apply {
@@ -580,6 +585,7 @@ class MainActivity : Activity() {
                 leftMargin = dp(Dp.SM)
             }
         }
+        searchToggle.contentDescription = "搜索聊天记录"
         searchToggle.setOnClickListener { toggleSearch() }
         chatHeader.addView(back)
         chatHeader.addView(chatAvatar)
@@ -621,6 +627,7 @@ class MainActivity : Activity() {
             }
         }
         attachButton = attach
+        attach.contentDescription = "发送文件或图片"
         attach.setOnClickListener { attachFile() }
         inputEdit = EditText(this).apply {
             hint = "输入消息"; setHintTextColor(getColor(R.color.textMuted))
@@ -645,6 +652,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(Dp.TOUCH), dp(Dp.TOUCH)).apply {
                 leftMargin = dp(Dp.SM)
             }
+            contentDescription = "发送"
             setOnClickListener { sendText() }
         }
         atButton = TextView(this).apply {

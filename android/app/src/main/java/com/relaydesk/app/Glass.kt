@@ -62,7 +62,15 @@ object Glass {
         activity.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
     }
 
-    /** ROM 不给壁纸时返回 null，由调用方走极光兜底。 */
+    /**
+     * ROM 不给壁纸时返回 null，由调用方走极光兜底。
+     *
+     * Lint 会报 MissingPermission：`drawable` / `peekDrawable` 在部分 ROM 上要求
+     * READ_WALLPAPER_INTERNAL，而那是系统权限，第三方应用拿不到也不该申请。
+     * 这里不申请权限，只把两次调用都包在 runCatching 里 —— 拿不到就返回 null，
+     * 视觉退回自绘极光底（`aurora`），功能不受影响。
+     */
+    @android.annotation.SuppressLint("MissingPermission")
     private fun loadWallpaper(activity: Activity): Drawable? {
         val manager = runCatching { WallpaperManager.getInstance(activity) }.getOrNull()
             ?: return null
