@@ -11,7 +11,6 @@ import json
 
 from . import DEVICE_PORT, model
 from .channel import PeerError, post_bubble
-from .routing import resolve_target
 
 
 def _acked(reply: str) -> bool:
@@ -21,7 +20,9 @@ def _acked(reply: str) -> bool:
 async def send_text(store, ident: dict, to: str, text: str,
                     port: int | None = None) -> dict:
     """Queue the bubble, try once, and report delivered|queued|failed."""
-    ip, resolved_port, fp = resolve_target(store, to)
+    from .routing import resolve_live
+
+    ip, resolved_port, fp = await resolve_live(store, ident, to, port)
     if not ip:
         return {"ok": False, "error": "no-device",
                 "detail": f"unknown target {to!r}; run 'flix discover' first"}

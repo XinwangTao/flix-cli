@@ -480,10 +480,14 @@ def cmd_update(args) -> int:
 
 async def cmd_send_files(args) -> int:
     from .files import send_file
+    from .routing import resolve_live
+
     store = Store()
     try:
         ident = load_or_create_identity(store)
-        ip, port, fp = resolve_target(store, args.to)
+        # 发送前先核实对端身份：缓存里的「指纹 -> 端口」在机器换过服务端口或
+        # 重新生成过身份之后就是错的，表现为「显示发送成功但对方收不到」。
+        ip, port, fp = await resolve_live(store, ident, args.to, args.port)
         if not ip:
             emit({"error": "no-device",
                   "detail": f"unknown target {args.to!r}; run 'flix discover' first"},
