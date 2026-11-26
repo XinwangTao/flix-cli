@@ -2439,6 +2439,7 @@ class MainActivity : Activity() {
             return
         }
         val peer = requirePeer() ?: return
+        val peerFp = peer.optString("fingerprint")
         val target = resolve(peer) ?: run { toast("对端无地址"); return }
         val fp = peer.optString("fingerprint")
         val bubble = Wire.textBubble(fingerprint, fp, text)
@@ -2448,7 +2449,7 @@ class MainActivity : Activity() {
             bubble.optLong("time"), "", text = text, status = 1)
         refreshMessages()
         Thread {
-            val ok = postTextWithRetry(target.first, target.second, bubble)
+            val ok = postTextWithRetry(target.first, target.second, bubble, peerFp)
             store.setMessageStatus(id, if (ok) 0 else 2)
             mainHandler.post {
                 refreshMessages()
@@ -2495,19 +2496,52 @@ class MainActivity : Activity() {
     }
 
     /** Initial attempt plus 3 retries at 0.5s/1.5s/4s backoff (v2A brief §3-7). */
-    private fun postTextWithRetry(ip: String, port: Int, bubble: JSONObject): Boolean {
+    private fun postTextWithRetry(ip: String, port: Int, bubble: JSONObject,
+                                  peerFp: String = ""): Boolean {
+        var targetIp = ip
+        var targetPort = port
         val backoffs = longArrayOf(0, 500, 1500, 4000)
         for ((attempt, delay) in backoffs.withIndex()) {
             if (delay > 0) Thread.sleep(delay)
             try {
-                ChannelClient.postBubble(ip, port, bubble,
+                ChannelClient.postBubble(targetIp, targetPort, bubble,
                     timeoutMs = if (attempt == 0) 8000 else 5000)
                 return true
             } catch (_: Exception) {
-                // fall through to the next attempt
+                // 第一轮失败后先核实一次身份：同机可能同时跑 Flix 与 RelayDesk，
+                // 缓存里的端口被另一个产品占了就会一直打到错的地方。桌面端
+                // routing.deliver_with_repair() 是同一策略（缓存优先、失败才修）。
+                if (attempt == 1 && peerFp.isNotEmpty()) {
+                    val live = reprobePeer(targetIp, targetPort, peerFp)
+                    if (live != null) {
+                        targetIp = live.first
+                        targetPort = live.second
+                    }
+                }
             }
         }
         return false
+    }
+
+    /** 向地址核实真实身份与端口；命中期望指纹时把结果写回设备表。 */
+    private fun reprobePeer(ip: String, port: Int, wantFp: String): Pair<String, Int>? {
+        val sibling = if (port == Wire.DEVICE_PORT) 18991 else Wire.DEVICE_PORT
+        for (candidate in listOf(port, sibling).distinct()) {
+            try {
+                val modal = ChannelClient.pingV2(ip, candidate, fingerprint, alias,
+                    Runtime.servicePort, timeoutMs = 2500)
+                if (modal.optString("fingerprint") != wantFp) continue
+                val livePort = modal.optInt("port", candidate)
+                    .takeIf { it > 0 } ?: candidate
+                store.upsertDevice(wantFp, modal.optString("alias"),
+                    modal.optString("deviceModel"), livePort,
+                    modal.optInt("version"), ip, modal.optString("os"))
+                return ip to livePort
+            } catch (_: Exception) {
+                // try the next candidate port
+            }
+        }
+        return null
     }
 
     private fun retryText(msg: JSONObject) {
@@ -2542,13 +2576,14 @@ class MainActivity : Activity() {
             return
         }
         val peer = requirePeer() ?: return
+        val peerFp = peer.optString("fingerprint")
         val target = resolve(peer) ?: run { toast("对端无地址"); return }
         val bubble = Wire.textBubble(fingerprint, peer.optString("fingerprint"), text,
             id = id, time = msg.optLong("time"))
         store.setMessageStatus(id, 1)
         refreshMessages()
         Thread {
-            val ok = postTextWithRetry(target.first, target.second, bubble)
+            val ok = postTextWithRetry(target.first, target.second, bubble, peerFp)
             store.setMessageStatus(id, if (ok) 0 else 2)
             mainHandler.post { refreshMessages(); refreshDevices() }
         }.start()
