@@ -32,7 +32,9 @@ DOCS = discover_docs()
 CMD = re.compile(
     r"(?:flix|python -m flixcli\.cli)\s+(models)\s+([a-z][a-z-]*)")
 # 形如 python tests/xxx.py
-PYTESTISH = re.compile(r"python\s+(tests/[A-Za-z0-9_]+\.py)")
+# 只认看起来像真文件的（全小写+下划线，或以 test_ 开头）；文档里的示例写法
+# 如 tests/xxx.py、tests/foo.py 不算引用。
+PYTESTISH = re.compile(r"python\s+(tests/(?:test_[A-Za-z0-9_]+\.py|[a-z][a-z0-9_]{4,}\.py))")
 
 
 def known_models_subcommands() -> set[str]:
