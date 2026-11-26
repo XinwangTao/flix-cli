@@ -84,10 +84,46 @@ def shoot(serial: str, name: str, extra: list[str]) -> int:
     return 0
 
 
+def sendfile(serial: str, peer_fp: str) -> int:
+    """让手机发一个探针文件给指定指纹，再在这台机器上确认文件真的到了。
+
+    文件选择器没法脚本驱动，所以走 `rdProbe sendfile` —— 它用与界面相同的
+    Wire.fileBubble + uploadFile 路径，只是文件由 App 自己生成。
+    """
+    began = time.time()
+    adb(serial, "shell", "am", "force-stop", PKG)
+    adb(serial, "shell", "am", "start", "-n", ACTIVITY,
+        "-e", "rdProbe", "sendfile", "-e", "peer", peer_fp)
+    time.sleep(10)
+    log = adb(serial, "logcat", "-d", "-s", "RelayDeskProbe").stdout or ""
+    lines = [ln for ln in log.splitlines() if "sendfile" in ln]
+    for ln in lines[-3:]:
+        print("  " + ln.strip())
+
+    # 官方 Flix 与 RelayDesk 的保存位置不同，两边都看。
+    roots = [Path.home() / "Downloads",
+             Path(r"D:\Users\陶鑫旺\Downloads")]
+    found = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for f in root.glob("probe-*.txt"):
+            if f.stat().st_mtime >= began - 5:
+                found.append(f)
+    if found:
+        for f in found:
+            print(f"  ✅ 已到达: {f} ({f.stat().st_size} 字节)")
+        return 0
+    print("  ❌ 10 秒内没在预期目录看到文件（看上面的 logcat 判断是发送失败还是保存到别处）")
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--serial", default="")
     ap.add_argument("--only", default="", help="只截某一个 probe")
+    ap.add_argument("--sendfile", default="",
+                    help="让手机给这个指纹发一个探针文件，并确认落地")
     args = ap.parse_args()
 
     serial = pick_serial(args.serial)
@@ -95,8 +131,12 @@ def main() -> int:
         print("没有可用的 adb 设备（先 adb connect 或插 USB）")
         return 2
     print(f"设备: {serial}")
-    print(f"输出: {OUT_DIR}")
 
+    if args.sendfile:
+        print(f"手机 -> {args.sendfile[:8]} 文件传输")
+        return sendfile(serial, args.sendfile)
+
+    print(f"输出: {OUT_DIR}")
     probes = {args.only: PROBES.get(args.only, "")} if args.only else PROBES
     failures = 0
     for name in probes:

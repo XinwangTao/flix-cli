@@ -278,6 +278,27 @@ class MainActivity : Activity() {
                     openSettings()
                     android.util.Log.i("RelayDeskProbe", "settings")
                 }
+                // 手机 -> 电脑的真实文件传输：不需要文件选择器，也不需要点屏幕。
+                // 用法：am start ... -e rdProbe sendfile -e peer <指纹>
+                "sendfile" -> {
+                    val wantFp = intent.getStringExtra("peer").orEmpty()
+                    intent.removeExtra("peer")
+                    val peer = store.devices().firstOrNull {
+                        it.optString("fingerprint") == wantFp
+                    } ?: store.devices().firstOrNull {
+                        it.optString("fingerprint").isNotEmpty() && isOnline(it)
+                    }
+                    if (peer == null) {
+                        android.util.Log.i("RelayDeskProbe", "sendfile: 没有可发设备")
+                    } else {
+                        Thread {
+                            val file = java.io.File(cacheDir,
+                                "probe-${System.currentTimeMillis()}.txt")
+                            file.writeText("relaydesk probe file\n")
+                            sendCachedFileToPeer(file, file.name, "text/plain", peer)
+                        }.start()
+                    }
+                }
                 else -> android.util.Log.i("RelayDeskProbe", "未知 probe: $probe")
             }
             return
@@ -3207,6 +3228,51 @@ class MainActivity : Activity() {
                 closeSettings()
             chatScreen.visibility == View.VISIBLE -> closeChat()
             else -> super.onBackPressed()
+        }
+    }
+
+    /**
+     * 把已落到本机缓存的文件发给某台设备。
+     *
+     * 抽出来是为了让自动化入口（`-e rdProbe sendfile -e peer <fp>`）能跑一次真实的
+     * 「手机 → 电脑」文件传输：这台机器的文件选择器没法用脚本驱动，而文件收发是
+     * 用户最常报障的那条链路。
+     *
+     * 注意：`onActivityResult` 里的选文件路径仍然是自己内联的一份实现（含群聊分支
+     * 与图片压缩），没有改成调用这里 —— 那条路径在本机无法回归验证，不动它。
+     */
+    private fun sendCachedFileToPeer(file: java.io.File, sendName: String,
+                                     mime: String, peer: JSONObject): Boolean {
+        val target = resolve(peer) ?: return false
+        val fp = peer.optString("fingerprint")
+        val rid = Wire.newId()
+        val bubble = Wire.fileBubble(fingerprint, fp, rid, sendName, mime,
+            file.length())
+        store.addMessage(rid, fingerprint, fp, Wire.TYPE_FILE,
+            bubble.optLong("time"), "", fileName = sendName, fileSize = file.length(),
+            filePath = file.absolutePath, status = 1)
+        mainHandler.post { refreshMessages() }
+        return try {
+            ChannelClient.postBubble(target.first, target.second, bubble)
+            java.io.FileInputStream(file).use { input ->
+                ChannelClient.uploadFile(target.first, target.second, rid, sendName,
+                    file.length(), input) { sent ->
+                    live[rid] = JSONObject().put("rid", rid)
+                        .put("got", sent).put("total", file.length())
+                        .put("done", sent >= file.length())
+                    mainHandler.post { refreshMessages() }
+                }
+            }
+            store.setMessageStatus(rid, 0)
+            android.util.Log.i("RelayDeskProbe",
+                "sendfile ok -> $sendName ${file.length()}B to ${fp.take(8)}")
+            mainHandler.post { refreshMessages() }
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("RelayDeskProbe", "sendfile failed: ${e.message}")
+            store.setMessageStatus(rid, 2)
+            mainHandler.post { refreshMessages() }
+            false
         }
     }
 
