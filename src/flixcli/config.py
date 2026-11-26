@@ -26,6 +26,9 @@ def _default_app_dir() -> Path:
     return Path.home() / "flixcli"
 
 
+# SQLite 等锁的上限（秒）。见 Store.__init__ 的说明。
+SQLITE_TIMEOUT_S = 15.0
+
 APP_DIR = _default_app_dir()
 # APPDATA occasionally points at the state dir itself (tests, shell exports);
 # appending "flixcli" again would mint a second identity under flixcli/flixcli.
@@ -154,7 +157,12 @@ class Store:
         # a 32-byte receive cap once leaked into production.
         self.prefs_path = (PREFS_PATH if path is None
                            else self.path.with_name("shared_preferences.json"))
-        self.con = sqlite3.connect(self.path, timeout=2.0)
+        # 2 秒太短：守护进程在写（收一条消息、写一次 outbox）时，CLI 的一次写
+        # 就可能超时并抛 "database is locked" —— 用户看到的是「发送失败」。
+        # 15 秒足够熬过一次守护进程的事务，又不会把卡死的调用拖太久。
+        self.con = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_S)
+        with contextlib.suppress(Exception):
+            self.con.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT_S * 1000)}")
         with contextlib.suppress(Exception):
             self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
