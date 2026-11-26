@@ -1254,6 +1254,12 @@ def cmd_models(args) -> int:
                               "token": cfg["token"],
                               "urls": lan_urls(cfg["port"])},
                              ensure_ascii=False, indent=1), flush=True)
+        # `models start` 是**前台常驻**（Ctrl+C 结束），不是卡住。用户第一次跑
+        # 很容易以为它挂了：先明确说一句，并给出「想要后台托管该走哪条路」。
+        if not args.json:
+            print(f"前台运行中：网关监听 {cfg['port']}，Ctrl+C 结束。"
+                  "\n  想让它在后台托管（关掉终端也继续跑），"
+                  "用设置页「模型共享」开关，或 `flix serve`。", flush=True)
         return _models_serve(store, cfg)  # coroutine: runs until interrupted
     try:
         if action == "stop":
@@ -2126,6 +2132,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = add("models", "LAN model gateway for phones: Anthropic Messages "
                       "proxied to the local cc-switch proxy", cmd_models)
+    # help= 只出现在 `flix --help` 的命令列表里；子命令自己的 --help 看不到。
+    # 用户最容易踩的是「models start 占住终端以为卡死」，所以写进 epilog。
+    p.epilog = ("`models start` runs in the FOREGROUND until Ctrl+C. "
+                "For background hosting (survives closing the terminal) use the "
+                "settings toggle or `flix serve`.")
     p.add_argument("action", nargs="?", default="status",
                    choices=["start", "stop", "status", "token", "list",
                             "doctor"])
