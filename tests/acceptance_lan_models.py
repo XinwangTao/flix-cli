@@ -547,17 +547,29 @@ def check_abort_cleanup() -> None:
         pass
     finally:
         sock.close()
-    time.sleep(5)
-    try:
-        request = urllib.request.Request(BASE + "/health",
-                                         headers={"x-api-key": TOKEN})
-        with urllib.request.urlopen(request, timeout=20) as resp:
-            after = json.loads(resp.read())
-    except Exception as exc:  # noqa: BLE001
-        record("断开清理", False, f"复读 health 失败 {type(exc).__name__}")
-        return
+    time.sleep(3)
+    # `active` 不能要求绝对为 0：被验收的网关可能同时正被一台级联对端使用
+    # （`.200` 的上游就是本机），那时 active 天然是 1~2。这里只关心「我们自己
+    # 那条被中途断开的流有没有残留」，所以取**增量**，并给它一点时间收尾。
+    baseline = int(before.get("active", 0) or 0)
+    after: dict = {}
+    for _ in range(20):
+        try:
+            request = urllib.request.Request(BASE + "/health",
+                                             headers={"x-api-key": TOKEN})
+            with urllib.request.urlopen(request, timeout=20) as resp:
+                after = json.loads(resp.read())
+        except Exception as exc:  # noqa: BLE001
+            record("断开清理", False, f"复读 health 失败 {type(exc).__name__}")
+            return
+        current = int(after["stats"].get("active", 0) or 0)
+        if current <= baseline:
+            break
+        time.sleep(0.5)
     stats = after["stats"]
-    leaked = stats.get("active", 0) > 0 or bool(stats.get("inflight"))
+    active_now = int(stats.get("active", 0) or 0)
+    # 只剩「我们这条断开后仍有残留」才算泄漏；对端自己带来的活跃请求不算。
+    leaked = active_now > baseline
     # 只关心**直连路由**被标死：中继路由本来就可能是死的（对端没开），
     # 而且早已从列表里隐藏。这和 `flix models doctor` 的严重度口径一致。
     poisoned = [model_id for model_id, row
