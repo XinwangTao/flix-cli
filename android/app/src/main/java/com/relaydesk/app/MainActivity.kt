@@ -2187,10 +2187,20 @@ class MainActivity : Activity() {
         /** 时间放在气泡下方：正文不被时间挤，读起来也更像聊天软件。 */
         private fun timeLine(msg: JSONObject, outgoing: Boolean): TextView {
             val stamp = timeFormat.format(Date(msg.optLong("time")))
+            val status = msg.optInt("status")
+            // 别对失败的消息也说「已送达」：状态是 1/2 时必须如实写。
+            val suffix = when {
+                !outgoing -> ""
+                status == 1 -> " · 发送中"
+                status == 2 -> " · 发送失败"
+                else -> " · 已送达"
+            }
             return TextView(this@MainActivity).apply {
-                text = if (outgoing) "$stamp · 已送达" else stamp
+                text = stamp + suffix
                 textSize = Type.MICRO
-                setTextColor(getColor(R.color.textMuted))
+                setTextColor(if (outgoing && status == 2)
+                    getColor(R.color.bubbleTextFailed)
+                else getColor(R.color.textMuted))
                 gravity = if (outgoing) Gravity.END else Gravity.START
                 maxLines = 1
                 ellipsize = null
@@ -2266,8 +2276,9 @@ class MainActivity : Activity() {
             }
             "▤  ${msg.optString("fileName")}\n${formatSize(msg.optLong("fileSize"))}$state"
         } else {
+            // 「发送失败」由气泡下方的时间行承担；正文只留可操作的动作，不说两遍。
             msg.optString("text") +
-                (if (failed(outgoing, status)) "\n⚠ 发送失败 · 点按重试" else "")
+                (if (failed(outgoing, status)) "\n⚠ 点按重试" else "")
         }
     }
 
