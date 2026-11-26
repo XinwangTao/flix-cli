@@ -405,29 +405,36 @@ class MainActivity : Activity() {
             false
         }
         emptyTitle = TextView(this).apply {
-            setTextColor(getColor(R.color.textPrimary)); textSize = 15f
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = Type.TITLE
             gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
         }
         emptyHint = TextView(this).apply {
-            setTextColor(getColor(R.color.textMuted)); textSize = 12.5f
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.PREVIEW
             gravity = Gravity.CENTER
             setLineSpacing(dp(4).toFloat(), 1f)
-            setPadding(dp(24), dp(8), dp(24), 0)
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            includeFontPadding = false
         }
         emptyView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             addView(TextView(this@MainActivity).apply {
                 text = "◎"
-                setTextColor(getColor(R.color.accent)); textSize = 26f
+                setTextColor(getColor(R.color.accent))
+                textSize = 28f
                 gravity = Gravity.CENTER
-                background = circle(getColor(R.color.iconBg))
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+                includeFontPadding = false
+                // 空心圆环而不是实心块：空状态该轻，不该像一张卡片。
+                background = ring(getColor(R.color.iconBg), getColor(R.color.divider), 1)
+                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
             })
             addView(emptyTitle, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(Dp.LG) })
             addView(emptyHint)
             visibility = View.GONE
         }
