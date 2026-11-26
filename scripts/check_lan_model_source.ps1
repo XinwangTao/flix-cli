@@ -19,7 +19,8 @@
 param(
     [string]$ModelSourceHost = "192.168.237.7",
     [int]$Port = 18993,
-    [string]$Token = "",
+    # 令牌可以走环境变量，方便在别的机器上一行跑完（也免去写在命令行历史里）。
+    [string]$Token = $env:RD_GATEWAY_TOKEN,
     [string]$Model = "glm-5.3-flash",
     [switch]$Models,
     [switch]$Chat,
