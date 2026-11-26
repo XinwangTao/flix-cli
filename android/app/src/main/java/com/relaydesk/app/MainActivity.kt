@@ -281,6 +281,34 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    /**
+     * 对话框里的单行输入框：与输入栏同一套观感（圆角面板、次要色 hint、16/12 内边距）。
+     * 以前每个对话框各写一遍 setPadding/颜色，圆角和内边距互不相同。
+     */
+    private fun dialogField(hintText: String, initial: String = "",
+                            enabled: Boolean = true): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setTextColor(getColor(R.color.textPrimary))
+            setHintTextColor(getColor(R.color.textMuted))
+            textSize = Type.BODY
+            includeFontPadding = false
+            setSingleLine()
+            isEnabled = enabled
+            background = outlined(getColor(R.color.bgBubbleIn),
+                                  getColor(R.color.divider), dp(Radius.FIELD))
+            setPadding(dp(Dp.LG), dp(12), dp(Dp.LG), dp(12))
+        }
+
+    /** 对话框内容区：统一 24/8 内边距，避免每个对话框各写一套。 */
+    private fun dialogBody(vararg children: android.view.View): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            children.forEach { addView(it) }
+        }
+
     private fun buildUi() {
         val wide = resources.configuration.smallestScreenWidthDp >= 600
         // Wide screens lose room to the chat pane, so the header tightens up.
@@ -1390,11 +1418,7 @@ class MainActivity : Activity() {
             toast("先在「设备」里配对至少一台设备")
             return
         }
-        val nameInput = EditText(this).apply {
-            hint = "群聊名称"
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-        }
+        val nameInput = dialogField("群聊名称")
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("新建群聊")
             .setView(nameInput)
@@ -1522,11 +1546,8 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(4), dp(20), dp(4))
         }
         column.addView(sectionLabel(if (left) "群名称 · 已退出，只读" else "群名称"))
-        val nameInput = EditText(this).apply {
-            setText(store.group(gid)?.optString("name") ?: "")
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            hint = "群聊名称"; isEnabled = !left; setSingleLine()
-        }
+        val nameInput = dialogField("群聊名称",
+            store.group(gid)?.optString("name") ?: "", enabled = !left)
         column.addView(nameInput)
         val saveName = Button(this).apply {
             text = "保存名称"; isEnabled = !left
@@ -1702,18 +1723,32 @@ class MainActivity : Activity() {
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(16), dp(24), dp(8))
+            setPadding(dp(Dp.XL), dp(Dp.LG), dp(Dp.XL), dp(Dp.SM))
         }
         if (bitmap != null) {
+            // 二维码用白色圆角底板托住：深色主题里直接贴黑底会糊成一块。
             column.addView(ImageView(this).apply {
                 setImageBitmap(bitmap)
-                layoutParams = LinearLayout.LayoutParams(dp(220), dp(220))
+                background = roundRect(Color.WHITE, dp(Radius.CARD))
+                setPadding(dp(Dp.SM), dp(Dp.SM), dp(Dp.SM), dp(Dp.SM))
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(236), dp(236)).apply { bottomMargin = dp(Dp.MD) }
             })
         }
         column.addView(TextView(this).apply {
-            text = "让另一台设备扫描此码即可配对\nIP ${localIpv4()} · 端口 ${ownPort()}"
-            setTextColor(getColor(R.color.textMuted)); textSize = 12f
-            gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4))
+            text = "让另一台设备扫描此码即可配对"
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.PREVIEW
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        })
+        column.addView(TextView(this).apply {
+            text = "${localIpv4()} · 端口 ${ownPort()}"
+            setTextColor(getColor(R.color.chipText))
+            textSize = Type.META
+            gravity = Gravity.CENTER
+            setPadding(0, dp(3), 0, dp(Dp.XS))
+            includeFontPadding = false
         })
         // Readable counterpart of the code inside the QR: the desktop shows
         // the same 4 digits when it asks its operator to approve a pair.
@@ -2919,16 +2954,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(0))
         }
-        val baseEdit = EditText(this).apply {
-            hint = "http://192.168.1.10:18993"
-            setText(prefs.getString("model_base", "").orEmpty())
-            setSingleLine()
-        }
-        val tokenEdit = EditText(this).apply {
-            hint = "rd-…"
-            setText(prefs.getString("model_token", "").orEmpty())
-            setSingleLine()
-        }
+        val baseEdit = dialogField("http://192.168.1.10:18993",
+            prefs.getString("model_base", "").orEmpty())
+        val tokenEdit = dialogField("rd-…",
+            prefs.getString("model_token", "").orEmpty())
         column.addView(baseEdit)
         column.addView(tokenEdit)
         AlertDialog.Builder(this, dlgTheme())
@@ -3072,12 +3101,7 @@ class MainActivity : Activity() {
     }
 
     private fun editAliasDialog() {
-        val input = EditText(this).apply {
-            setText(alias); setSingleLine()
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            hint = "本机名称"
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-        }
+        val input = dialogField("本机名称", alias)
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("修改本机名称")
             .setView(input)
