@@ -292,3 +292,12 @@ Write-Host ""
 Write-Host "Done. release.yml is now building 6 platforms." -ForegroundColor Green
 Write-Host "  watch:  gh run watch -R XinwangTao/flix-cli" -ForegroundColor Green
 Write-Host "  verify: python -m flixcli.cli update --check --json" -ForegroundColor Green
+
+# Releasing means swapping the local exe, which leaves a PyInstaller _MEI* temp dir
+# behind (taskkill /F does not let it clean up; ~81 MB each). 19.6 GB had piled up
+# across two machines. Clean the stale ones now, while we are here.
+$cleaner = Join-Path $PSScriptRoot "clean_mei.ps1"
+if (Test-Path $cleaner) {
+    Step "housekeeping: stale _MEI temp dirs"
+    & $cleaner
+}
