@@ -1079,7 +1079,16 @@ class MainActivity : Activity() {
             val pinned = machineRows(dev, all).any { isPinnedPeer(it.optString("fingerprint")) }
             dev.put("pinned", if (pinned) 1 else 0)
         }
-        return (best.values + loose).sortedWith(
+        // 同一地址若有一台设备在线，其它同地址的**离线**行都是被取代的旧身份
+        // （换过 state 目录、历史测试数据）。留着它们，界面上就是一串同名设备，
+        // 点到离线那条只会发送失败。与桌面端 config.visible_devices() 同一规则。
+        var shown = best.values + loose
+        val onlineIps = shown.filter { isOnline(it) }
+            .map { it.optString("ip") }.filter { it.isNotEmpty() }.toSet()
+        if (onlineIps.isNotEmpty()) {
+            shown = shown.filter { isOnline(it) || it.optString("ip") !in onlineIps }
+        }
+        return shown.sortedWith(
             compareBy<JSONObject> { !(it.optInt("pinned") > 0) }
                 .thenBy { it.optString("alias").lowercase() })
     }
