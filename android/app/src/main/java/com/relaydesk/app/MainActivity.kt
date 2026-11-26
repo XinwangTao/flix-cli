@@ -259,6 +259,25 @@ class MainActivity : Activity() {
                         mainHandler.post { toast("probe: 模型 ${models.size} 个") }
                     }.start()
                 }
+                // 界面自查入口：这台机器的输入注入经常被 ROM 拒（INJECT_EVENTS），
+                // 于是「切到群聊页」「打开二维码」这类纯视觉状态只能靠别的手段到达。
+                // 这两个 probe 让截图验证变成一条命令，不需要点屏幕。
+                "groups" -> {
+                    switchListMode(MODE_GROUPS)
+                    android.util.Log.i("RelayDeskProbe", "groups tab")
+                }
+                "devices" -> {
+                    switchListMode(MODE_DEVICES)
+                    android.util.Log.i("RelayDeskProbe", "devices tab")
+                }
+                "qr" -> {
+                    showQrDialog()
+                    android.util.Log.i("RelayDeskProbe", "qr dialog")
+                }
+                "settings" -> {
+                    openSettings()
+                    android.util.Log.i("RelayDeskProbe", "settings")
+                }
                 else -> android.util.Log.i("RelayDeskProbe", "未知 probe: $probe")
             }
             return
