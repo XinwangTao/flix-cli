@@ -212,6 +212,12 @@ class Store:
         for row in self.devices():
             if own and row["fingerprint"] == own:
                 continue
+            # 占位行：fingerprint 是 "ip:192.168.1.5:8891" 这种地址而不是真指纹。
+            # 它们由「按地址发送时对方尚未被发现在线」产生，本身不可投递（未配对、
+            # 也没有真身份），却会因为 (ip, alias) 去重把**真设备**挤掉 —— 界面上
+            # 就出现两台同名设备、点哪台都发不出去。直接不展示。
+            if str(row.get("fingerprint") or "").startswith("ip:"):
+                continue
             ip = (row.get("ip") or "").strip()
             if ip and ip in mine:
                 continue
@@ -219,12 +225,38 @@ class Store:
                 without_ip.append(row)
                 continue
             alias = (row.get("alias") or "").strip().lower()
-            key = (ip, alias)
+            # 同一台机器常常同时跑两个产品：官方 Flix 占 8891、RelayDesk 退 18991。
+            # 只按 (ip, alias) 去重会把它们合成一条 —— 用户看到的
+            # 「DESKTOP-K087HI9」其实是 Flix，点它发消息就永远到不了 RelayDesk。
+            # 端口必须进 key；同一 key 下再优先「已配对」的行，避免留下旧身份。
+            key = (ip, int(row.get("port") or 0), alias)
             current = by_key.get(key)
-            if current is None or _fresher(row, current):
+            if current is None:
                 by_key[key] = row
-        return sorted([*by_key.values(), *without_ip],
-                      key=lambda r: (r.get("alias") or "").lower())
+            else:
+                want_paired = self.is_paired(row["fingerprint"])
+                have_paired = self.is_paired(current["fingerprint"])
+                if want_paired != have_paired:
+                    if want_paired:
+                        by_key[key] = row
+                elif _fresher(row, current):
+                    by_key[key] = row
+        rows = [*by_key.values(), *without_ip]
+        # 同一台机器上 Flix 与 RelayDesk 的默认别名往往一样（都用机器名），界面上
+        # 就是两行同名设备，点错就发给了另一个产品。给同名不同端口的行加端口后缀。
+        seen_alias: dict[tuple[str, str], int] = {}
+        for row in rows:
+            akey = ((row.get("ip") or "").strip(),
+                    (row.get("alias") or "").strip().lower())
+            seen_alias[akey] = seen_alias.get(akey, 0) + 1
+        for row in rows:
+            akey = ((row.get("ip") or "").strip(),
+                    (row.get("alias") or "").strip().lower())
+            if seen_alias.get(akey, 0) > 1:
+                base = (row.get("alias") or "").strip()
+                if base and f"· {row.get('port')}" not in base:
+                    row["alias"] = f"{base} · {row.get('port')}"
+        return sorted(rows, key=lambda r: (r.get("alias") or "").lower())
 
     def is_paired(self, fingerprint: str) -> bool:
         return self.con.execute(

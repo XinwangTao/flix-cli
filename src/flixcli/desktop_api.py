@@ -24,7 +24,7 @@ from .adb import AdbClient, AdbError
 from .channel import PeerError, post_intent, post_json
 from .media_session import SessionError, SessionManager
 from .model import clipboard_intent
-from .routing import resolve_target
+from .routing import resolve_live
 
 
 def _record_sent_file(store, ident: dict, result: dict, path: str) -> None:
@@ -116,7 +116,10 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
         to = body.get("to") if isinstance(body, dict) else None
         if not isinstance(to, str) or not to.strip():
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, peer_fp = resolve_target(store, to.strip())
+        # 配对前也要核实身份：用户点「与这台设备配对」时，缓存里的端口/指纹
+        # 可能已经过期，照着旧值去问等于问错人。
+        ip, port, peer_fp = await resolve_live(store, ident, to.strip(),
+                                               pair_if_needed=False)
         if not ip:
             return web.json_response({"ok": False, "error": "no-device"}, status=404)
         from .channel import PeerError, pair_device
@@ -258,7 +261,11 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             body = None
         if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("paths"), list):
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, fp = resolve_target(store, str(body["to"]))
+        # 桌面 GUI 的发送入口。设备表是未签名 announce 攒出来的缓存，端口会漂
+        # （官方 Flix 抢 8891、RelayDesk 退 18991）、指纹也会漂（state 目录被清）。
+        # 发送前必须问对端「你是谁」，否则用户在界面上点发送只会看到一句失败，
+        # 或者更糟——显示成功而对方根本没收到。
+        ip, port, fp = await resolve_live(store, ident, str(body["to"]))
         if not ip:
             return web.json_response({"ok": False, "error": "no-device"}, status=404)
         from .files import send_file
@@ -283,7 +290,7 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             body = None
         if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("text"), str):
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, fp = resolve_target(store, str(body["to"]))
+        ip, port, fp = await resolve_live(store, ident, str(body["to"]))
         if not ip:
             return web.json_response({"ok": False, "error": "no-device"}, status=404)
         try:
