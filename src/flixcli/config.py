@@ -34,6 +34,11 @@ if APP_DIR.parent.name.lower() == "flixcli":
 DB_PATH = APP_DIR / "db.sqlite"
 PREFS_PATH = APP_DIR / "shared_preferences.json"
 AUTO_CONNECT_PREF = "autoConnect"
+# 局域网自动配对：同一私有网段里的 RealDesk / Felix 不必人工输配对码。
+# 与 autoConnect 的区别：autoConnect 只对「我们主动去连」的方向生效（我们发
+# askPairDevice 时带 auto=true）；这个开关还额外允许「对方来敲我们」时自动接受，
+# 官方 Felix 客户端不会带 auto 标记，没有它就会走到人工批准那一步。
+AUTO_PAIR_LAN_PREF = "autoPairLan"
 
 
 def ensure_dirs() -> None:
@@ -665,6 +670,24 @@ class Store:
             else:
                 conf["enabled"] = bool(enabled)
             p[AUTO_CONNECT_PREF] = conf
+            return p
+        self.update_prefs(apply)
+
+    def auto_pair_lan_enabled(self) -> bool:
+        """是否允许「局域网里来的配对请求」自动接受。
+
+        默认开：同一私有网段里的 RealDesk / Felix 不该让人手输四位码。
+        仍然不是无条件信任——调用方必须先确认来源是私有地址，并在写入配对前
+        用 ping_v2 反证对方的指纹确实在那个地址上（announce 本身未签名）。
+        """
+        raw = self.prefs().get(AUTO_PAIR_LAN_PREF)
+        if isinstance(raw, bool):
+            return raw
+        return True
+
+    def set_auto_pair_lan(self, enabled: bool) -> None:
+        def apply(p: dict) -> dict:
+            p[AUTO_PAIR_LAN_PREF] = bool(enabled)
             return p
         self.update_prefs(apply)
 
