@@ -1,3 +1,32 @@
+## [v2.7.2] - 2026-11-30
+
+> 第二轮红队审查在 v2.7.1 上攻破：持有合法共享密钥即可 `rdShell` 执行命令，而
+> `autoPairLan` 默认开 = 同网段零交互 RCE。本版把「身份」与「能力」拆开。
+
+### 安全
+
+- **能力分级授权**：新增 `capability_grants` 表；配对只自动授予 `message`，
+  `exec`（远程命令/PTY）、`screen`（屏幕共享）、`control`（远程控制）必须本机显式授予，
+  升级不隐式放权。入口：`flix trust <fp> --allow ... / --revoke / --list`。
+- **媒体面强制验签**：`/webrtc/v1/session` 的 request/decision 与 `/webrtc/v1/signal`
+  全部走 `_identify_peer`；未验签来源只显示「未知设备（来源 ip）」，不采用请求体里的 `from`。
+- **重放防护按 peer 隔离**：`NonceCache` 改为 per-peer 分桶 + 时间高水位，一个 peer
+  的洪泛不再能挤掉别人的 nonce（原来 20050 条即可让请求在 300s 内可重放）。
+- **密钥来源分级**：配对响应体不再回显 64 hex 密钥（「谁生成谁保存」）；二维码
+  （`qr_pair_secrets`）为带外强来源，HTTP 交换标为弱来源，`flix doctor` 分开统计。
+- **`/group/v1/command` 脱敏**：未验签调用只回群名与人数，不再泄露成员 fingerprint
+  （4 位群号可枚举，指纹是身份锚点）。
+- **`/web` PIN 加固**：4→6 位、改会话 cookie（不再进 URL）、单 IP 连败 5 次锁 5 分钟 +
+  全局 20 次/分钟、`/upload` 鉴权与 512 MiB 上限、`/ws` 纳入限流。
+
+### 修复
+
+- `media_session` 的 `SessionError` 捕获顺序（安全错误曾被吞成 400）。
+- 撤销 `control` 能力即时掐断进行中的远程控制。
+
+### 文档
+
+- 新增 `docs/RELEASE-v2.7.2.md`、`docs/web-pin-threat-model.md`、`SECURITY.md` 能力授权矩阵。
 # 变更记录
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
@@ -550,3 +579,4 @@
 [v2.2.0]: https://github.com/XinwangTao/flix-cli/compare/v2.1.0...v2.2.0
 [v2.1.0]: https://github.com/XinwangTao/flix-cli/compare/v2.0.0...v2.1.0
 [v2.0.0]: https://github.com/XinwangTao/flix-cli/releases/tag/v2.0.0
+
