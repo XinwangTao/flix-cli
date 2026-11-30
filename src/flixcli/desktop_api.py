@@ -24,7 +24,7 @@ from .adb import AdbClient, AdbError
 from .channel import PeerError, post_intent, post_json
 from .media_session import SessionError, SessionManager
 from .model import clipboard_intent
-from .routing import resolve_target
+from .routing import resolve_live
 
 
 def _record_sent_file(store, ident: dict, result: dict, path: str) -> None:
@@ -116,7 +116,10 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
         to = body.get("to") if isinstance(body, dict) else None
         if not isinstance(to, str) or not to.strip():
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, peer_fp = resolve_target(store, to.strip())
+        # 配对前也要核实身份：用户点「与这台设备配对」时，缓存里的端口/指纹
+        # 可能已经过期，照着旧值去问等于问错人。
+        ip, port, peer_fp = await resolve_live(store, ident, to.strip(),
+                                               pair_if_needed=False)
         if not ip:
             return web.json_response({"ok": False, "error": "no-device"}, status=404)
         from .channel import PeerError, pair_device
@@ -258,20 +261,30 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             body = None
         if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("paths"), list):
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, fp = resolve_target(store, str(body["to"]))
-        if not ip:
-            return web.json_response({"ok": False, "error": "no-device"}, status=404)
+        # 桌面 GUI 的发送入口。设备表是缓存，会漂（端口换人、指纹重生成），但
+        # 正常情况它是对的：热路径只发一次，只有失败到「缓存显然不对」时才多花
+        # 一次探测去修（见 routing.deliver_with_repair）。每条消息都先 ping 一次
+        # 会让聊天多付 ~60 ms，那不可接受。
         from .files import send_file
+        from .routing import deliver_with_repair
+
         results = []
         for path in body["paths"]:
-            result = await send_file(ip, str(path), from_fp=ident["fingerprint"],
-                                     to_fp=fp, port=port)
+            async def deliver(ip_addr, port_num, fp, path=path):
+                return await send_file(ip_addr, str(path),
+                                       from_fp=ident["fingerprint"],
+                                       to_fp=fp, port=port_num)
+
+            result, repaired = await deliver_with_repair(
+                store, ident, str(body["to"]), deliver)
             if result.get("ok"):
                 # Without a local row the sender's own timeline never shows the
                 # file it just sent.
                 _record_sent_file(store, ident, result, str(path))
                 publish({"type": "bubbleChanged",
                          "payload": {"bubbleId": result["id"], "type": "file"}})
+            if repaired:
+                result["repaired"] = True
             results.append(result)
         ok = bool(results) and all(item.get("ok") for item in results)
         return web.json_response({"ok": ok, "results": results}, status=200 if ok else 400)
@@ -283,16 +296,23 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             body = None
         if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("text"), str):
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
-        ip, port, fp = resolve_target(store, str(body["to"]))
-        if not ip:
-            return web.json_response({"ok": False, "error": "no-device"}, status=404)
+        from .routing import deliver_with_repair
+
+        async def deliver(ip_addr, port_num, fp):
+            reply = await post_intent(
+                ip_addr, clipboard_intent(ident["fingerprint"], body["text"]),
+                port=port_num)
+            return {"ok": True, "to": fp, "reply": reply}
+
         try:
-            reply = await post_intent(ip, clipboard_intent(ident["fingerprint"], body["text"]),
-                                      port=port)
-            return web.json_response({"ok": True, "to": fp, "reply": reply})
+            result, repaired = await deliver_with_repair(
+                store, ident, str(body["to"]), deliver)
         except PeerError as error:
             return web.json_response({"ok": False, "error": error.kind,
                                       "detail": error.detail}, status=400)
+        if repaired:
+            result["repaired"] = True
+        return web.json_response(result)
 
     def _pending_with_alias(store, gate) -> list[dict]:
         pending = gate.pending()

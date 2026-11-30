@@ -30,11 +30,47 @@ class VisibleDeviceTests(unittest.TestCase):
             (seen_at, fingerprint))
         self.store.con.commit()
 
-    def test_same_host_with_two_fingerprints_keeps_the_freshest(self):
+    def test_same_alias_on_different_ports_stays_separate(self):
+        """同一台机器、同一个别名、不同端口 = 两个产品，必须都能选。
+
+        这里原本断言「合成一条只留最新的」。实测（2026-11-26）证明那条规则会
+        把 RelayDesk 藏起来：`.200` 上官方 Flix 占 8891、RelayDesk 退 18991，
+        两者默认别名都是机器名，于是列表里只剩一条 —— 用户点它发消息，实际
+        发给了 Flix，RelayDesk 永远收不到，表现就是「RelayDesk 之间无法通信」。
+
+        现在端口计入去重 key；界面上靠别名后缀（`DESKTOP · 18991`）区分。
+        """
         self._seed("old-fp", "DESKTOP", "192.168.1.20", 8891, 1_000)
         self._seed("new-fp", "DESKTOP", "192.168.1.20", 18991, 2_000)
         rows = self.store.visible_devices(own="me", local_ips=["192.168.1.99"])
+        self.assertEqual(sorted(r["fingerprint"] for r in rows),
+                         ["new-fp", "old-fp"])
+        self.assertEqual(sorted(r["alias"] for r in rows),
+                         ["DESKTOP · 18991", "DESKTOP · 8891"])
+
+    def test_same_alias_and_port_keeps_the_freshest(self):
+        """同一地址同一端口的重复发现记录仍然只留最新那条。"""
+        self._seed("old-fp", "DESKTOP", "192.168.1.20", 8891, 1_000)
+        self._seed("new-fp", "DESKTOP", "192.168.1.20", 8891, 2_000)
+        rows = self.store.visible_devices(own="me", local_ips=["192.168.1.99"])
         self.assertEqual([r["fingerprint"] for r in rows], ["new-fp"])
+
+    def test_paired_row_wins_over_unpaired_at_same_address(self):
+        """同一地址同一端口有两条身份时，已配对的那条优先（另一条是旧身份）。"""
+        self._seed("stale-fp", "PKJ110", "192.168.1.7", 8891, 2_000)
+        self._seed("live-fp", "PKJ110", "192.168.1.7", 8891, 1_000)
+        self.store.add_pair("live-fp", "0000")
+        rows = self.store.visible_devices(own="me", local_ips=["192.168.1.99"])
+        self.assertEqual([r["fingerprint"] for r in rows], ["live-fp"],
+                         "旧身份更新更近，但没配对，不该盖掉真设备")
+
+    def test_placeholder_address_rows_are_hidden(self):
+        """fingerprint 形如 `ip:...` 的占位行不是设备，不能出现在列表里。"""
+        self._seed("ip:192.168.1.20:8891", "DESKTOP", "192.168.1.20", 8891,
+                   3_000)
+        self._seed("real-fp", "DESKTOP", "192.168.1.20", 18991, 1_000)
+        rows = self.store.visible_devices(own="me", local_ips=["192.168.1.99"])
+        self.assertEqual([r["fingerprint"] for r in rows], ["real-fp"])
 
     def test_two_apps_on_one_phone_stay_separate(self):
         self._seed("official-fp", "OPPO PKJ110", "192.168.1.7", 8891, 1_000)

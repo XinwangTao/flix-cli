@@ -33,6 +33,40 @@ class ChannelServer(
         context.getSharedPreferences("relaydesk", Context.MODE_PRIVATE)
             .getBoolean("auto_connect", true)
 
+    /**
+     * 局域网自动配对：同一私有网段里来的配对请求直接接受，不用人输四位码。
+     * 默认开；关掉就回到「弹窗确认」的老行为。
+     */
+    private fun lanAutoPairOn(): Boolean =
+        context.getSharedPreferences("relaydesk", Context.MODE_PRIVATE)
+            .getBoolean("auto_pair_lan", true)
+
+    /**
+     * 来源是否在私有网段。公网地址永远不自动配对 —— 宁可让人点一下，
+     * 也不给外网开自动信任的口子。
+     */
+    private fun isPrivateAddress(raw: String): Boolean {
+        val host = raw.trim().substringBefore('%')
+        if (host.isEmpty()) return false
+        // IPv6 链路本地 / ULA
+        if (host.contains(':')) {
+            val lower = host.lowercase()
+            return lower.startsWith("fe80:") || lower.startsWith("fc") ||
+                lower.startsWith("fd")
+        }
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it < 0 || it > 255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return a == 10 ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 169 && b == 254) ||
+            a == 127
+    }
+
     /** Does [fp] really answer /ping_v2 on the port we discovered for it? */
     private fun peerAnswersAt(fp: String, ip: String): Boolean = try {
         val peerPort = store.device(fp)?.optInt("port")?.takeIf { it > 0 } ?: 8891
@@ -274,11 +308,20 @@ class ChannelServer(
                 val autoOk = autoAsk && autoConnectOn() && peer.isNotEmpty() &&
                     remote.isNotEmpty() && store.deviceIp(peer) == remote &&
                     peerAnswersAt(peer, remote)
+                // LAN auto-pair: official Felix never sends extra.auto, so the
+                // branch above can never fire for it and the user is asked for
+                // a 4-digit code they have no way to know. Accept any ask that
+                // comes from a private LAN address instead - but only with the
+                // same identity proof (peerAnswersAt) so an unsigned announce
+                // claim still cannot talk us into a pair.
+                val lanOk = peer.isNotEmpty() && remote.isNotEmpty() &&
+                    autoConnectOn() && lanAutoPairOn() && isPrivateAddress(remote) &&
+                    peerAnswersAt(peer, remote)
                 if (verify.isEmpty()) text(Response.Status.OK, "{301: pair Device Null}")
                 else if (verify != ownFp) text(Response.Status.OK,
                     "{302: device not match}")
                 else if (!accept) text(Response.Status.OK, "{301: pair Device Null}")
-                else if (!autoOk && !confirmPair(peer, code)) {
+                else if (!autoOk && !lanOk && !confirmPair(peer, code)) {
                     // No visible Activity (or the user declined): default reject.
                     text(Response.Status.OK, "{301: pair Device Null}")
                 } else {

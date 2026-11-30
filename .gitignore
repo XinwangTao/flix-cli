@@ -70,7 +70,5 @@ pc_flixd_stderr.log
 pc_flixd_stdout.log
 Library/Logs/
 
-
 # 真机联调/临时工作目录（隔离 APPDATA、证据报告）
 /.tmp/
-

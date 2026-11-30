@@ -66,6 +66,16 @@ class Store(context: Context) :
         }
         writableDatabase.insertWithOnConflict("devices", null, v,
             SQLiteDatabase.CONFLICT_REPLACE)
+        // 一个 (ip, port) 只有一个服务在听：刚写进来的这条就是该地址的权威身份，
+        // 表里其它指向同一 (ip, port) 的指纹都是旧身份（换过状态目录、历史测试数据）。
+        // 桌面端 server.py 的 _record_device() 做同样的事；不清理的话，界面会同时
+        // 列出两个同名设备，点旧的发出去对方认不出这个 deviceId。
+        if (ip.isNotEmpty() && port > 0) {
+            runCatching {
+                writableDatabase.delete("devices",
+                    "ip=? AND port=? AND fingerprint<>?", arrayOf(ip, port.toString(), fp))
+            }
+        }
     }
 
     fun devices(): List<JSONObject> {

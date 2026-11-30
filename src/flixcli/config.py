@@ -26,6 +26,9 @@ def _default_app_dir() -> Path:
     return Path.home() / "flixcli"
 
 
+# SQLite 等锁的上限（秒）。见 Store.__init__ 的说明。
+SQLITE_TIMEOUT_S = 15.0
+
 APP_DIR = _default_app_dir()
 # APPDATA occasionally points at the state dir itself (tests, shell exports);
 # appending "flixcli" again would mint a second identity under flixcli/flixcli.
@@ -34,6 +37,11 @@ if APP_DIR.parent.name.lower() == "flixcli":
 DB_PATH = APP_DIR / "db.sqlite"
 PREFS_PATH = APP_DIR / "shared_preferences.json"
 AUTO_CONNECT_PREF = "autoConnect"
+# 局域网自动配对：同一私有网段里的 RealDesk / Felix 不必人工输配对码。
+# 与 autoConnect 的区别：autoConnect 只对「我们主动去连」的方向生效（我们发
+# askPairDevice 时带 auto=true）；这个开关还额外允许「对方来敲我们」时自动接受，
+# 官方 Felix 客户端不会带 auto 标记，没有它就会走到人工批准那一步。
+AUTO_PAIR_LAN_PREF = "autoPairLan"
 
 
 def ensure_dirs() -> None:
@@ -149,7 +157,12 @@ class Store:
         # a 32-byte receive cap once leaked into production.
         self.prefs_path = (PREFS_PATH if path is None
                            else self.path.with_name("shared_preferences.json"))
-        self.con = sqlite3.connect(self.path, timeout=2.0)
+        # 2 秒太短：守护进程在写（收一条消息、写一次 outbox）时，CLI 的一次写
+        # 就可能超时并抛 "database is locked" —— 用户看到的是「发送失败」。
+        # 15 秒足够熬过一次守护进程的事务，又不会把卡死的调用拖太久。
+        self.con = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_S)
+        with contextlib.suppress(Exception):
+            self.con.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT_S * 1000)}")
         with contextlib.suppress(Exception):
             self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
@@ -207,6 +220,12 @@ class Store:
         for row in self.devices():
             if own and row["fingerprint"] == own:
                 continue
+            # 占位行：fingerprint 是 "ip:192.168.1.5:8891" 这种地址而不是真指纹。
+            # 它们由「按地址发送时对方尚未被发现在线」产生，本身不可投递（未配对、
+            # 也没有真身份），却会因为 (ip, alias) 去重把**真设备**挤掉 —— 界面上
+            # 就出现两台同名设备、点哪台都发不出去。直接不展示。
+            if str(row.get("fingerprint") or "").startswith("ip:"):
+                continue
             ip = (row.get("ip") or "").strip()
             if ip and ip in mine:
                 continue
@@ -214,12 +233,48 @@ class Store:
                 without_ip.append(row)
                 continue
             alias = (row.get("alias") or "").strip().lower()
-            key = (ip, alias)
+            # 同一台机器常常同时跑两个产品：官方 Flix 占 8891、RelayDesk 退 18991。
+            # 只按 (ip, alias) 去重会把它们合成一条 —— 用户看到的
+            # 「DESKTOP-K087HI9」其实是 Flix，点它发消息就永远到不了 RelayDesk。
+            # 端口必须进 key；同一 key 下再优先「已配对」的行，避免留下旧身份。
+            key = (ip, int(row.get("port") or 0), alias)
             current = by_key.get(key)
-            if current is None or _fresher(row, current):
+            if current is None:
                 by_key[key] = row
-        return sorted([*by_key.values(), *without_ip],
-                      key=lambda r: (r.get("alias") or "").lower())
+            else:
+                want_paired = self.is_paired(row["fingerprint"])
+                have_paired = self.is_paired(current["fingerprint"])
+                if want_paired != have_paired:
+                    if want_paired:
+                        by_key[key] = row
+                elif _fresher(row, current):
+                    by_key[key] = row
+        rows = [*by_key.values(), *without_ip]
+        # 同一地址若有一台设备在线，其它同地址的**离线**行都是被取代的旧身份
+        # （换过 state 目录、伪造 announce、历史测试数据）。留着它们，界面上就是
+        # 一串同名设备，用户点到离线那条只会看到发送失败。
+        from .presence import is_online
+        online_ips = {(r.get("ip") or "").strip() for r in rows
+                      if is_online(r)}
+        if online_ips:
+            rows = [r for r in rows
+                    if is_online(r)
+                    or (r.get("ip") or "").strip() not in online_ips]
+        # 同一台机器上 Flix 与 RelayDesk 的默认别名往往一样（都用机器名），界面上
+        # 就是两行同名设备，点错就发给了另一个产品。给同名不同端口的行加端口后缀。
+        seen_alias: dict[tuple[str, str], int] = {}
+        for row in rows:
+            akey = ((row.get("ip") or "").strip(),
+                    (row.get("alias") or "").strip().lower())
+            seen_alias[akey] = seen_alias.get(akey, 0) + 1
+        for row in rows:
+            akey = ((row.get("ip") or "").strip(),
+                    (row.get("alias") or "").strip().lower())
+            if seen_alias.get(akey, 0) > 1:
+                base = (row.get("alias") or "").strip()
+                if base and f"· {row.get('port')}" not in base:
+                    row["alias"] = f"{base} · {row.get('port')}"
+        return sorted(rows, key=lambda r: (r.get("alias") or "").lower())
 
     def is_paired(self, fingerprint: str) -> bool:
         return self.con.execute(
@@ -665,6 +720,24 @@ class Store:
             else:
                 conf["enabled"] = bool(enabled)
             p[AUTO_CONNECT_PREF] = conf
+            return p
+        self.update_prefs(apply)
+
+    def auto_pair_lan_enabled(self) -> bool:
+        """是否允许「局域网里来的配对请求」自动接受。
+
+        默认开：同一私有网段里的 RealDesk / Felix 不该让人手输四位码。
+        仍然不是无条件信任——调用方必须先确认来源是私有地址，并在写入配对前
+        用 ping_v2 反证对方的指纹确实在那个地址上（announce 本身未签名）。
+        """
+        raw = self.prefs().get(AUTO_PAIR_LAN_PREF)
+        if isinstance(raw, bool):
+            return raw
+        return True
+
+    def set_auto_pair_lan(self, enabled: bool) -> None:
+        def apply(p: dict) -> dict:
+            p[AUTO_PAIR_LAN_PREF] = bool(enabled)
             return p
         self.update_prefs(apply)
 

@@ -504,23 +504,27 @@ def cmd_update(args) -> int:
 
 async def cmd_send_files(args) -> int:
     from .files import send_file
+    from .routing import deliver_with_repair
+
     store = Store()
     try:
         ident = load_or_create_identity(store)
-        # 同 shell：先按指纹判配对，地址漂移时 ping_v2 自证后写回并继续。
-        ip, port, fp, _status = await resolve_target_async(
-            store, ident, args.to, device_port=args.port)
-        if not ip:
-            emit({"error": "no-device",
-                  "detail": f"unknown target {args.to!r}; run 'flix discover' first"},
-                 args.json)
-            return 3
         results = []
         for p in args.files:
-            results.append(await send_file(ip, p, from_fp=ident["fingerprint"],
-                                           to_fp=fp, port=port or args.port))
+            async def deliver(ip_addr, port_num, fp, path=p):
+                return await send_file(ip_addr, path,
+                                       from_fp=ident["fingerprint"],
+                                       to_fp=fp, port=port_num or args.port)
+
+            # 缓存优先；只有投递失败到「缓存显然不对」时才探测并重试一次。
+            result, repaired = await deliver_with_repair(
+                store, ident, args.to, deliver, port_arg=args.port)
+            if repaired:
+                result["repaired"] = True
+            results.append(result)
         ok = bool(results) and all(r.get("ok") for r in results)
-        emit({"ok": ok, "to": fp, "results": results}, args.json)
+        emit({"ok": ok, "to": results[0].get("to") if results else args.to,
+              "results": results}, args.json)
         return 0 if ok else 3
     finally:
         store.close()

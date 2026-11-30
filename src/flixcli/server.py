@@ -97,6 +97,19 @@ def _max_file_bytes(store) -> int:
     return min(declared, DEFAULT_MAX_FILE_BYTES)
 
 
+def _is_private_remote(remote: str) -> bool:
+    """来源是否在同一私有网段（用于「局域网自动配对」的准入判断）。
+
+    只放行 RFC1918 与链路本地地址：公网来源永远不自动配对，未知/非法的
+    remote 也不放行（宁可让人手工点一下，也不给公网开自动信任的口子）。
+    """
+    try:
+        addr = ipaddress.ip_address((remote or "").strip())
+    except ValueError:
+        return False
+    return bool(addr.is_private or addr.is_link_local)
+
+
 def _device_ip(store, fingerprint: str) -> str:
     row = store.con.execute(
         "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
@@ -743,7 +756,16 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
 
     async def _auto_pair_verified(device_id: str, remote: str,
                                   ports) -> None:
-        """Pair a discovered peer after /ping_v2 proves it at `remote`.
+        """Pair a discovered peer after /ping_v2 shows it answering at `remote`.
+
+        !! 这不是身份证明。指纹是**对方自己说的**：任何主机都能在 /ping_v2 里
+        自报任意指纹。所以这里能证明的只是「那个地址上确实有机器应答，并且它
+        自称是 device_id」。真正的信任前提是「来源在私有网段」这个网络条件
+        （见 `_is_private_remote`），不是密码学身份。
+
+        因此 autoPairLan 打开时，**同一网段里任何主机都能与我们配对**。这是明确
+        的取舍，开关可以关掉（关掉就走需要 4 位配对码的人工流程，那才是真验证）。
+        不要把这里的检查描述成「已验证身份」。
 
         Runs as a task: the ask has already returned 301, and the peer learns
         the decision from the confirmPairDevice we send here - the same
@@ -857,6 +879,27 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                                 device_id, remote,
                                 (row[0] if row else 0, device_port)))
                         return web.Response(text="{301: pair Device Null}")
+                # 局域网自动配对：官方 Felix 客户端不带 extra.auto，光靠上面
+                # 那条永远走到人工批准。这里放宽到「来源是私有网段」即可，
+                # 但三重条件缺一不可：
+                #   1) autoPairLan 开关开着（默认开，可关）；
+                #   2) 来源地址是 RFC1918/链路本地（不是公网、不是未知）；
+                #   3) 仍要 _auto_pair_verified 用 ping_v2 反证指纹确实在那个
+                #      地址上——announce 未签名，只凭「它说自己是谁」不够。
+                elif (device_id and remote
+                        and store.auto_pair_lan_enabled()
+                        and store.auto_connect_enabled(device_id)
+                        and _is_private_remote(remote)):
+                    row = store.con.execute(
+                        "SELECT COALESCE(port, 0) FROM persistence_devices"
+                        " WHERE fingerprint=?", (device_id,)).fetchone()
+                    asyncio.get_running_loop().create_task(
+                        _auto_pair_verified(
+                            device_id, remote,
+                            (row[0] if row else 0, device_port)))
+                    print(f"[pair] lan auto-pair queued for {device_id[:8]} "
+                          f"at {remote}", file=sys.stderr, flush=True)
+                    return web.Response(text="{301: pair Device Null}")
                 # A one-tap phone flow cannot know OUR key (it only knows its
                 # own). Ask the operator, but do not outlive the caller's HTTP
                 # timeout: wait briefly for a quick answer, otherwise reply

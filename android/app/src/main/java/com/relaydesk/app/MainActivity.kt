@@ -73,6 +73,7 @@ class MainActivity : Activity() {
     // chat screen
     private lateinit var chatScreen: LinearLayout
     private lateinit var chatTitle: TextView
+    private lateinit var chatAvatar: TextView
     private lateinit var chatSubtitle: TextView
     private lateinit var pairButton: Button
     private lateinit var atButton: TextView
@@ -80,7 +81,7 @@ class MainActivity : Activity() {
     private lateinit var messageList: ListView
     private lateinit var messagesAdapter: MessageAdapter
     private lateinit var inputEdit: EditText
-    private lateinit var sendButton: Button
+    private lateinit var sendButton: TextView
     private lateinit var attachButton: TextView
     private var currentPeer: JSONObject? = null
     private var currentGroup: JSONObject? = null
@@ -172,8 +173,8 @@ class MainActivity : Activity() {
     }
 
     private fun dlgTheme(): Int = if (wantsLightTheme())
-        android.R.style.Theme_Material_Light_Dialog_Alert
-    else android.R.style.Theme_Material_Dialog_Alert
+        R.style.Theme_RelayDesk_Dialog_Light
+    else R.style.Theme_RelayDesk_Dialog
 
     override fun onCreate(savedInstanceState: Bundle?) {
         setTheme(if (wantsLightTheme()) R.style.Theme_RelayDesk_Light else R.style.Theme_RelayDesk)
@@ -258,6 +259,46 @@ class MainActivity : Activity() {
                         mainHandler.post { toast("probe: 模型 ${models.size} 个") }
                     }.start()
                 }
+                // 界面自查入口：这台机器的输入注入经常被 ROM 拒（INJECT_EVENTS），
+                // 于是「切到群聊页」「打开二维码」这类纯视觉状态只能靠别的手段到达。
+                // 这两个 probe 让截图验证变成一条命令，不需要点屏幕。
+                "groups" -> {
+                    switchListMode(MODE_GROUPS)
+                    android.util.Log.i("RelayDeskProbe", "groups tab")
+                }
+                "devices" -> {
+                    switchListMode(MODE_DEVICES)
+                    android.util.Log.i("RelayDeskProbe", "devices tab")
+                }
+                "qr" -> {
+                    showQrDialog()
+                    android.util.Log.i("RelayDeskProbe", "qr dialog")
+                }
+                "settings" -> {
+                    openSettings()
+                    android.util.Log.i("RelayDeskProbe", "settings")
+                }
+                // 手机 -> 电脑的真实文件传输：不需要文件选择器，也不需要点屏幕。
+                // 用法：am start ... -e rdProbe sendfile -e peer <指纹>
+                "sendfile" -> {
+                    val wantFp = intent.getStringExtra("peer").orEmpty()
+                    intent.removeExtra("peer")
+                    val peer = store.devices().firstOrNull {
+                        it.optString("fingerprint") == wantFp
+                    } ?: store.devices().firstOrNull {
+                        it.optString("fingerprint").isNotEmpty() && isOnline(it)
+                    }
+                    if (peer == null) {
+                        android.util.Log.i("RelayDeskProbe", "sendfile: 没有可发设备")
+                    } else {
+                        Thread {
+                            val file = java.io.File(cacheDir,
+                                "probe-${System.currentTimeMillis()}.txt")
+                            file.writeText("relaydesk probe file\n")
+                            sendCachedFileToPeer(file, file.name, "text/plain", peer)
+                        }.start()
+                    }
+                }
                 else -> android.util.Log.i("RelayDeskProbe", "未知 probe: $probe")
             }
             return
@@ -279,6 +320,34 @@ class MainActivity : Activity() {
     // ---------- UI construction (framework views, dark theme) ----------
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    /**
+     * 对话框里的单行输入框：与输入栏同一套观感（圆角面板、次要色 hint、16/12 内边距）。
+     * 以前每个对话框各写一遍 setPadding/颜色，圆角和内边距互不相同。
+     */
+    private fun dialogField(hintText: String, initial: String = "",
+                            enabled: Boolean = true): EditText =
+        EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            setTextColor(getColor(R.color.textPrimary))
+            setHintTextColor(getColor(R.color.textMuted))
+            textSize = Type.BODY
+            includeFontPadding = false
+            setSingleLine()
+            isEnabled = enabled
+            background = outlined(getColor(R.color.bgBubbleIn),
+                                  getColor(R.color.divider), dp(Radius.FIELD))
+            setPadding(dp(Dp.LG), dp(12), dp(Dp.LG), dp(12))
+        }
+
+    /** 对话框内容区：统一 24/8 内边距，避免每个对话框各写一套。 */
+    private fun dialogBody(vararg children: android.view.View): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            children.forEach { addView(it) }
+        }
 
     private fun buildUi() {
         val wide = resources.configuration.smallestScreenWidthDp >= 600
@@ -331,11 +400,15 @@ class MainActivity : Activity() {
                 setOnClickListener { onClick() }
             }
         val refresh = headerButton("↻", 19f) { triggerRefresh() }
+        refresh.contentDescription = "重新发现设备"
         val add = headerButton("＋", 20f) {
+            // 无障碍：字形按钮必须给文字标签，否则读屏只念符号。
             if (listMode == MODE_GROUPS) createGroupDialog() else manualAddDialog()
         }
         val more = headerButton("⋮", 19f) { showHeaderMenu() }
+        more.contentDescription = "更多操作"
         headerMore = more
+        add.contentDescription = "添加设备或群聊"
         listHeader.addView(brandColumn)
         listHeader.addView(refresh)
         listHeader.addView(add)
@@ -404,29 +477,36 @@ class MainActivity : Activity() {
             false
         }
         emptyTitle = TextView(this).apply {
-            setTextColor(getColor(R.color.textPrimary)); textSize = 15f
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = Type.TITLE
             gravity = Gravity.CENTER
             setTypeface(typeface, Typeface.BOLD)
+            includeFontPadding = false
         }
         emptyHint = TextView(this).apply {
-            setTextColor(getColor(R.color.textMuted)); textSize = 12.5f
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.PREVIEW
             gravity = Gravity.CENTER
             setLineSpacing(dp(4).toFloat(), 1f)
-            setPadding(dp(24), dp(8), dp(24), 0)
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            includeFontPadding = false
         }
         emptyView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             addView(TextView(this@MainActivity).apply {
                 text = "◎"
-                setTextColor(getColor(R.color.accent)); textSize = 26f
+                setTextColor(getColor(R.color.accent))
+                textSize = 28f
                 gravity = Gravity.CENTER
-                background = circle(getColor(R.color.iconBg))
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
+                includeFontPadding = false
+                // 空心圆环而不是实心块：空状态该轻，不该像一张卡片。
+                background = ring(getColor(R.color.iconBg), getColor(R.color.divider), 1)
+                layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
             })
             addView(emptyTitle, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) })
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(Dp.LG) })
             addView(emptyHint)
             visibility = View.GONE
         }
@@ -465,50 +545,93 @@ class MainActivity : Activity() {
         }
         val chatHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(12), dp(16), dp(12))
+            setPadding(dp(Dp.SM), dp(10), dp(Dp.MD), dp(10))
             setBackgroundColor(getColor(R.color.bgHeader))
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(60)
         }
         val back = TextView(this).apply {
-            text = "‹"; setTextColor(getColor(R.color.textPrimary)); textSize = 24f
+            text = "‹"
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 26f
             gravity = Gravity.CENTER
-            background = tappable(getColor(R.color.iconBg), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                rightMargin = dp(8)
+            includeFontPadding = false
+            background = roundRect(getColor(R.color.iconBg), dp(Radius.CIRCLE))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                rightMargin = dp(Dp.SM)
             }
         }
+        back.contentDescription = "返回"
         back.setOnClickListener { closeChat() }
+        // 顶栏头像与列表里的头像同源同形，进出会话时视觉是连续的。
+        chatAvatar = TextView(this).apply {
+            text = "?"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            background = circle(getColor(R.color.accent))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                rightMargin = dp(10)
+            }
+        }
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         chatTitle = TextView(this).apply {
-            setTextColor(getColor(R.color.textPrimary)); textSize = 17f; setTypeface(typeface, Typeface.BOLD)
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 16.5f
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            includeFontPadding = false
         }
-        chatSubtitle = TextView(this).apply { setTextColor(getColor(R.color.textMuted)); textSize = 12f }
+        chatSubtitle = TextView(this).apply {
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.META + 0.5f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+            includeFontPadding = false
+        }
         titles.addView(chatTitle); titles.addView(chatSubtitle)
         // Tapping the title opens group management (rename / members / leave).
         titles.setOnClickListener {
             if (currentGroup != null) groupManageDialog() else toast("单聊没有群设置")
         }
         pairButton = Button(this).apply {
-            text = "配对"; textSize = 13f
-            setTextColor(Color.WHITE); backgroundTintList = android.content.res
-                .ColorStateList.valueOf(getColor(R.color.accent))
-            setPadding(dp(18), dp(4), dp(18), dp(4))
+            text = "配对"
+            textSize = 12.5f
+            setTextColor(getColor(R.color.textOnAccent))
+            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                getColor(R.color.accent))
+            setPadding(dp(14), 0, dp(14), 0)
+            minHeight = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32))
         }
         pairButton.setOnClickListener { pairCurrent() }
         val searchToggle = TextView(this).apply {
-            text = "⌕"; setTextColor(getColor(R.color.textPrimary)); textSize = 19f
+            text = "⌕"
+            setTextColor(getColor(R.color.textPrimary))
+            textSize = 19f
             gravity = Gravity.CENTER
-            background = tappable(getColor(R.color.iconBg), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                leftMargin = dp(6)
+            includeFontPadding = false
+            background = roundRect(getColor(R.color.iconBg), dp(Radius.CIRCLE))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                leftMargin = dp(Dp.SM)
             }
         }
+        searchToggle.contentDescription = "搜索聊天记录"
         searchToggle.setOnClickListener { toggleSearch() }
-        chatHeader.addView(back); chatHeader.addView(titles)
-        chatHeader.addView(searchToggle); chatHeader.addView(pairButton)
+        chatHeader.addView(back)
+        chatHeader.addView(chatAvatar)
+        chatHeader.addView(titles)
+        chatHeader.addView(searchToggle)
+        chatHeader.addView(pairButton)
 
         transferState = TextView(this).apply {
             setTextColor(getColor(R.color.accent)); textSize = 12f
@@ -528,34 +651,50 @@ class MainActivity : Activity() {
         }
         val composer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(10), dp(8), dp(10), dp(10))
+            setPadding(dp(Dp.SM), dp(Dp.SM), dp(Dp.SM), dp(Dp.MD))
             setBackgroundColor(getColor(R.color.bgPanel))
-            gravity = Gravity.BOTTOM
+            gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
         }
         val attach = TextView(this).apply {
-            text = "▤"; setTextColor(getColor(R.color.textMuted)); textSize = 20f
-            setPadding(dp(10), dp(12), dp(10), dp(12))
+            text = "＋"
+            setTextColor(getColor(R.color.textMuted))
+            textSize = 22f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            background = roundRect(getColor(R.color.chipBg), dp(Radius.CIRCLE))
+            layoutParams = LinearLayout.LayoutParams(dp(Dp.TOUCH), dp(Dp.TOUCH)).apply {
+                rightMargin = dp(Dp.SM)
+            }
         }
         attachButton = attach
+        attach.contentDescription = "发送文件或图片"
         attach.setOnClickListener { attachFile() }
         inputEdit = EditText(this).apply {
             hint = "输入消息"; setHintTextColor(getColor(R.color.textMuted))
             setTextColor(getColor(R.color.textPrimary))
             background = outlined(getColor(R.color.bgBubbleIn),
-                                  getColor(R.color.divider), dp(14))
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            textSize = 14f
+                                  getColor(R.color.divider), dp(Radius.FIELD))
+            setPadding(dp(Dp.LG), dp(10), dp(Dp.LG), dp(10))
+            textSize = Type.BODY
+            includeFontPadding = false
+            minHeight = dp(Dp.TOUCH)
+            maxLines = 5
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        sendButton = Button(this).apply {
-            text = "发送"; textSize = 14f
-            setTextColor(Color.WHITE)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                getColor(R.color.accent))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply { leftMargin = dp(8) }
+        // 圆形发送键：文字按钮在这个宽度里永远显得笨重，图标键留出更多输入空间。
+        sendButton = TextView(this).apply {
+            text = "↑"
+            textSize = 20f
+            setTextColor(getColor(R.color.textOnAccent))
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            background = circle(getColor(R.color.accent))
+            layoutParams = LinearLayout.LayoutParams(dp(Dp.TOUCH), dp(Dp.TOUCH)).apply {
+                leftMargin = dp(Dp.SM)
+            }
+            contentDescription = "发送"
+            setOnClickListener { sendText() }
         }
-        sendButton.setOnClickListener { sendText() }
         atButton = TextView(this).apply {
             text = "@"; setTextColor(getColor(R.color.textMuted)); textSize = 18f
             setPadding(dp(10), dp(12), dp(2), dp(12))
@@ -926,7 +1065,10 @@ class MainActivity : Activity() {
             val ip = dev.optString("ip")
             val alias = dev.optString("alias").lowercase()
             if (ip.isEmpty() || alias.isEmpty()) { loose += dev; continue }
-            val key = "$alias|$ip"
+            // 端口必须进 key。同一台机器上官方 Flix 占 8891、RelayDesk 占 18991，
+            // 两者的默认别名都是机器名；只按 alias|ip 去重会把它们合成一条，
+            // 用户点那条发消息就发给了另一个产品，RelayDesk 永远收不到。
+            val key = "$alias|$ip|${dev.optInt("port")}"
             val cur = best[key]
             best[key] = if (cur == null || preferred(dev, cur)) dev else cur
         }
@@ -937,7 +1079,16 @@ class MainActivity : Activity() {
             val pinned = machineRows(dev, all).any { isPinnedPeer(it.optString("fingerprint")) }
             dev.put("pinned", if (pinned) 1 else 0)
         }
-        return (best.values + loose).sortedWith(
+        // 同一地址若有一台设备在线，其它同地址的**离线**行都是被取代的旧身份
+        // （换过 state 目录、历史测试数据）。留着它们，界面上就是一串同名设备，
+        // 点到离线那条只会发送失败。与桌面端 config.visible_devices() 同一规则。
+        var shown = best.values + loose
+        val onlineIps = shown.filter { isOnline(it) }
+            .map { it.optString("ip") }.filter { it.isNotEmpty() }.toSet()
+        if (onlineIps.isNotEmpty()) {
+            shown = shown.filter { isOnline(it) || it.optString("ip") !in onlineIps }
+        }
+        return shown.sortedWith(
             compareBy<JSONObject> { !(it.optInt("pinned") > 0) }
                 .thenBy { it.optString("alias").lowercase() })
     }
@@ -1002,116 +1153,129 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 background = if (selected)
                     outlined(getColor(R.color.selectedBg), getColor(R.color.accent),
-                             dp(16), dp(2))
+                             dp(Radius.CARD), dp(2))
                 else
-                    outlined(getColor(R.color.bgPanel), getColor(R.color.divider), dp(16))
-                setPadding(dp(12), dp(11), dp(12), dp(11))
+                    roundRect(getColor(R.color.bgPanel), dp(Radius.CARD))
+                setPadding(dp(Dp.MD), dp(Dp.MD), dp(Dp.MD), dp(Dp.MD))
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(4))
+                minimumHeight = dp(Dp.ROW_MIN)
+                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(Dp.SM))
             }
-            row.addView(TextView(this@MainActivity).apply {
-                text = name.take(1).uppercase()
-                setTextColor(Color.WHITE); textSize = 17f
-                setTypeface(typeface, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                background = circle(avatarColor(fp))
+            val online = isOnline(dev)
+            // 头像：在线时加一圈强调色，离线时压暗，比多一行文字更快读出来。
+            val avatar = label(name.take(1).uppercase(), 17f, Color.WHITE, bold = true,
+                               gravity = Gravity.CENTER).apply {
+                background = if (online)
+                    ring(avatarColor(fp), getColor(R.color.online))
+                else
+                    circle(avatarColor(fp))
+                alpha = if (online) 1f else 0.55f
                 layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            })
+            }
+            row.addView(avatar)
+
             val textColumn = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, dp(8), 0)
+                setPadding(dp(Dp.MD), 0, dp(Dp.SM), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val titleRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            titleRow.addView(TextView(this@MainActivity).apply {
-                text = name; setTextColor(getColor(R.color.textPrimary)); textSize = 15f
-                setTypeface(typeface, Typeface.BOLD)
-                maxWidth = dp(180)
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxLines = 1
+            titleRow.addView(label(name, Type.TITLE, getColor(R.color.textPrimary),
+                                   bold = true).apply {
+                // 长别名要给端口 chip 让位，否则 chip 被挤出屏幕。
+                maxWidth = dp(150)
             })
-            titleRow.addView(View(this@MainActivity).apply {
-                background = circle(if (isOnline(dev)) getColor(R.color.online)
-                                    else getColor(R.color.textMuted))
-                layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                    leftMargin = dp(6); gravity = Gravity.CENTER_VERTICAL
-                }
-                alpha = if (isOnline(dev)) 1f else 0.45f
-            })
-            fun chip(label: String, textColor: Int, fill: Int) =
-                TextView(this@MainActivity).apply {
-                    text = label; textSize = 9.5f; setTextColor(textColor)
-                    setPadding(dp(6), dp(2), dp(6), dp(2))
-                    background = roundRect(fill, dp(6))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        leftMargin = dp(6); gravity = Gravity.CENTER_VERTICAL
-                    }
-                }
-            if (store.isPaired(fp)) {
-                titleRow.addView(chip("已配对", getColor(R.color.chipText),
-                                      getColor(R.color.chipBg)))
+            // 同一台机器常见两行（Flix / RelayDesk），端口是唯一可靠的区分，必须露出来。
+            val ownPorts = store.devices()
+                .filter { it.optString("ip") == dev.optString("ip") }
+                .map { it.optInt("port") }.filter { it > 0 }.distinct()
+            if (ownPorts.size > 1 && dev.optInt("port") > 0) {
+                titleRow.addView(View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(6), 1)
+                })
+                titleRow.addView(chip(":${dev.optInt("port")}",
+                                      getColor(R.color.chipText), getColor(R.color.chipBg)))
             }
-            // `pinned` is stamped by dedupeDevices so a pin survives the peer
-            // re-creating its fingerprint.
             if (dev.optInt("pinned") > 0) {
+                titleRow.addView(View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(6), 1)
+                })
                 titleRow.addView(chip("置顶", getColor(R.color.accent),
                                       getColor(R.color.selectedBg)))
             }
-            val last = store.lastMessage(fp)
-            val preview = TextView(this@MainActivity).apply {
-                text = previewText(last)
-                setTextColor(getColor(R.color.textMuted)); textSize = 12f
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(3), 0, 0)
+            // 未配对才是需要提醒的状态；「已配对」是常态，不该占视觉位置。
+            if (!store.isPaired(fp)) {
+                titleRow.addView(View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(6), 1)
+                })
+                titleRow.addView(chip("未配对", getColor(R.color.danger),
+                                      getColor(R.color.chipBg)))
             }
             textColumn.addView(titleRow)
-            textColumn.addView(preview)
-            textColumn.addView(TextView(this@MainActivity).apply {
-                text = "${dev.optString("os")} · ${dev.optString("ip")}"
-                setTextColor(getColor(R.color.textMuted)); textSize = 10f
-                setPadding(0, dp(2), 0, 0)
+
+            val last = store.lastMessage(fp)
+            textColumn.addView(label(previewText(last), Type.PREVIEW,
+                                     getColor(R.color.chipText)).apply {
+                setPadding(0, dp(Dp.XS), 0, 0)
+            })
+            // 一行说清「在不在线 · 什么系统 · 哪个端口」，端口在有歧义时才有意义。
+            val metaBits = mutableListOf(statusTextAt(dev))
+            dev.optString("os").takeIf { it.isNotEmpty() }?.let {
+                metaBits += if (it == "windows") "Windows" else if (it == "android") "Android" else it
+            }
+            dev.optString("ip").takeIf { it.isNotEmpty() }?.let { ip ->
+                val port = dev.optInt("port")
+                metaBits += if (port > 0) "$ip:$port" else ip
+            }
+            textColumn.addView(label(metaBits.joinToString(" · "), Type.META,
+                                     getColor(R.color.textMuted)).apply {
+                setPadding(0, dp(3), 0, 0)
             })
             row.addView(textColumn)
 
             val rightColumn = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END
+                minimumWidth = dp(48)
             }
             val lastTime = last?.optLong("time", 0L) ?: 0L
+            // 时间不能被 ellipsize 掉：右列被标题+chip 挤窄时会变成「13…」。
+            // 单行不省略 + 给列一个最小宽度，短时间字符串就总能完整显示。
             rightColumn.addView(TextView(this@MainActivity).apply {
                 text = if (lastTime > 0) shortTime(lastTime) else seenText(dev)
-                setTextColor(getColor(R.color.textMuted)); textSize = 10f
+                textSize = Type.META
+                setTextColor(getColor(R.color.textMuted))
                 gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.END }
+                maxLines = 1
+                ellipsize = null
+                includeFontPadding = false
             })
             val lastRead = prefs.getLong("lastread_$fp", 0L)
             val unread = store.unreadCount(fp, lastRead)
             if (unread > 0) {
-                rightColumn.addView(TextView(this@MainActivity).apply {
-                    text = if (unread > 99) "99+" else unread.toString()
-                    setTextColor(Color.WHITE); textSize = 10f
-                    setTypeface(typeface, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    background = roundRect(getColor(R.color.accent), dp(9))
+                rightColumn.addView(label(
+                    if (unread > 99) "99+" else unread.toString(),
+                    Type.MICRO, getColor(R.color.textOnAccent), bold = true,
+                    gravity = Gravity.CENTER).apply {
+                    background = roundRect(getColor(R.color.accent), dp(Radius.CIRCLE))
                     minWidth = dp(20); minHeight = dp(20)
                     setPadding(dp(6), dp(2), dp(6), dp(2))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(6); gravity = Gravity.END
+                        topMargin = dp(Dp.XS); gravity = Gravity.END
                     }
                 })
             }
             row.addView(rightColumn)
             return row
         }
+
+        private fun statusTextAt(dev: JSONObject): String =
+            statusText(isOnline(dev), dev.optLong("seenAt", 0L))
     }
 
     private inner class GroupAdapter : BaseAdapter() {
@@ -1132,83 +1296,84 @@ class MainActivity : Activity() {
             val name = group.optString("name").ifEmpty { "群聊" }
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                background = roundRect(getColor(R.color.bgPanel), dp(14))
-                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = if (dualPane && currentGroup?.optString("id") == gid)
+                    outlined(getColor(R.color.selectedBg), getColor(R.color.accent),
+                             dp(Radius.CARD), dp(2))
+                else
+                    roundRect(getColor(R.color.bgPanel), dp(Radius.CARD))
+                setPadding(dp(Dp.MD), dp(Dp.MD), dp(Dp.MD), dp(Dp.MD))
                 gravity = Gravity.CENTER_VERTICAL
-                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(4))
+                minimumHeight = dp(Dp.ROW_MIN)
+                layoutParams = AbsParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(Dp.SM))
             }
-            if (dualPane && currentGroup?.optString("id") == gid) {
-                (row.background as android.graphics.drawable.GradientDrawable)
-                    .setStroke(dp(2), getColor(R.color.accent))
-            }
-            row.addView(TextView(this@MainActivity).apply {
-                text = "群"; setTextColor(Color.WHITE); textSize = 15f
-                setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            row.addView(label("群", 15f, Color.WHITE, bold = true,
+                               gravity = Gravity.CENTER).apply {
                 background = circle(avatarColor(gid))
-                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             })
             val textColumn = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, dp(8), 0)
+                setPadding(dp(Dp.MD), 0, dp(Dp.SM), 0)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val titleRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
-            titleRow.addView(TextView(this@MainActivity).apply {
-                text = name; setTextColor(getColor(R.color.textPrimary)); textSize = 15f
-                setTypeface(typeface, Typeface.BOLD); maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = dp(200)
-            })
+            titleRow.addView(label(name, Type.TITLE, getColor(R.color.textPrimary),
+                                   bold = true).apply { maxWidth = dp(150) })
             if (group.optInt("pinned") > 0) {
-                titleRow.addView(TextView(this@MainActivity).apply {
-                    text = "置顶"; textSize = 10f
-                    setTextColor(getColor(R.color.accent))
-                    setPadding(dp(8), dp(2), 0, 0)
+                titleRow.addView(View(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(6), 1)
                 })
+                titleRow.addView(chip("置顶", getColor(R.color.accent),
+                                      getColor(R.color.selectedBg)))
             }
-            titleRow.addView(TextView(this@MainActivity).apply {
-                text = if (group.optLong("leftAt", 0L) > 0) "已退出"
-                       else "${group.optInt("memberCount")} 人"
-                textSize = 10f
-                setTextColor(getColor(R.color.textMuted))
-                setPadding(dp(8), dp(2), 0, 0)
+            titleRow.addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(6), 1)
             })
+            val leftGroup = group.optLong("leftAt", 0L) > 0
+            titleRow.addView(chip(
+                if (leftGroup) "已退出" else "${group.optInt("memberCount")} 人",
+                if (leftGroup) getColor(R.color.danger) else getColor(R.color.chipText),
+                getColor(R.color.chipBg)))
             textColumn.addView(titleRow)
-            textColumn.addView(TextView(this@MainActivity).apply {
-                text = groupPreview(group.optString("id"))
-                setTextColor(getColor(R.color.textMuted)); textSize = 12f
-                maxLines = 1; setPadding(0, dp(3), 0, 0)
-                ellipsize = android.text.TextUtils.TruncateAt.END
+            textColumn.addView(label(groupPreview(gid), Type.PREVIEW,
+                                     getColor(R.color.chipText)).apply {
+                setPadding(0, dp(Dp.XS), 0, 0)
             })
             row.addView(textColumn)
 
             val rightColumn = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.END
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+                minimumWidth = dp(48)
             }
             val last = store.groupLastMessage(gid)
             val lastTime = last?.optLong("time", 0L) ?: 0L
             rightColumn.addView(TextView(this@MainActivity).apply {
                 text = if (lastTime > 0) shortTime(lastTime) else ""
-                setTextColor(getColor(R.color.textMuted)); textSize = 10f
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.END }
+                textSize = Type.META
+                setTextColor(getColor(R.color.textMuted))
+                gravity = Gravity.END
+                maxLines = 1
+                ellipsize = null
+                includeFontPadding = false
             })
-            val unread = if (group.optLong("leftAt", 0L) > 0) 0 else store.groupUnread(gid,
+            val unread = if (leftGroup) 0 else store.groupUnread(gid,
                 fingerprint, prefs.getLong("lastread_group_$gid", 0L))
             if (unread > 0) {
-                rightColumn.addView(TextView(this@MainActivity).apply {
-                    text = if (unread > 99) "99+" else unread.toString()
-                    setTextColor(Color.WHITE); textSize = 10f; gravity = Gravity.CENTER
-                    background = circle(getColor(R.color.accent))
-                    minWidth = dp(18); minHeight = dp(18)
-                    setPadding(dp(5), dp(2), dp(5), dp(2))
+                rightColumn.addView(label(
+                    if (unread > 99) "99+" else unread.toString(),
+                    Type.MICRO, getColor(R.color.textOnAccent), bold = true,
+                    gravity = Gravity.CENTER).apply {
+                    background = roundRect(getColor(R.color.accent), dp(Radius.CIRCLE))
+                    minWidth = dp(20); minHeight = dp(20)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(6); gravity = Gravity.END
+                        topMargin = dp(Dp.XS); gravity = Gravity.END
                     }
                 })
             }
@@ -1250,12 +1415,28 @@ class MainActivity : Activity() {
 
     private fun manualAddDialog() {
         val input = EditText(this).apply {
-            hint = "IP:端口（默认 8891）"
+            hint = "192.168.1.20:8891"
+            setHintTextColor(getColor(R.color.textMuted))
             setTextColor(getColor(R.color.textPrimary))
+            textSize = Type.BODY
+            includeFontPadding = false
+            background = outlined(getColor(R.color.bgBubbleIn),
+                                  getColor(R.color.divider), dp(Radius.FIELD))
+            setPadding(dp(Dp.LG), dp(12), dp(Dp.LG), dp(12))
+            setSingleLine()
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Dp.XL), dp(Dp.SM), dp(Dp.XL), 0)
+            addView(input)
+            addView(label("留空端口则用 8891；不确定就带上端口。",
+                          Type.META, getColor(R.color.textMuted)).apply {
+                setPadding(dp(Dp.XS), dp(Dp.SM), 0, 0)
+            })
         }
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("手动添加设备")
-            .setView(input)
+            .setView(body)
             .setPositiveButton("添加") { _, _ ->
                 val raw = input.text.toString().trim().ifEmpty { return@setPositiveButton }
                 val (ip, port) = if (raw.contains(":")) {
@@ -1294,11 +1475,7 @@ class MainActivity : Activity() {
             toast("先在「设备」里配对至少一台设备")
             return
         }
-        val nameInput = EditText(this).apply {
-            hint = "群聊名称"
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-        }
+        val nameInput = dialogField("群聊名称")
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("新建群聊")
             .setView(nameInput)
@@ -1426,11 +1603,8 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(4), dp(20), dp(4))
         }
         column.addView(sectionLabel(if (left) "群名称 · 已退出，只读" else "群名称"))
-        val nameInput = EditText(this).apply {
-            setText(store.group(gid)?.optString("name") ?: "")
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            hint = "群聊名称"; isEnabled = !left; setSingleLine()
-        }
+        val nameInput = dialogField("群聊名称",
+            store.group(gid)?.optString("name") ?: "", enabled = !left)
         column.addView(nameInput)
         val saveName = Button(this).apply {
             text = "保存名称"; isEnabled = !left
@@ -1606,18 +1780,32 @@ class MainActivity : Activity() {
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(16), dp(24), dp(8))
+            setPadding(dp(Dp.XL), dp(Dp.LG), dp(Dp.XL), dp(Dp.SM))
         }
         if (bitmap != null) {
+            // 二维码用白色圆角底板托住：深色主题里直接贴黑底会糊成一块。
             column.addView(ImageView(this).apply {
                 setImageBitmap(bitmap)
-                layoutParams = LinearLayout.LayoutParams(dp(220), dp(220))
+                background = roundRect(Color.WHITE, dp(Radius.CARD))
+                setPadding(dp(Dp.SM), dp(Dp.SM), dp(Dp.SM), dp(Dp.SM))
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(236), dp(236)).apply { bottomMargin = dp(Dp.MD) }
             })
         }
         column.addView(TextView(this).apply {
-            text = "让另一台设备扫描此码即可配对\nIP ${localIpv4()} · 端口 ${ownPort()}"
-            setTextColor(getColor(R.color.textMuted)); textSize = 12f
-            gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(4))
+            text = "让另一台设备扫描此码即可配对"
+            setTextColor(getColor(R.color.textMuted))
+            textSize = Type.PREVIEW
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        })
+        column.addView(TextView(this).apply {
+            text = "${localIpv4()} · 端口 ${ownPort()}"
+            setTextColor(getColor(R.color.chipText))
+            textSize = Type.META
+            gravity = Gravity.CENTER
+            setPadding(0, dp(3), 0, dp(Dp.XS))
+            includeFontPadding = false
         })
         // Readable counterpart of the code inside the QR: the desktop shows
         // the same 4 digits when it asks its operator to approve a pair.
@@ -1802,6 +1990,8 @@ class MainActivity : Activity() {
             val fresh = store.group(group.optString("id")) ?: group
             currentGroup = fresh
             chatTitle.text = fresh.optString("name").ifEmpty { "群聊" }
+            chatAvatar.text = "群"
+            chatAvatar.background = circle(getColor(R.color.accent))
             val members = store.groupMembers(fresh.optString("id"))
             if (fresh.optLong("leftAt", 0L) > 0) {
                 chatSubtitle.text = "已退出群聊 · 历史只读"
@@ -1821,6 +2011,13 @@ class MainActivity : Activity() {
         val fresh = store.devices().firstOrNull { it.optString("fingerprint") == fp } ?: peer
         currentPeer = fresh
         chatTitle.text = fresh.optString("alias").ifEmpty { fp.take(8) }
+        chatAvatar.text = (fresh.optString("alias").ifEmpty { fp }).take(1).uppercase()
+        // 顶栏头像跟着列表走：同一个指纹同一个色，同一个在线状态同一个环。
+        chatAvatar.background = if (isOnline(fresh))
+            ring(avatarColor(fp), getColor(R.color.online))
+        else
+            circle(avatarColor(fp))
+        chatAvatar.alpha = if (isOnline(fresh)) 1f else 0.6f
         val online = if (isOnline(fresh)) "在线" else seenText(fresh)
         chatSubtitle.text = "$online · ${fresh.optString("ip")}"
         chatSubtitle.setTextColor(if (isOnline(fresh)) getColor(R.color.online)
@@ -1989,24 +2186,34 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val msg = items[position]
             val outgoing = msg.optString("from") == fingerprint
-            val wrap = convertView as? FrameLayout ?: FrameLayout(this@MainActivity)
-            wrap.removeAllViews()
+            // 外层竖排：上面气泡/图片，下面时间小字。时间从气泡里拿出来后，
+            // 正文宽度不再被时间占掉，同一句话不会因为时间换行。
+            val outer = convertView as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            outer.removeAllViews()
+            val wrap = FrameLayout(this@MainActivity)
             val failed = msg.optInt("status") == 2
             if (msg.optInt("type") != Wire.TYPE_TEXT &&
                 Media.isImage(msg.optString("fileName")) &&
                 msg.optString("filePath").isNotEmpty()) {
                 bindImageBubble(wrap, msg, outgoing)
-                return wrap
+                outer.addView(wrap)
+                outer.addView(timeLine(msg, outgoing))
+                return outer
             }
             val bubble = TextView(this@MainActivity).apply {
-                textSize = 14f
+                textSize = Type.BODY
                 setTextColor(if (outgoing) getColor(R.color.textOnAccent) else getColor(R.color.textPrimary))
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                background = roundRect(
+                setPadding(dp(Dp.MD), dp(9), dp(Dp.MD), dp(9))
+                // 气泡用不对称圆角（靠发送方一侧收窄）代替尖角，方向一眼可辨，
+                // 也不需要额外的三角形 View。
+                background = bubble(
                     if (outgoing) getColor(R.color.accent) else getColor(R.color.bgBubbleIn),
-                    dp(10))
+                    tailOnRight = outgoing)
                 text = bubbleDisplayText(msg, outgoing)
-                maxWidth = dp(280)
+                maxWidth = dp(288)
+                includeFontPadding = false
             }
             if (failed) bubble.setTextColor(getColor(R.color.bubbleTextFailed))
             val params = FrameLayout.LayoutParams(
@@ -2029,7 +2236,34 @@ class MainActivity : Activity() {
                 true
             }
             wrap.addView(bubble)
-            return wrap
+            outer.addView(wrap)
+            outer.addView(timeLine(msg, outgoing))
+            return outer
+        }
+
+        /** 时间放在气泡下方：正文不被时间挤，读起来也更像聊天软件。 */
+        private fun timeLine(msg: JSONObject, outgoing: Boolean): TextView {
+            val stamp = timeFormat.format(Date(msg.optLong("time")))
+            val status = msg.optInt("status")
+            // 别对失败的消息也说「已送达」：状态是 1/2 时必须如实写。
+            val suffix = when {
+                !outgoing -> ""
+                status == 1 -> " · 发送中"
+                status == 2 -> " · 发送失败"
+                else -> " · 已送达"
+            }
+            return TextView(this@MainActivity).apply {
+                text = stamp + suffix
+                textSize = Type.MICRO
+                setTextColor(if (outgoing && status == 2)
+                    getColor(R.color.bubbleTextFailed)
+                else getColor(R.color.textMuted))
+                gravity = if (outgoing) Gravity.END else Gravity.START
+                maxLines = 1
+                ellipsize = null
+                includeFontPadding = false
+                setPadding(dp(28), dp(1), dp(28), dp(6))
+            }
         }
     }
 
@@ -2097,10 +2331,11 @@ class MainActivity : Activity() {
                 msg.optString("filePath").isNotEmpty() -> " · 已保存，点按打开"
                 else -> " · 已接收"
             }
-            "▤  ${msg.optString("fileName")}\n${formatSize(msg.optLong("fileSize"))}$state\n$time"
+            "▤  ${msg.optString("fileName")}\n${formatSize(msg.optLong("fileSize"))}$state"
         } else {
+            // 「发送失败」由气泡下方的时间行承担；正文只留可操作的动作，不说两遍。
             msg.optString("text") +
-                (if (failed(outgoing, status)) "\n⚠ 发送失败 · 点按重试" else "") + "\n$time"
+                (if (failed(outgoing, status)) "\n⚠ 点按重试" else "")
         }
     }
 
@@ -2307,6 +2542,7 @@ class MainActivity : Activity() {
             return
         }
         val peer = requirePeer() ?: return
+        val peerFp = peer.optString("fingerprint")
         val target = resolve(peer) ?: run { toast("对端无地址"); return }
         val fp = peer.optString("fingerprint")
         val bubble = Wire.textBubble(fingerprint, fp, text)
@@ -2316,7 +2552,7 @@ class MainActivity : Activity() {
             bubble.optLong("time"), "", text = text, status = 1)
         refreshMessages()
         Thread {
-            val ok = postTextWithRetry(target.first, target.second, bubble)
+            val ok = postTextWithRetry(target.first, target.second, bubble, peerFp)
             store.setMessageStatus(id, if (ok) 0 else 2)
             mainHandler.post {
                 refreshMessages()
@@ -2363,19 +2599,52 @@ class MainActivity : Activity() {
     }
 
     /** Initial attempt plus 3 retries at 0.5s/1.5s/4s backoff (v2A brief §3-7). */
-    private fun postTextWithRetry(ip: String, port: Int, bubble: JSONObject): Boolean {
+    private fun postTextWithRetry(ip: String, port: Int, bubble: JSONObject,
+                                  peerFp: String = ""): Boolean {
+        var targetIp = ip
+        var targetPort = port
         val backoffs = longArrayOf(0, 500, 1500, 4000)
         for ((attempt, delay) in backoffs.withIndex()) {
             if (delay > 0) Thread.sleep(delay)
             try {
-                ChannelClient.postBubble(ip, port, bubble,
+                ChannelClient.postBubble(targetIp, targetPort, bubble,
                     timeoutMs = if (attempt == 0) 8000 else 5000)
                 return true
             } catch (_: Exception) {
-                // fall through to the next attempt
+                // 第一轮失败后先核实一次身份：同机可能同时跑 Flix 与 RelayDesk，
+                // 缓存里的端口被另一个产品占了就会一直打到错的地方。桌面端
+                // routing.deliver_with_repair() 是同一策略（缓存优先、失败才修）。
+                if (attempt == 1 && peerFp.isNotEmpty()) {
+                    val live = reprobePeer(targetIp, targetPort, peerFp)
+                    if (live != null) {
+                        targetIp = live.first
+                        targetPort = live.second
+                    }
+                }
             }
         }
         return false
+    }
+
+    /** 向地址核实真实身份与端口；命中期望指纹时把结果写回设备表。 */
+    private fun reprobePeer(ip: String, port: Int, wantFp: String): Pair<String, Int>? {
+        val sibling = if (port == Wire.DEVICE_PORT) 18991 else Wire.DEVICE_PORT
+        for (candidate in listOf(port, sibling).distinct()) {
+            try {
+                val modal = ChannelClient.pingV2(ip, candidate, fingerprint, alias,
+                    Runtime.servicePort, timeoutMs = 2500)
+                if (modal.optString("fingerprint") != wantFp) continue
+                val livePort = modal.optInt("port", candidate)
+                    .takeIf { it > 0 } ?: candidate
+                store.upsertDevice(wantFp, modal.optString("alias"),
+                    modal.optString("deviceModel"), livePort,
+                    modal.optInt("version"), ip, modal.optString("os"))
+                return ip to livePort
+            } catch (_: Exception) {
+                // try the next candidate port
+            }
+        }
+        return null
     }
 
     private fun retryText(msg: JSONObject) {
@@ -2410,13 +2679,14 @@ class MainActivity : Activity() {
             return
         }
         val peer = requirePeer() ?: return
+        val peerFp = peer.optString("fingerprint")
         val target = resolve(peer) ?: run { toast("对端无地址"); return }
         val bubble = Wire.textBubble(fingerprint, peer.optString("fingerprint"), text,
             id = id, time = msg.optLong("time"))
         store.setMessageStatus(id, 1)
         refreshMessages()
         Thread {
-            val ok = postTextWithRetry(target.first, target.second, bubble)
+            val ok = postTextWithRetry(target.first, target.second, bubble, peerFp)
             store.setMessageStatus(id, if (ok) 0 else 2)
             mainHandler.post { refreshMessages(); refreshDevices() }
         }.start()
@@ -2752,16 +3022,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(0))
         }
-        val baseEdit = EditText(this).apply {
-            hint = "http://192.168.1.10:18993"
-            setText(prefs.getString("model_base", "").orEmpty())
-            setSingleLine()
-        }
-        val tokenEdit = EditText(this).apply {
-            hint = "rd-…"
-            setText(prefs.getString("model_token", "").orEmpty())
-            setSingleLine()
-        }
+        val baseEdit = dialogField("http://192.168.1.10:18993",
+            prefs.getString("model_base", "").orEmpty())
+        val tokenEdit = dialogField("rd-…",
+            prefs.getString("model_token", "").orEmpty())
         column.addView(baseEdit)
         column.addView(tokenEdit)
         AlertDialog.Builder(this, dlgTheme())
@@ -2905,12 +3169,7 @@ class MainActivity : Activity() {
     }
 
     private fun editAliasDialog() {
-        val input = EditText(this).apply {
-            setText(alias); setSingleLine()
-            setTextColor(getColor(R.color.textPrimary)); setHintTextColor(getColor(R.color.textMuted))
-            hint = "本机名称"
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-        }
+        val input = dialogField("本机名称", alias)
         AlertDialog.Builder(this, dlgTheme())
             .setTitle("修改本机名称")
             .setView(input)
@@ -2978,6 +3237,51 @@ class MainActivity : Activity() {
                 closeSettings()
             chatScreen.visibility == View.VISIBLE -> closeChat()
             else -> super.onBackPressed()
+        }
+    }
+
+    /**
+     * 把已落到本机缓存的文件发给某台设备。
+     *
+     * 抽出来是为了让自动化入口（`-e rdProbe sendfile -e peer <fp>`）能跑一次真实的
+     * 「手机 → 电脑」文件传输：这台机器的文件选择器没法用脚本驱动，而文件收发是
+     * 用户最常报障的那条链路。
+     *
+     * 注意：`onActivityResult` 里的选文件路径仍然是自己内联的一份实现（含群聊分支
+     * 与图片压缩），没有改成调用这里 —— 那条路径在本机无法回归验证，不动它。
+     */
+    private fun sendCachedFileToPeer(file: java.io.File, sendName: String,
+                                     mime: String, peer: JSONObject): Boolean {
+        val target = resolve(peer) ?: return false
+        val fp = peer.optString("fingerprint")
+        val rid = Wire.newId()
+        val bubble = Wire.fileBubble(fingerprint, fp, rid, sendName, mime,
+            file.length())
+        store.addMessage(rid, fingerprint, fp, Wire.TYPE_FILE,
+            bubble.optLong("time"), "", fileName = sendName, fileSize = file.length(),
+            filePath = file.absolutePath, status = 1)
+        mainHandler.post { refreshMessages() }
+        return try {
+            ChannelClient.postBubble(target.first, target.second, bubble)
+            java.io.FileInputStream(file).use { input ->
+                ChannelClient.uploadFile(target.first, target.second, rid, sendName,
+                    file.length(), input) { sent ->
+                    live[rid] = JSONObject().put("rid", rid)
+                        .put("got", sent).put("total", file.length())
+                        .put("done", sent >= file.length())
+                    mainHandler.post { refreshMessages() }
+                }
+            }
+            store.setMessageStatus(rid, 0)
+            android.util.Log.i("RelayDeskProbe",
+                "sendfile ok -> $sendName ${file.length()}B to ${fp.take(8)}")
+            mainHandler.post { refreshMessages() }
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("RelayDeskProbe", "sendfile failed: ${e.message}")
+            store.setMessageStatus(rid, 2)
+            mainHandler.post { refreshMessages() }
+            false
         }
     }
 

@@ -141,12 +141,41 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
                   file=sys.stderr, flush=True)
             return
         devices[fp] = dev
+        _record_device(store, dev, fp, ip=ip)
+        print(f"[discover] {dev.get('alias')} ({fp[:8]}) moved to "
+              f"{ip}:{port}", file=sys.stderr, flush=True)
+
+    def _record_device(store, dev: dict, fp: str, *, ip: str | None = None) -> None:
+        """把一台设备的身份写进设备表，并清掉同地址上的旧身份。
+
+        一个 `(ip, port)` 只可能有一个服务在听，所以刚收到的 announce 就是该地址
+        的权威身份。表里其它指向同一 `(ip, port)` 的指纹全是过期的：换过 state
+        目录留下的旧指纹、别人伪造的 announce、历史测试数据。
+
+        不清掉它们会出两类问题：
+          * 界面长出「同名 · 幽灵端口」，用户点到就发不出去；
+          * `resolve_target()` 可能选中那条旧的，接收方认不出 deviceId（403）。
+        """
+        record_ip = ip if ip is not None else dev.get("ip", "")
         store.upsert_device(fp, alias=dev.get("alias", ""),
                             device_model=dev.get("deviceModel", ""),
                             port=dev.get("port"), version=dev.get("version"),
-                            ip=ip, os_name=dev.get("os", ""))
-        print(f"[discover] {dev.get('alias')} ({fp[:8]}) moved to "
-              f"{ip}:{port}", file=sys.stderr, flush=True)
+                            ip=record_ip, os_name=dev.get("os", ""))
+        try:
+            device_port = int(dev.get("port") or 0)
+        except (TypeError, ValueError):
+            device_port = 0
+        address = (record_ip or "").strip()
+        if not (address and device_port):
+            return
+        removed = store.con.execute(
+            "DELETE FROM persistence_devices"
+            " WHERE ip=? AND port=? AND fingerprint<>?",
+            (address, device_port, fp)).rowcount
+        if removed:
+            store.con.commit()
+            print(f"[discover] dropped {removed} stale identity row(s) for "
+                  f"{address}:{device_port}", file=sys.stderr, flush=True)
 
     def on_device(dev: dict) -> None:
         fp = dev.get("fingerprint")
@@ -181,13 +210,12 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
             return
         devices[fp] = dev
         try:
-            store.upsert_device(fp, alias=dev.get("alias", ""),
-                                device_model=dev.get("deviceModel", ""),
-                                port=dev.get("port"), version=dev.get("version"),
-                                ip=dev.get("ip", ""), os_name=dev.get("os", ""))
+            _record_device(store, dev, fp)
         except Exception as e:
             print(f"[store] {e}", file=sys.stderr, flush=True)
             return
+        # 一个 (ip, port) 只有一个服务在听，所以刚刚收到的这条 announce 就是
+        # 该地址的**权威**身份（冲突清理在 _record_device 里做）。
         if api_publish:
             api_publish({"type": "devicesChanged",
                          "payload": list(devices.values())})
