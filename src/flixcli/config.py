@@ -290,6 +290,9 @@ class Store:
             local_ips = local_ipv4s()
         # Loopback is this machine by definition: a native client installed
         # side by side probes as 127.0.0.1 and must not show up as a device.
+        # 例外（v2.8.0）：**已配对**的回环 peer 几乎只可能是经 `adb reverse`
+        # 接进来的真机（本机自己的实例指纹相同，上面那段已按 own 排除）。
+        # 一律隐藏会让「USB 回路联调」时设备列表空着一片，用户以为没配上。
         mine = {ip for ip in local_ips if ip} | {"127.0.0.1", "::1"}
         by_key: dict[tuple[str, str], dict] = {}
         without_ip: list[dict] = []
@@ -303,7 +306,11 @@ class Store:
             if str(row.get("fingerprint") or "").startswith("ip:"):
                 continue
             ip = (row.get("ip") or "").strip()
-            if ip and ip in mine:
+            # 回环地址只有「已配对」时才展示（见上面 mine 的注释）；
+            # 本机自己的回环实例指纹相同，已经按 own 排除了。
+            loopback = ip in ("127.0.0.1", "::1")
+            if ip and ip in mine and not (
+                    loopback and self.is_paired(str(row.get("fingerprint") or ""))):
                 continue
             if not ip:
                 without_ip.append(row)
@@ -330,8 +337,13 @@ class Store:
         # （换过 state 目录、伪造 announce、历史测试数据）。留着它们，界面上就是
         # 一串同名设备，用户点到离线那条只会看到发送失败。
         from .presence import is_online
+        # 回环地址不参与「同地址被取代」的剪枝：127.0.0.1 上每一条其实是
+        # adb reverse/forward 的独立隧道端点（手机 App、官方 Flix 各一个端口），
+        # 它们本来就共享同一个"地址"。按地址剪枝会把它们互相挤掉，用户以为
+        # 没配上（v2.8.0 联调时实测：手机与官方 Flix 都被隐藏）。
         online_ips = {(r.get("ip") or "").strip() for r in rows
-                      if is_online(r)}
+                      if is_online(r)
+                      and (r.get("ip") or "").strip() not in ("127.0.0.1", "::1")}
         if online_ips:
             rows = [r for r in rows
                     if is_online(r)
