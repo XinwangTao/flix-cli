@@ -144,35 +144,77 @@ def signature_headers(secret: str, *, method: str, path: str,
 
 # --- 重放防护 ----------------------------------------------------------------
 class NonceCache:
-    """进程内 nonce 去重（LRU，按 fingerprint 分桶）。
+    """进程内 nonce 去重：**按 peer 分桶 + 时间高水位**，桶与桶互不影响。
 
     只在签名**验证通过之后**才记 nonce：先记会让攻击者用垃圾签名把合法请求的
-    nonce 烧掉（拒绝服务）。容量默认 20000 条，远超 300 秒窗口内两条 peer 的
-    正常请求量。
+    nonce 烧掉（拒绝服务）。
+
+    为什么不是一个大 LRU（v2.7.1 前是 capacity=20000 的全局表）：那让任意一个
+    已配对 peer 能靠灌请求把别人的 nonce 挤掉，于是在 300 秒窗口内被挤掉的请求
+    可以重放。分桶后每个 peer 的有界状态只淘汰它自己的记录，谁也影响不了谁。
+
+    每个 peer 保留两种状态：
+      * ``high``  已接受过的最大时间戳 —— 明显倒退的请求直接判重放；
+      * ``seen``  该 peer 近期的 nonce 集合（有界 LRU，默认 4096 条/peer；
+                  300 秒窗口内一个正常 peer 不可能发到 4096 条签名请求）。
     """
 
-    def __init__(self, capacity: int = 20000):
-        self.capacity = max(10000, int(capacity))
-        self._seen: OrderedDict[tuple[str, str], float] = OrderedDict()
+    def __init__(self, capacity_per_peer: int = 4096, max_peers: int = 512):
+        self.capacity_per_peer = max(64, int(capacity_per_peer))
+        self.max_peers = max(8, int(max_peers))
+        self._peers: OrderedDict[str, tuple[int, OrderedDict[str, float]]] = \
+            OrderedDict()
 
-    def check_and_store(self, fingerprint: str, nonce: str) -> bool:
-        """nonce 新鲜则记下并返回 True；重复返回 False。"""
-        key = (str(fingerprint or ""), str(nonce or ""))
-        if not key[1]:
+    def _bucket(self, fingerprint: str) -> tuple[int, OrderedDict[str, float]]:
+        key = str(fingerprint or "")
+        bucket = self._peers.get(key)
+        if bucket is None:
+            bucket = (0, OrderedDict())
+            self._peers[key] = bucket
+            while len(self._peers) > self.max_peers:
+                self._peers.popitem(last=False)
+        else:
+            self._peers.move_to_end(key)
+        return bucket
+
+    def check_and_store(self, fingerprint: str, nonce: str,
+                        stamp: int | float | None = None) -> bool:
+        """非重放则记下并返回 True；重复 / 时间倒退返回 False。
+
+        ``stamp`` 是可选的签名时间戳：给了就顺带维护时间高水位，明显早于已见过
+        最大时间戳的请求（超过窗口）即便 nonce 没重复也算重放。
+        """
+        if not str(nonce or ""):
             return False
-        if key in self._seen:
-            self._seen.move_to_end(key)
+        high, seen = self._bucket(fingerprint)
+        if stamp is not None:
+            try:
+                value = int(stamp)
+            except (TypeError, ValueError):
+                value = None
+            if value is not None:
+                if high and value < high - TIMESTAMP_WINDOW_S:
+                    return False
+                if value > high:
+                    self._peers[str(fingerprint or "")] = (value, seen)
+                    high = value
+        key = str(nonce)
+        if key in seen:
+            seen.move_to_end(key)
             return False
-        self._seen[key] = time.monotonic()
-        while len(self._seen) > self.capacity:
-            self._seen.popitem(last=False)
+        seen[key] = time.monotonic()
+        while len(seen) > self.capacity_per_peer:
+            seen.popitem(last=False)
         return True
 
     def clear(self) -> None:
-        self._seen.clear()
+        self._peers.clear()
 
-    def __len__(self) -> int:  # 便于诊断/测试
-        return len(self._seen)
+    def __len__(self) -> int:  # 便于诊断/测试：总记录数
+        return sum(len(seen) for _high, seen in self._peers.values())
+
+    def peers(self) -> int:  # 便于诊断/测试：分桶数
+        return len(self._peers)
 
 
 NONCES = NonceCache()
@@ -237,7 +279,7 @@ def verify_headers(secret: str, headers: Mapping[str, str], *, method: str,
     canonical = canonical_string(stamp, nonce, method, path, digest, fingerprint)
     if not verify(secret, canonical, signature):
         return BAD_SIGNATURE, "signature does not match the paired secret"
-    if not NONCES.check_and_store(fingerprint, nonce):
+    if not NONCES.check_and_store(fingerprint, nonce, stamp):
         return REPLAYED_NONCE, f"nonce {nonce[:12]}… was already used"
     return OK, ""
 

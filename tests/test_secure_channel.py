@@ -182,16 +182,19 @@ class VerifyTests(unittest.TestCase):
 
 
 class NonceCacheTests(unittest.TestCase):
-    def test_capacity_keeps_at_least_ten_thousand(self):
-        self.assertGreaterEqual(secure_channel.NonceCache(capacity=10).capacity,
-                                10000)
+    def test_capacity_has_a_sane_floor(self):
+        # 每个 peer 的桶都要有下限，否则窗口内正常的并发请求会被误判重放
+        self.assertGreaterEqual(
+            secure_channel.NonceCache(capacity_per_peer=1).capacity_per_peer, 64)
 
-    def test_lru_evicts_oldest(self):
-        cache = secure_channel.NonceCache(capacity=10000)
-        for index in range(10001):
+    def test_bucket_evicts_its_own_oldest(self):
+        cache = secure_channel.NonceCache(capacity_per_peer=64)
+        for index in range(65):
             self.assertTrue(cache.check_and_store("fp", f"n{index}"))
-        self.assertFalse(cache.check_and_store("fp", "n10000"))
-        self.assertEqual(len(cache), 10000)
+        # 刚写进去的还在；最老的已被自身桶淘汰
+        self.assertFalse(cache.check_and_store("fp", "n64"))
+        self.assertTrue(cache.check_and_store("fp", "n0"))
+        self.assertEqual(len(cache), 64)
 
 
 class PairSecretStoreTests(unittest.TestCase):
