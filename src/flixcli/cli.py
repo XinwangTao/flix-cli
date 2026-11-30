@@ -1025,25 +1025,90 @@ def cmd_bubbles(args) -> int:
     return 0
 
 
+async def _auto_pair_candidates(store, ident: dict, args) -> list[dict]:
+    """扫一遍局域网，返回**未配对**且能 ping 通的候选（按端口优先级）。
+
+    给 ``flix pair --auto``（无目标）用。只做发现，不写库 —— 真正的配对交给
+    ``daemon_runtime.auto_pair_once``，它还会用 /ping_v2 反证指纹。
+    """
+    from . import PROBE_PORTS
+    from . import discovery
+    from .channel import ping_v2
+
+    found: dict[str, dict] = {}
+
+    def remember(dev: dict) -> None:
+        fp = str(dev.get("fingerprint") or "")
+        ip = str(dev.get("ip") or "")
+        if not fp or not ip or fp == ident.get("fingerprint"):
+            return
+        found.setdefault(fp, {"fingerprint": fp, "ip": ip,
+                              "port": int(dev.get("port") or DEVICE_PORT),
+                              "alias": str(dev.get("alias") or "")})
+
+    try:
+        await discovery.scan_lan(remember, ident, ports=PROBE_PORTS,
+                                 timeout=1.2)
+    except Exception:  # noqa: BLE001 - 扫不到就是没有候选
+        pass
+    out = []
+    for dev in found.values():
+        if store.is_paired(dev["fingerprint"]):
+            continue
+        try:
+            modal = await ping_v2(dev["ip"], ident, port=dev["port"],
+                                  device_port=getattr(args, "device_port",
+                                                      DEVICE_PORT),
+                                  timeout=2.0)
+        except Exception:  # noqa: BLE001
+            continue
+        if not modal or modal.get("fingerprint") != dev["fingerprint"]:
+            continue
+        out.append({"to": f"{dev['ip']}:{dev['port']}",
+                    "fingerprint": dev["fingerprint"],
+                    "alias": dev.get("alias") or modal.get("alias") or ""})
+    out.sort(key=lambda d: PROBE_PORTS.index(
+        int(d["to"].rpartition(":")[2])) if int(
+        d["to"].rpartition(":")[2]) in PROBE_PORTS else len(PROBE_PORTS))
+    return out
+
+
 async def cmd_pair(args) -> int:
-    """Pair with a device: ping_v2 for identity, then askPairDevice intent."""
+    """Pair with a device: ping_v2 for identity, then askPairDevice intent.
+
+    v2.8.0：局域网内**不需要配对码**（官方 Flix 本身也不校验 verifyCode，
+    我们同网段同样直接接受），所以 ``--auto`` 下没有 code 也能配。目标留空时
+    先扫一遍局域网挑候选。
+    """
     from .channel import PeerError, pair_device, ping_v2
-    # Fail fast: the receiver verifies verifyCode, so a code-less attempt can
-    # never succeed and should not even touch the network.
-    if not args.code:
+    auto = bool(getattr(args, "auto", False))
+    target = (getattr(args, "to", "") or "").strip()
+    if not args.code and not auto:
         emit({"error": "pair-code-required",
-              "detail": "pass --code <peer 4-digit key>; run `flix qrcode` "
-                        "on the peer or scan its pairing QR",
-              "target": args.to}, args.json)
+              "detail": "pass --code <peer 4-digit key>, or --auto to pair "
+                        "without a code on the same private LAN "
+                        "(v2.8.0 auto-pairs like official Flix)",
+              "target": target}, args.json)
         return 2
-    to = args.to
-    if not is_port_text(to.rpartition(":")[2]):
-        to = f"{to}:{DEVICE_PORT}"
-    ip, _, ps = to.rpartition(":")
-    port = int(ps) if ps else DEVICE_PORT
     store = Store()
     try:
         ident = load_or_create_identity(store)
+        if not target and auto:
+            candidates = await _auto_pair_candidates(store, ident, args)
+            if not candidates:
+                emit({"error": "no-candidate",
+                      "detail": "LAN scan found no unpaired Flix peer "
+                                "(announce/scan ports 8891/18991/8892)",
+                      "json": args.json}, args.json)
+                return 3
+            target = candidates[0]["to"]
+            emit({"info": "auto-picked candidate", "target": target,
+                  "candidates": [c["to"] for c in candidates]}, args.json)
+        to = target
+        if not is_port_text(to.rpartition(":")[2]):
+            to = f"{to}:{DEVICE_PORT}"
+        ip, _, ps = to.rpartition(":")
+        port = int(ps) if ps else DEVICE_PORT
         try:
             modal = await ping_v2(ip, ident, port=port,
                                   device_port=args.device_port)
@@ -2182,9 +2247,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=20)
     p = add("pair", "pair with a device (ping_v2 + askPairDevice intent)",
             cmd_pair)
-    p.add_argument("to", help="ip[:port] (default port 8891)")
+    p.add_argument("to", nargs="?", default="",
+                   help="ip[:port] (default port 8891); omit with --auto to "
+                        "scan the LAN")
     p.add_argument("--code", default="",
-                   help="peer's 4-digit pairing key (device_pair_key)")
+                   help="peer's 4-digit pairing key (device_pair_key); not "
+                        "needed on a private LAN (v2.8.0 auto-pairs)")
+    p.add_argument("--auto", action="store_true",
+                   help="pair without a code: same-private-LAN peers accept "
+                        "askPairDevice directly (matches official Flix). With "
+                        "no target, scan the LAN for candidates first")
     p.add_argument("--device-port", type=int, default=DEVICE_PORT,
                    help="port advertised in our deviceModal")
     p.add_argument("--timeout", type=float, default=6.0)

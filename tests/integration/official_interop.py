@@ -96,6 +96,44 @@ def main() -> int:
     record("askPairDevice(错码)", status == 200 and "success" in body,
            f"HTTP {status} {body[:60]} —— 官方不校验配对码")
 
+    # --- /file 双向（官方协议 §9）：先发 type=3 气泡（id == meta.resourceId），
+    #     再 POST /file?share_id=&file_name= 送裸字节。
+    import http.client
+    from urllib.parse import quote
+
+    payload = b"flix-cli interop file\n"
+    rid = str(uuid.uuid4())
+    fname = "interop-probe.txt"
+    file_bubble = {
+        "id": rid, "from": SELF_FP, "to": peer_fp, "type": 3,
+        "groupId": None, "time": int(time.time() * 1000),
+        "content": {
+            "state": 2, "progress": 0.0, "speed": 0, "receiveBytes": 0,
+            "meta": {"name": fname, "mimeType": "text/plain",
+                     "nameWithSuffix": fname, "androidContentUri": "",
+                     "size": len(payload), "width": 0, "height": 0,
+                     "resourceId": rid},
+            "waitingForAccept": True,
+        },
+    }
+    status, body = post(base, "/bubble", file_bubble)
+    record("file bubble(type=3)", status == 200 and "received bubble" in body,
+           f"HTTP {status} {body[:50]}")
+
+    host = base.split("//", 1)[1]
+    if "/" in host:
+        host = host.split("/", 1)[0]
+    hostname, _, port_s = host.partition(":")
+    conn = http.client.HTTPConnection(hostname, int(port_s or 80), timeout=20)
+    path = (f"/file?share_id={quote(rid)}&file_name={quote(fname)}"
+            f"&mode=Instance+of+%27FileMode%27")
+    conn.request("POST", path, body=payload,
+                 headers={"Content-Type": "application/octet-stream"})
+    resp = conn.getresponse()
+    fbody = resp.read().decode("utf-8", "replace")
+    conn.close()
+    record("file 上传", resp.status == 200, f"HTTP {resp.status} {fbody[:60]}")
+
     failed = [n for n, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} 通过")
     return 0 if not failed else 1
