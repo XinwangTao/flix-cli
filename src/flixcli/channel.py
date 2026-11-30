@@ -163,19 +163,27 @@ async def pair_device(ip: str, my_fp: str, peer_fp: str, peer_code: str,
     Official replies are Dart map toString (`{0: success}`,
     `{301: pair Device Null}`, `{302: device not match ...}`).
 
-    我们的扩展：请求里带 ``extra.rdSecret=true``，接受方在成功响应体里追加
-    ``secret: <64 hex>``（Dart map 里多一个键，旧解析器仍得 code=0）。拿到就
-    存进 ``pair_secrets``，之后这个 peer 的请求一律带 HMAC 签名。官方客户端
-    忽略未知 extra 键，响应体仍是逐字的 `{0: success}`。
+    **谁生成谁保存**：请求方生成 256-bit 共享密钥，放进 ``extra.secret``，接受方
+    只落库、**绝不在响应体里回显**（无 TLS 时回显等于把密钥广播给同网段）。
+    所以这里生成的密钥无论对端新旧都先在本地存好 —— 旧对端若能回显密钥（兼容
+    路径），以对端那份为准并记为弱来源 ``http``；新对端不回显，双方各自持有同一份。
+
+    官方客户端不读 ``extra.secret``/``rdSecret``，仍照旧回复 ``{0: success}``。
     """
     url = f"http://{ip}:{port}/intent"
+    secret = secure_channel.peer_secret(peer_fp) or secure_channel.new_secret()
     request = model.pair_intent(my_fp, peer_fp, peer_code, action=action,
                                 auto=auto)
     extra = request.get("extra")
     if isinstance(extra, dict):
         extra[secure_channel.PAIR_EXTRA_WANT_SECRET] = True
+        # 新协议：请求方生成、随配对报文送出；旧对端忽略这个未知键。
+        extra[secure_channel.PAIR_EXTRA_SECRET] = secret
     body = dumps(request)
     try:
+        # 优化：先落本地。配对是异步的（301 + 稍后 confirmPairDevice），如果只在
+        # code==0 时保存，「先回 301、后确认」这条路径上的密钥就会丢。
+        secure_channel.remember_peer_secret(peer_fp, secret)
         # 配对是信任的**建立**过程：此时还没有共享密钥可签，所以不带签名头。
         # 已有密钥的 re-pair 同样走这里，签名与否都不影响握手。
         async with aiohttp.ClientSession() as s:
@@ -185,9 +193,11 @@ async def pair_device(ip: str, my_fp: str, peer_fp: str, peer_code: str,
                 text = await r.text()
                 if r.status != 200:
                     raise PeerError("rejected", f"HTTP {r.status} {text.strip()}")
-                secret = secure_channel.extract_secret(text, r.headers)
-                if secret:
-                    secure_channel.remember_peer_secret(peer_fp, secret)
+                # 兼容旧对端：v2.7.1 会把密钥回显在响应体/头里。能收，但来源
+                # 已经过明文信道，按弱来源记（remember_peer_secret 默认 http）。
+                body_secret = secure_channel.extract_secret(text, r.headers)
+                if body_secret:
+                    secure_channel.remember_peer_secret(peer_fp, body_secret)
                 return model.parse_intent_reply(text)
     except asyncio.TimeoutError:
         raise PeerError("timeout", url)

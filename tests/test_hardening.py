@@ -172,6 +172,8 @@ class MessageHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_rd_shell_requires_paired_and_matching_source(self):
         self.store.add_pair(PEER, "1234")
         self.store.upsert_device(PEER, ip="10.9.9.9")
+        # 配对 + 地址一致还不够：rdShell 还需要本机显式授予 exec。
+        self.store.grant(PEER, "exec")
         payload = {"action": ACTION_SHELL, "deviceId": PEER,
                    "extra": {"id": "x1", "command": "echo HARDENED"}}
         r = await self.client.post("/intent", json=payload)

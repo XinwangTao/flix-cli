@@ -466,8 +466,11 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             return web.json_response({"ok": False, "error": "bad-json", "detail": str(e)}, status=400)
 
     def media_error(error: SessionError) -> web.Response:
+        # capability-not-granted 是**授权**问题（配对 ≠ 授权），不是坏请求：403，
+        # 且 detail 已带「去哪授予」的说明，GUI/CLI 可以直接展示。
         status = 404 if error.kind in ("no-session", "no-media") else 403 if error.kind in (
-            "not-paired", "not-approved", "control-not-approved", "source-mismatch") else 400
+            "not-paired", "not-approved", "control-not-approved", "source-mismatch",
+            "capability-not-granted") else 400
         return web.json_response({"ok": False, "error": error.kind,
                                   "detail": error.detail}, status=status)
 

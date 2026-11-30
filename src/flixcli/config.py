@@ -43,6 +43,45 @@ AUTO_CONNECT_PREF = "autoConnect"
 # 官方 Felix 客户端不会带 auto 标记，没有它就会走到人工批准那一步。
 AUTO_PAIR_LAN_PREF = "autoPairLan"
 
+# --- 能力授权（capability grants）------------------------------------------
+# 第一性原理：身份 → 能力 → 执行 是**三段**，不是两段。
+#   配对 = 「我认识这台设备」（身份层）；授权 = 「我允许它做什么」（能力层）。
+# 旧实现把两者合成一步，于是「拿到共享密钥」直接等于「可以远程执行命令」。
+# 四个能力等级（最小集）：
+#   message  气泡 / 文件 / 剪贴板 / 群同步 —— 配对即默认授予（保持日常易用）
+#   exec     远程执行命令（rdShell 一次性 exec + PTY）—— 默认拒绝
+#   screen   屏幕共享的看（view / audio）            —— 默认拒绝
+#   control  远程控制（鼠标/键盘事件注入）           —— 默认拒绝
+# 规则：配对只自动写入 message；exec/screen/control 只能由**本机**显式授予
+# （`flix trust` 或 GUI「设备 → 授权」）。旧库升级只多一张表，不隐式授予任何
+# 特权：宁可让用户点一次授权，也不要静默放权。
+CAPABILITIES = ("message", "exec", "screen", "control")
+DEFAULT_CAPABILITIES = ("message",)
+PRIVILEGED_CAPABILITIES = ("exec", "screen", "control")
+CAPABILITY_LABELS = {
+    "message": "设备 → 允许消息",
+    "exec": "设备 → 授权远程命令",
+    "screen": "设备 → 授权查看屏幕",
+    "control": "设备 → 授权远程控制",
+}
+
+# 共享密钥的**来源**分级：可信度取决于密钥从哪条信道来。
+#   qr    二维码里的带外参数（用户眼睛/纸面看得见，不过局域网）—— 强来源
+#   http  配对 HTTP 报文里交换（无 TLS，同网段可嗅探）             —— 弱来源
+SECRET_ORIGIN_QR = "qr"
+SECRET_ORIGIN_HTTP = "http"
+SECRET_ORIGINS = (SECRET_ORIGIN_QR, SECRET_ORIGIN_HTTP)
+
+
+def capability_detail(capability: str, fingerprint: str = "") -> str:
+    """缺能力时给用户看的可诊断说明（服务端 403、GUI、CLI 共用同一句话）。"""
+    cap = str(capability or "")
+    label = CAPABILITY_LABELS.get(cap, cap)
+    hint = f"grant it from the desktop window: {label}"
+    if fingerprint:
+        hint += f"; or CLI: flix trust {fingerprint} --allow {cap}"
+    return f"capability-not-granted: {cap} ({hint})"
+
 
 def ensure_dirs() -> None:
     APP_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,9 +102,27 @@ CREATE TABLE IF NOT EXISTS pair_devices (
 -- 配对时交换的 256-bit 共享密钥（64 hex）。老配对没有这一行：那种 peer 只能走
 -- 「配对 + 来源地址一致」的旧路径，敏感通道（rdShell / PTY）在地址漂移时必须有
 -- 签名才放行。CREATE TABLE IF NOT EXISTS 保证老库原地升级。
+-- origin 记录密钥的**来源信道**：'qr' = 二维码带外（强），'http' = 配对报文
+-- 明文交换（弱，可被同网段嗅探）。旧库由 ALTER TABLE 补列，历史行按 'http' 处理。
 CREATE TABLE IF NOT EXISTS pair_secrets (
   fingerprint TEXT NOT NULL PRIMARY KEY,
   secret TEXT NOT NULL,
+  created INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT 'http'
+);
+-- 能力授权表：配对 ≠ 授权。message 在配对时自动写入；exec/screen/control 只能
+-- 由本机显式授予（flix trust / GUI「设备 → 授权」），没有行 = 拒绝。
+CREATE TABLE IF NOT EXISTS capability_grants (
+  fingerprint TEXT NOT NULL,
+  capability TEXT NOT NULL,
+  granted_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (fingerprint, capability)
+);
+-- 二维码带外下发的一次性共享密钥。用户在二维码里看到的 secret 只走「屏幕/纸面」
+-- 这条带外信道；配对 intent 里回传同一个值时，凭这张表确认它确实是我们生成过的
+-- 那一个，才在 pair_secrets.origin 标成强来源 'qr'。用掉即删（一次性）。
+CREATE TABLE IF NOT EXISTS qr_pair_secrets (
+  secret TEXT NOT NULL PRIMARY KEY,
   created INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS blocked_devices (
@@ -179,6 +236,11 @@ class Store:
         with contextlib.suppress(Exception):
             self.con.execute(
                 "ALTER TABLE groups ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+        # 老库的 pair_secrets 没有 origin 列：补上并按 'http'（弱来源）解释。
+        # 这是事实，不是猜测 —— 旧版本只可能通过明文 HTTP 交换过密钥。
+        with contextlib.suppress(Exception):
+            self.con.execute("ALTER TABLE pair_secrets ADD COLUMN origin TEXT"
+                             " NOT NULL DEFAULT 'http'")
         self.con.commit()
         # 出站请求签名要知道「本机是谁、对端密钥是什么」，而 channel 的每个调用点
         # 都只拿到 ip:port（那些文件不在本次改造的写范围里）。把最近创建的 Store
@@ -301,6 +363,12 @@ class Store:
             " VALUES (?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET code=excluded.code,"
             " insert_or_update_time=excluded.insert_or_update_time",
             (fingerprint, code, int(time.time() * 1000)))
+        # 配对只自动授予 message（气泡/文件/剪贴板/群同步）；exec/screen/control
+        # 必须本机显式授予，所以这里绝不写那三行。
+        self.con.execute(
+            "INSERT INTO capability_grants (fingerprint, capability, granted_at)"
+            " VALUES (?,?,?) ON CONFLICT(fingerprint, capability) DO NOTHING",
+            (str(fingerprint), "message", int(time.time())))
         self.con.commit()
 
     def own_web_pin(self) -> str:
@@ -351,15 +419,23 @@ class Store:
         return key
 
     # -- 配对共享密钥（HMAC 请求签名） ----------------------------------------
-    def set_pair_secret(self, fingerprint: str, secret: str) -> None:
-        """存下与 ``fingerprint`` 的 256-bit 共享密钥（64 hex）。"""
+    def set_pair_secret(self, fingerprint: str, secret: str,
+                        origin: str = SECRET_ORIGIN_HTTP) -> None:
+        """存下与 ``fingerprint`` 的 256-bit 共享密钥（64 hex）及其来源信道。
+
+        ``origin`` 只记事实：``qr`` 是二维码带外（用户眼睛看得见），``http``
+        是配对报文里的明文交换（弱来源，可被同网段嗅探）。两个值都不能让弱
+        来源变强 —— 它只决定 doctor 怎么提示、以及用户要不要重新配一次对。
+        """
         if not fingerprint or not secret:
             return
+        origin = origin if origin in SECRET_ORIGINS else SECRET_ORIGIN_HTTP
         self.con.execute(
-            "INSERT INTO pair_secrets (fingerprint, secret, created)"
-            " VALUES (?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET"
-            " secret=excluded.secret, created=excluded.created",
-            (str(fingerprint), str(secret), int(time.time())))
+            "INSERT INTO pair_secrets (fingerprint, secret, created, origin)"
+            " VALUES (?,?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET"
+            " secret=excluded.secret, created=excluded.created,"
+            " origin=excluded.origin",
+            (str(fingerprint), str(secret), int(time.time()), origin))
         self.con.commit()
 
     def pair_secret(self, fingerprint: str) -> str | None:
@@ -369,14 +445,132 @@ class Store:
             (str(fingerprint),)).fetchone()
         return row[0] if row and row[0] else None
 
+    def pair_secret_origin(self, fingerprint: str) -> str:
+        """密钥来源：``qr`` / ``http``；没有密钥返回空串。"""
+        row = self.con.execute(
+            "SELECT COALESCE(origin, ?) FROM pair_secrets WHERE fingerprint=?",
+            (SECRET_ORIGIN_HTTP, str(fingerprint))).fetchone()
+        return row[0] if row and row[0] else ""
+
     def pair_secret_stats(self) -> dict[str, int]:
-        """``{"paired", "withSecret", "legacy"}``：doctor 那一行用。"""
+        """密钥与来源统计：doctor 那一行用。
+
+        ``strong`` = 二维码带外交换；``weak`` = 明文 HTTP 交换（可嗅探）；
+        ``legacy`` = 老配对（连密钥都没有）。
+        """
         paired = self.con.execute("SELECT COUNT(*) FROM pair_devices").fetchone()[0]
         with_secret = self.con.execute(
             "SELECT COUNT(*) FROM pair_secrets s JOIN pair_devices p"
             " ON p.fingerprint = s.fingerprint").fetchone()[0]
+        rows = self.con.execute(
+            "SELECT COALESCE(s.origin, ?), COUNT(*) FROM pair_secrets s"
+            " JOIN pair_devices p ON p.fingerprint = s.fingerprint"
+            " GROUP BY COALESCE(s.origin, ?)",
+            (SECRET_ORIGIN_HTTP, SECRET_ORIGIN_HTTP)).fetchall()
+        strong = sum(int(n or 0) for origin, n in rows
+                     if origin == SECRET_ORIGIN_QR)
+        weak = sum(int(n or 0) for origin, n in rows
+                   if origin != SECRET_ORIGIN_QR)
         return {"paired": int(paired or 0), "withSecret": int(with_secret or 0),
-                "legacy": int((paired or 0) - (with_secret or 0))}
+                "legacy": int((paired or 0) - (with_secret or 0)),
+                "strong": strong, "weak": weak}
+
+    # -- 二维码带外密钥（强来源的凭据基础） ------------------------------------
+    QR_SECRET_TTL_S = 24 * 3600
+
+    def remember_qr_secret(self, secret: str) -> None:
+        """记下二维码里带外下发的共享密钥，等配对 intent 回传确认。"""
+        if not secret:
+            return
+        now = int(time.time())
+        self.con.execute("DELETE FROM qr_pair_secrets WHERE created < ?",
+                         (now - self.QR_SECRET_TTL_S,))
+        self.con.execute(
+            "INSERT OR REPLACE INTO qr_pair_secrets (secret, created) VALUES (?,?)",
+            (str(secret), now))
+        # 只保留最近 50 条：正常打印二维码不会积压，被刷也不会无限长。
+        self.con.execute(
+            "DELETE FROM qr_pair_secrets WHERE secret NOT IN"
+            " (SELECT secret FROM qr_pair_secrets ORDER BY created DESC LIMIT 50)")
+        self.con.commit()
+
+    def consume_qr_secret(self, secret: str) -> bool:
+        """回传的密钥是否来自我们生成的二维码（一次性，用掉即删）。"""
+        if not secret:
+            return False
+        cur = self.con.execute("DELETE FROM qr_pair_secrets WHERE secret=?",
+                               (str(secret),))
+        self.con.commit()
+        return cur.rowcount > 0
+
+    # -- 能力授权（配对 ≠ 授权） ----------------------------------------------
+    def has_grant(self, fingerprint: str, capability: str) -> bool:
+        """``fingerprint`` 是否被本机授予 ``capability``（**默认拒绝**）。
+
+        ``message`` 是唯一例外：配对本身即默认授予 —— 气泡/文件/剪贴板/群同步
+        不能因为这次加固被锁死。特权能力只认显式写入的行；旧库没有这些行，
+        所以升级后 exec/screen/control 一律拒绝。
+        """
+        cap = str(capability or "")
+        if cap not in CAPABILITIES:
+            return False
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return False
+        if not self.is_paired(fingerprint):
+            return False
+        if cap in DEFAULT_CAPABILITIES:
+            return True
+        row = self.con.execute(
+            "SELECT 1 FROM capability_grants WHERE fingerprint=? AND capability=?",
+            (fingerprint, cap)).fetchone()
+        return row is not None
+
+    def grant(self, fingerprint: str, capability: str) -> bool:
+        """显式授予能力；只能给已配对设备，非法能力名直接拒绝。"""
+        cap = str(capability or "")
+        if cap not in CAPABILITIES:
+            return False
+        if not self.is_paired(str(fingerprint or "")):
+            return False
+        self.con.execute(
+            "INSERT INTO capability_grants (fingerprint, capability, granted_at)"
+            " VALUES (?,?,?) ON CONFLICT(fingerprint, capability) DO UPDATE SET"
+            " granted_at=excluded.granted_at",
+            (str(fingerprint), cap, int(time.time())))
+        self.con.commit()
+        return True
+
+    def revoke_grant(self, fingerprint: str, capability: str) -> bool:
+        """撤销显式授予。``message`` 是配对基线，不能撤销（返回 False）。"""
+        cap = str(capability or "")
+        if cap not in PRIVILEGED_CAPABILITIES:
+            return False
+        cur = self.con.execute(
+            "DELETE FROM capability_grants WHERE fingerprint=? AND capability=?",
+            (str(fingerprint or ""), cap))
+        self.con.commit()
+        return cur.rowcount > 0
+
+    def grants(self, fingerprint: str) -> list[str]:
+        """该 peer 当前生效的能力（含 message 基线）。"""
+        return [cap for cap in CAPABILITIES if self.has_grant(fingerprint, cap)]
+
+    def grant_table(self) -> list[dict]:
+        """``flix trust --list`` 用：每个已配对设备的授权快照。"""
+        rows = self.con.execute(
+            "SELECT p.fingerprint, COALESCE(d.alias,''), COALESCE(d.ip,''),"
+            " COALESCE(d.port, 0), s.origin"
+            " FROM pair_devices p"
+            " LEFT JOIN persistence_devices d ON d.fingerprint = p.fingerprint"
+            " LEFT JOIN pair_secrets s ON s.fingerprint = p.fingerprint"
+            " ORDER BY d.alias, p.fingerprint").fetchall()
+        out = []
+        for fingerprint, alias, ip, port, origin in rows:
+            out.append({"fingerprint": fingerprint, "alias": alias, "ip": ip,
+                        "port": int(port or 0),
+                        "secretOrigin": origin or "",
+                        "grants": self.grants(fingerprint)})
+        return out
 
     # -- bubbles -------------------------------------------------------------
     def add_text_bubble(self, bubble_id: str, from_dev: str, to_dev: str,

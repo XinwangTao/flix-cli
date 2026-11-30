@@ -16,6 +16,8 @@
 
 - `flixd` 与官方 Flix 客户端同处一个局域网时，任何能发起 announce 的设备都可被列为「已发现」；
   **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。
+- **身份 ≠ 权利：配对之后还有一道「能力授权」**（见下节「能力授权」）。配对只说明
+  「我认识这台设备」，不代表允许它执行命令 / 看屏幕 / 控制桌面。
 - **身份 = 配对时交换的 256-bit 共享密钥 + HMAC 请求签名**（v2.7.0 起，见下节）。
   `/bubble`、`/file`、`/intent`（剪贴板 / rdShell / rdAgent / 群同步 / 接收确认）、
   `/shell/pty` 所有入口共用一套判定：
@@ -33,10 +35,12 @@
   请求一律 403 且 `persistence_devices.ip` 一个字节都不动（回归用例：
   `tests/test_secure_channel.py::RedTeamPoCTests`、
   `tests/test_transfer_security.py::AddressDriftRefusedTests`）。
-- **残余风险（传输无 TLS）**：配对响应体里下发共享密钥走的是明文 HTTP，同网段
-  **具备中间人能力**（ARP/DHCP 欺骗、恶意热点）的攻击者可以截获密钥，之后就能签出
-  合法请求。当前的缓解是「配对要人参与 + 局域网自动配对默认只在私有网段生效」，
-  不是密码学保证。要真正消除需要给设备通道加 TLS 或做带外校验（二维码短码比对）。
+- **残余风险（传输无 TLS）**：配对时的共享密钥不再经过响应体回显（见「共享密钥」一节），
+  但走 HTTP 交换的密钥本身仍暴露给「具备中间人能力」的同网段攻击者
+  （ARP/DHCP 欺骗、恶意热点）。所以密钥按**来源**分级：二维码带外 = 强来源；
+  明文 HTTP = 弱来源，`flix models doctor` 会分别计数并提示重新扫码配对。
+  当前的缓解是「配对要人参与 + 局域网自动配对默认只在私有网段生效」，
+  不是密码学保证。要真正消除需要给设备通道加 TLS。
 - **局域网自动配对（`autoPairLan`，默认开）是一项明确的取舍，不是更强的验证**：
   同一私有网段（RFC1918 / 链路本地）里发来的配对请求，只要对方地址上确实有机器在
   `/ping_v2` 应答，就直接配对，不再要人输四位码。
@@ -61,18 +65,32 @@
   `sig`、`x-rd-sig`、`nonce`、`password` 的值替换成 `***`，请求头 `x-api-key`、
   `authorization`、`proxy-authorization`、`x-rd-sig`、`cookie`/`set-cookie` 同样打码，
   并 5 MB 轮转。
-- 媒体面（`/webrtc/v1/*`）只接受已配对来源、校验来源 IP、nonce/seq 与 HMAC；不接公网中继。
+- 媒体面（`/webrtc/v1/*`）：`request` / `decision` 都过 `_identify_peer` 验签
+  （来源 IP 只是附加信号，**不是**身份依据；未验签来源在日志与响应里只写
+  「未知设备（来源 <ip>）」），再叠加能力授权（`view`/`audio` 要 `screen`，
+  `control` 要 `control`）。**媒体面不做 legacy 降级**：没有共享密钥的旧配对
+  无法证明身份（「IP 一致」在 DHCP 复用 / ARP 欺骗面前不算身份），要重新配对
+  交换密钥后才能用。信令本身用会话级 HMAC（X25519 派生 token）+ nonce/seq；
+  远程控制的每个事件还会实时复核一次授权，撤销立刻生效。不接公网中继。
 - 自动化应答（`flix agent`）只回**已配对**设备，并带前缀过滤、最小间隔与最大跳数护栏，
   不会形成无限对喷。
 
 ## 共享密钥与请求签名（v2.7.0）
 
-- **配对时交换**：接受配对的一方生成 `secrets.token_hex(32)`（64 个十六进制字符），
-  存在 `pair_secrets(fingerprint, secret, created)` 表里；只有请求方在 `askPairDevice`
-  的 `extra` 里带 `rdSecret: true` 时，成功响应体才追加
-  `{0: success, secret: <64 hex>}`（Dart map toString 多一个键，旧解析器仍得 code=0）。
-  「先回 301、稍后批准」的异步流程把密钥放在 `confirmPairDevice` 的 `extra.secret` 里。
-  官方客户端不带协商位，成功响应体仍是逐字的 `{0: success}`，因此不受影响。
+- **谁生成谁保存，响应体永不回显密钥**：由**发起配对的一方**生成
+  `secrets.token_hex(32)`（64 个十六进制字符），放进配对 intent 的 `extra.secret`；
+  接受方只落库，成功响应体固定是逐字的 `{0: success}`（旧客户端照样解析出 code=0）。
+  接受方**不再**生成密钥、也不回显 —— 无 TLS 时把 64 hex 明文回在响应体里，
+  同网段嗅探到这一次交换就等于永久拿到该 peer 的密钥。v2.7.1 及更早的对端若仍回显
+  密钥，客户端只在配对成功后按弱来源收下（兼容路径）。
+- **密钥来源分级**（`pair_secrets.origin`）：
+  - `qr` **强来源**：`flix qrcode --link` 把密钥印在二维码里（`rd_secret=`），
+    只走屏幕/纸面这条带外信道；配对 intent 回传时命中本机 `qr_pair_secrets`
+    记录（一次性）才认作强来源。
+  - `http` **弱来源**：密钥随配对 HTTP 报文交换，具备中间人能力的同网段攻击者
+    可以嗅探。它不会阻止配对，但 `flix models doctor` 会单独计数并提示
+    「重要设备用二维码重新配对一次」。
+  - 旧库的历史密钥没有来源字段，一律按 `http` 解释（那是事实：旧版本只可能走 HTTP）。
 - **每个请求**带四个头（两端逐字一致，改格式必须两端同改）：
   `X-Rd-Fp`（发送方自己的 fingerprint）、`X-Rd-Ts`（unix 秒）、
   `X-Rd-Nonce`（≥16 字节随机十六进制）、`X-Rd-Sig`。
@@ -85,8 +103,42 @@
   `bad-signature`、`expired-timestamp`、`replayed-nonce`、`fingerprint-mismatch`、
   `unknown-peer-secret`、`address-drift-needs-repair`。签名存在但无效时**绝不降级**到
   旧路径（否则发个坏签名就能绕过）。
-- **`flix models doctor`** 会打印「本机与 X 个 peer 已建立密钥 / N 个仍是旧配对」。
-  旧配对的敏感通道（rdShell / PTY）在地址漂移时会被 403，重配对一次即可交换密钥。
+- **`flix models doctor`** 会打印密钥摘要（强/二维码 · 弱/HTTP · 旧配对）与
+  已获得特权能力的设备数。旧配对的敏感通道（rdShell / PTY）在地址漂移时会被 403，
+  重配对一次即可交换密钥。
+
+## 能力授权（配对 ≠ 授权，v2.7.1）
+
+**根因**：旧实现把「配对」直接当成「授权」。红队用隔离实例证明：拿到某台已配对设备
+的共享密钥（而 `autoPairLan` 默认开，同私有网段可零交互配对）就能签名调用
+`POST /intent action=rdShell` 执行任意命令、`/shell/pty` 拿到交互 shell、
+`/webrtc/v1/session` 申请远程控制 —— 即「局域网任意主机 = 可执行命令 / 可看屏幕」。
+
+**现在的三段分离**：身份（共享密钥 + 签名）→ 能力（本机显式授予）→ 执行。
+
+| 能力 | 覆盖 | 默认 |
+| --- | --- | --- |
+| `message` | 气泡 / 文件 / 剪贴板 / 群同步 | **配对即授予**（日常功能不回归） |
+| `exec` | `rdShell` 一次性 exec、`/shell/pty` | 拒绝，需本机显式授予 |
+| `screen` | 屏幕共享的看（`view` / `audio`） | 拒绝，需本机显式授予 |
+| `control` | 远程控制（鼠标/键盘事件注入） | 拒绝，需本机显式授予 |
+
+- 持久化在现有 SQLite 的 `capability_grants(fingerprint, capability, granted_at)`；
+  `CREATE TABLE IF NOT EXISTS` 原地升级，**升级不隐式授予任何特权能力**。
+- **授予入口**：`flix trust <fp|ip[:port]> --allow exec,screen,control`；
+  `--revoke`（默认撤销全部特权能力，立刻生效）；`--list` 查看矩阵。
+  GUI 侧入口本轮未做界面（TODO），CLI 是权威入口。
+- **服务端强制**：rdShell / PTY 在 `_identify_peer` 通过后再查 `has_grant(fp,'exec')`；
+  `/webrtc/v1/session` 的 `request` 按能力映射查 `screen`/`control`，
+  `decision` 与 media 会话层、远程控制事件都会复核。缺能力统一 403
+  `capability-not-granted: <能力> (grant it from the desktop window: 设备 → 授权…)`，
+  detail 可直接照着做。
+- **撤销立刻生效**：远程控制不是「一次性批准」——每个控制事件都重新对照授权表，
+  撤销后正在进行的会话也无法继续注入事件。
+- **未验签来源不得冒充身份**：`/webrtc/v1/session` 的 `request` / `decision` 以前只比
+  来源 IP，攻击者占住受害者旧地址（DHCP 复用 / ARP 欺骗）即可冒名；现在必须先过
+  `_identify_peer`。验签失败的日志与响应只写「未知设备（来源 <ip>）」，**不采用**
+  请求体里的 `from` 作为展示身份。
 
 ## 模型共享网关（`flix models`，默认端口 18993）
 

@@ -68,6 +68,8 @@ class ShellHttpTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(Path(self._tmp.name) / "relaydesk.db")
         self.store.add_pair("fp-peer", "1234")
         self.store.upsert_device("fp-peer", ip="127.0.0.1")
+        # 配对 ≠ 授权：远程执行命令必须本机显式授予 exec，然后才能断言「执行成功」。
+        self.store.grant("fp-peer", "exec")
         app = server.make_app(self.store, {"fingerprint": "fp-me", "alias": "me"},
                               lambda name, payload: None)
         self.client = TestClient(TestServer(app))

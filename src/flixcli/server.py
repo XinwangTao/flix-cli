@@ -32,6 +32,8 @@ from aiohttp import web
 
 from . import DEVICE_PORT, model
 from . import secure_channel
+from .config import (SECRET_ORIGIN_HTTP, SECRET_ORIGIN_QR,
+                     capability_detail)
 from .media_session import SessionError
 from . import ptyshell
 from .remoteshell import DEFAULT_TIMEOUT_S, run_command
@@ -369,18 +371,66 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
         f"(expected={expected or '?'} remote={remote or '?'})")
 
 
-def _issue_pair_secret(store, fingerprint: str, extra) -> str:
-    """配对成功时由**接受方**生成共享密钥；只有请求方协商了才下发。
+async def _group_resolve(store, request: web.Request, code, *, ident: dict,
+                         device_port: int = DEVICE_PORT) -> web.Response:
+    """`/group/v1/command` 的 resolve 分支：按调用方是否验签决定回多少。
 
-    ``extra.rdSecret`` 是我们的扩展位：官方客户端不会带，因此它们的成功响应体
-    仍是逐字的 ``{0: success}``（旧解析器不受影响）。没有协商位却生成密钥会把
-    老客户端锁在敏感通道外（它不会签名），所以必须由请求方显式要求。
+    未验签 → 只回 ``groupName`` + ``memberCount``（4 位群号可枚举，成员指纹是
+    身份锚点，不能白给）；群成员带合法签名 → 完整 ``members`` + ``you``。
     """
-    if not fingerprint or not secure_channel.wants_pair_secret(extra):
+    g = store.group_by_code(str(code)) if code is not None else None
+    if not g:
+        return web.Response(status=404,
+                            text='{"error":"找不到群组"}',
+                            content_type="application/json")
+    members = [str(fp) for fp in g["members"]]
+    data: dict = {
+        "groupId": g["id"],
+        "groupName": g["name"],
+        "memberCount": len(members),
+    }
+    # 只有「群成员自己在签名」才配看到完整成员表。
+    for candidate in members:
+        trusted, _detail = await _identify_peer(
+            store, request, candidate, ident=ident, device_port=device_port)
+        if trusted:
+            data["members"] = members
+            data["you"] = candidate
+            break
+    return web.Response(
+        text=json.dumps({"action": "resolve", "code": str(code),
+                         "data": data}),
+        content_type="application/json")
+
+
+def _accept_pair_secret(store, fingerprint: str, extra) -> str:
+    """保存**请求方生成**的共享密钥并返回其来源（``qr``/``http``/空串）。
+
+    为什么不在这里生成：无 TLS 时把 64 hex 明文回在配对响应体里，同网段具备
+    中间人能力的人嗅探到这一次交换，就**永久**拿到该 peer 的密钥、永久可冒充。
+    现在「谁生成谁保存」：发起方生成 → 放进配对 intent 的 ``extra.secret`` →
+    我们只落库，**绝不在响应里回显**；响应体永远是逐字的 ``{0: success}``
+    （旧客户端照样解析出 code=0，只是拿不到密钥，退回旧配对）。
+
+    来源分级只看事实：回传的密钥若命中我们自己打印过的二维码 secret
+    （``qr_pair_secrets``，一次性）就是 ``qr`` 带外强来源；否则是明文 HTTP
+    交换的弱来源。
+    """
+    if not fingerprint:
         return ""
-    secret = secure_channel.new_secret()
-    store.set_pair_secret(fingerprint, secret)
-    return secret
+    shared = secure_channel.secret_from_pair_extra(extra)
+    if not shared:
+        return ""
+    origin = (SECRET_ORIGIN_QR if store.consume_qr_secret(shared)
+              else SECRET_ORIGIN_HTTP)
+    # 同一条密钥被重复回传时不得把已有的强来源降级成弱来源：来源是对**那条密钥
+    # 从哪条信道来**的事实判断，不是每次写入重新猜一遍。
+    if (origin == SECRET_ORIGIN_HTTP
+            and store.pair_secret_origin(fingerprint) == SECRET_ORIGIN_QR
+            and store.pair_secret(fingerprint) == shared):
+        return SECRET_ORIGIN_QR
+    store.set_pair_secret(fingerprint, shared, origin=origin)
+    return origin
 
 
 def _offer_first_contact_pair(store, sender, remote, publish, pair_gate,
@@ -463,6 +513,11 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
              pair_gate=None) -> web.Application:
     if pair_gate is None:
         from .pairgate import GATE as pair_gate
+    if media_manager is not None:
+        # 能力授权层：看屏幕 / 远程控制必须**本机**显式授予（默认全拒）。
+        # HTTP 边界（下面 media_session_post）与会话层（approve / handle_control）
+        # 各查一次 —— 撤销授权能立刻掐断正在进行的远程控制，而不是等会话超时。
+        media_manager.configure_grants(store)
     async def ping_v2_post(request: web.Request) -> web.Response:
         # Manual-add handshake [RT 2026-10-21]: the official client ignores
         # the request body except `from` (echoed back) and answers with its
@@ -671,6 +726,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             sensitive=True)
         if not trusted:
             return web.Response(status=403, text=trust_detail)
+        # 身份通过 ≠ 授权通过：配对只代表「我认识它」，远程执行命令必须本机
+        # 显式授予 exec（默认拒绝，见 config.capability_grants / flix trust）。
+        if not store.has_grant(sender, "exec"):
+            print(f"[shell] capability-not-granted fp={str(sender)[:8]} "
+                  f"route=/intent", file=sys.stderr, flush=True)
+            return web.Response(status=403,
+                                text=capability_detail("exec", sender))
         try:
             timeout = float(extra.get("timeout") or DEFAULT_TIMEOUT_S)
         except (TypeError, ValueError):
@@ -714,6 +776,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.json_response(
                 {"error": "source-mismatch", "detail": trust_detail},
                 status=403)
+        # PTY 与一次性 exec 同属 exec 能力：配对不够，必须本机显式授予。
+        if not store.has_grant(sender, "exec"):
+            print(f"[shell] capability-not-granted fp={str(sender)[:8]} "
+                  f"route=/shell/pty", file=sys.stderr, flush=True)
+            return web.json_response(
+                {"error": "capability-not-granted",
+                 "detail": capability_detail("exec", sender)}, status=403)
         if not ptyshell.available():
             return web.json_response(
                 {"error": "pty-unavailable",
@@ -872,7 +941,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         return None
 
     async def _auto_pair_verified(device_id: str, remote: str,
-                                  ports, want_secret: bool = False) -> None:
+                                  ports, extra: dict | None = None) -> None:
         """Pair a discovered peer after /ping_v2 shows it answering at `remote`.
 
         !! 这不是身份证明。指纹是**对方自己说的**：任何主机都能在 /ping_v2 里
@@ -884,14 +953,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         的取舍，开关可以关掉（关掉就走需要 4 位配对码的人工流程，那才是真验证）。
         不要把这里的检查描述成「已验证身份」。
 
-        ``want_secret`` 为真表示发起方是**我们的**新客户端（ask 里带了
-        ``extra.rdSecret``）：此时由接受方生成共享密钥，塞进 confirmPairDevice
-        的 ``extra.secret`` 下发。官方客户端不带这个协商位，绝不生成密钥——否则
-        它无法签名，反而会被敏感通道锁在外面。
-
-        Runs as a task: the ask has already returned 301, and the peer learns
-        the decision from the confirmPairDevice we send here - the same
-        asynchronous shape the official flow uses.
+        ``extra`` 是 ask 请求里的扩展位：请求方若在里面放了自己生成的
+        ``secret``（新客户端），我们只落库、不生成也不回显；官方客户端/旧客户端
+        不带它，就如实停在「旧配对（无密钥）」。
         """
         if store.is_paired(device_id):
             return
@@ -902,10 +966,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return
         store.add_pair(device_id, store.own_pair_key())
         _record_peer_ip(store, device_id, remote)
-        secret = ""
-        if want_secret:
-            secret = secure_channel.new_secret()
-            store.set_pair_secret(device_id, secret)
+        _accept_pair_secret(store, device_id, extra or {})
         publish("pairChanged", {"fingerprint": device_id, "action": "auto"})
         endpoint = await _resolve_peer(device_id, remote)
         if endpoint:
@@ -915,23 +976,22 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 ident["fingerprint"], ident["fingerprint"],
                 store.own_pair_key(), action=model.ACTION_CONFIRM_PAIR,
                 accept=True)
-            if secret:
-                intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
+            # 密钥已由发起方自己持有：确认报文里**不再**夹带 secret。
             with contextlib.suppress(Exception):
                 await post_intent(ip, intent, port=port)
         print(f"[pair] auto-connected {device_id[:8]} at {remote}",
               file=sys.stderr, flush=True)
 
     async def _settle_pair_later(device_id: str, remote: str | None,
-                                 want_secret: bool = False) -> None:
+                                 extra: dict | None = None) -> None:
         """Deliver a late operator approval after the ask already returned.
 
         The official flow is asynchronous: the accepting side replies
         confirmPairDevice. Holding the phone's HTTP request past its 8 s
         timeout only produced "pair failed" while the operator was deciding.
 
-        迟到的批准同样要交换共享密钥（``want_secret``），否则「先回 301、稍后
-        批准」这条路径上的 peer 会永远停在旧配对，敏感通道被 403。
+        迟到的批准同样要保存发起方带来的共享密钥（``extra.secret``），否则
+        「先回 301、稍后批准」这条路径上的 peer 会永远停在旧配对。同样**不回显**。
         """
         try:
             approved = await pair_gate.wait(device_id, pair_gate.timeout)
@@ -940,10 +1000,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             store.add_pair(device_id, store.own_pair_key())
             if remote:
                 _record_peer_ip(store, device_id, remote)
-            secret = ""
-            if want_secret:
-                secret = secure_channel.new_secret()
-                store.set_pair_secret(device_id, secret)
+            _accept_pair_secret(store, device_id, extra or {})
             publish("pairChanged", {"fingerprint": device_id,
                                     "action": "confirm"})
             endpoint = await _resolve_peer(device_id, remote)
@@ -954,8 +1011,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                     ident["fingerprint"], ident["fingerprint"],
                     store.own_pair_key(), action=model.ACTION_CONFIRM_PAIR,
                     accept=True)
-                if secret:
-                    intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
+                # 密钥由发起方自己生成并保存；确认报文里不再夹带 secret。
                 with contextlib.suppress(Exception):
                     await post_intent(ip, intent, port=port)
         finally:
@@ -983,9 +1039,6 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         # Our own extension (model.pair_intent(auto=True)); official clients
         # never send it, so their ask keeps the operator prompt.
         auto_ask = extra.get("auto") is True
-        # 共享密钥协商位（我们的扩展）：只有新客户端会带，官方客户端不带，
-        # 因此它们的成功响应体仍是逐字的 `{0: success}`。
-        want_secret = secure_channel.wants_pair_secret(extra)
         remote = request.remote
         if intent.get("action") == model.ACTION_ASK_PAIR:
             if not isinstance(verify_device, str) or not verify_device:
@@ -1019,7 +1072,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                             _auto_pair_verified(
                                 device_id, remote,
                                 (row[0] if row else 0, device_port),
-                                want_secret))
+                                extra))
                         return web.Response(text="{301: pair Device Null}")
                 # 局域网自动配对：官方 Felix 客户端不带 extra.auto，光靠上面
                 # 那条永远走到人工批准。这里放宽到「来源是私有网段」即可，
@@ -1039,7 +1092,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                         _auto_pair_verified(
                             device_id, remote,
                             (row[0] if row else 0, device_port),
-                            want_secret))
+                            extra))
                     print(f"[pair] lan auto-pair queued for {device_id[:8]} "
                           f"at {remote}", file=sys.stderr, flush=True)
                     return web.Response(text="{301: pair Device Null}")
@@ -1057,29 +1110,28 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                     pair_gate.close(device_id)
                     store.add_pair(device_id, own_key)
                     _record_peer_ip(store, device_id, remote)
-                    secret = secure_channel.new_secret() if want_secret else ""
-                    if secret:
-                        store.set_pair_secret(device_id, secret)
+                    _accept_pair_secret(store, device_id, extra)
                     publish("pairChanged", {"fingerprint": device_id,
                                             "action": intent.get("action")})
-                    return web.Response(
-                        text=secure_channel.pair_success_body(secret))
+                    # 配对响应体永远不含密钥（见 _accept_pair_secret）。
+                    return web.Response(text="{0: success}")
                 if approved is False:
                     pair_gate.close(device_id)
                     publish("pairRejected", {"fingerprint": device_id,
                                              "reason": "not-approved"})
                     return web.Response(text="{301: pair Device Null}")
                 asyncio.get_running_loop().create_task(
-                    _settle_pair_later(device_id, remote, want_secret))
+                    _settle_pair_later(device_id, remote, extra))
                 return web.Response(text="{301: pair Device Null}")
             if isinstance(device_id, str) and device_id:
                 store.add_pair(device_id, own_key)
                 _record_peer_ip(store, device_id, remote)
-                secret = _issue_pair_secret(store, device_id, extra)
+                _accept_pair_secret(store, device_id, extra)
                 publish("pairChanged", {"fingerprint": device_id,
                                         "action": intent.get("action")})
-                return web.Response(
-                    text=secure_channel.pair_success_body(secret))
+                # 成功响应体固定为 `{0: success}`：密钥由请求方生成并持有，
+                # 明文信道里不再出现任何 64 hex 秘密。
+                return web.Response(text="{0: success}")
             return web.Response(text="{0: success}")
         # confirmPairDevice: the peer confirms the pair (clipboard-share UI
         # "允许" sends this with its own fp in both deviceId and verifyDevice).
@@ -1094,12 +1146,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.Response(text="{302: pair requires a known source}")
         if accept is not False:
             store.add_pair(who, store.own_pair_key())
-            # 接受方（我们这边晚批准的那个）把共享密钥塞在
-            # confirmPairDevice 的 extra.secret 里下发；存下来之后这对 peer 的
-            # 请求就会带签名。
-            shared = secure_channel.secret_from_pair_extra(extra)
-            if shared:
-                store.set_pair_secret(who, shared)
+            # 即使走 confirmPairDevice 这条确认路径，密钥也只接受**请求方带来**
+            # 的那份（extra.secret）；我们不生成、不回显，来源按二维码/HTTP 如实分级。
+            _accept_pair_secret(store, who, extra)
             publish("pairChanged", {"fingerprint": who, "action": "confirm"})
         return web.Response(text="{0: success}")
 
@@ -1211,29 +1260,37 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         # {"action":"resolve","code":"<4-digit group number>"} to EVERY online
         # device; the group owner answers with the group info, others 404
         # {"error":"找不到群组"} (verbatim official error shape).
+        #
+        # 安全（2026-11-30 红队 H）：这个入口没有验签，而 4 位群号只有 10^4
+        # 种，枚举一遍就知道哪些群存在。所以未验签的调用只回群名与人数，
+        # **不吐成员 fingerprint** —— 指纹是身份锚点，拿到它就能在别处冒充。
+        # 已配对且签名通过的调用仍然拿到完整成员表（群同步需要）。
         try:
             payload = await request.json()
         except Exception:
             payload = None
         action = payload.get("action") if isinstance(payload, dict) else None
         if action == "resolve":
-            code = payload.get("code")
-            g = store.group_by_code(str(code)) if code is not None else None
-            if not g:
-                return web.Response(status=404,
-                                    text='{"error":"找不到群组"}',
-                                    content_type="application/json")
-            return web.Response(text=json.dumps({
-                "action": "resolve",
-                "code": str(code),
-                "data": {
-                    "groupId": g["id"],
-                    "groupName": g["name"],
-                    "members": g["members"],
-                },
-            }), content_type="application/json")
+            return await _group_resolve(
+                store, request, payload.get("code") if isinstance(payload, dict) else None,
+                ident=ident, device_port=device_port)
         return web.Response(status=404, text='{"error":"找不到群组"}',
                             content_type="application/json")
+
+    def _media_unknown_source(request: web.Request, reason: str) -> web.Response:
+        """媒体入口的统一拒绝：身份未证明时**不**采用请求体里的 from。
+
+        日志与响应只写「未知设备（来源 <ip>）」+ 机器可诊断的 reason，
+        否则攻击者自报的名字就会被当成受害者身份展示。
+        """
+        print(f"[media] unknown-source 未知设备（来源 "
+              f"{request.remote or '?'}） reason={reason}",
+              file=sys.stderr, flush=True)
+        return web.json_response(
+            {"ok": False, "error": "unknown-source",
+             "detail": f"unknown-source: 未知设备（来源 "
+                       f"{request.remote or '?'}） reason={reason}"},
+            status=403)
 
     async def media_session_post(request: web.Request) -> web.Response:
         if media_manager is None:
@@ -1243,7 +1300,23 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             action = body.get("action")
             peer = str(body.get("from") or "")
             if action == "request":
-                session = media_manager.request(peer, body.get("capabilities") or ["view"],
+                # 身份先于一切：必须过 _identify_peer（有密钥的 peer 要验签）。
+                # 旧实现只比来源 IP，攻击者占住受害者旧地址就能冒名发起屏幕共享。
+                trusted, trust_detail = await _identify_peer(
+                    store, request, peer, ident=ident, device_port=device_port,
+                    sensitive=True)
+                if not trusted:
+                    reason = (trust_detail or "").split(":", 1)[0].strip() or "untrusted"
+                    return _media_unknown_source(request, reason)
+                # 屏幕共享/远程控制不做 legacy 降级：没有共享密钥的旧配对无法证明
+                # 身份，而「IP 一致」在这条攻击面前不是身份依据（DHCP 复用/ARP）。
+                if not secure_channel.peer_secret(peer):
+                    return _media_unknown_source(
+                        request, secure_channel.UNKNOWN_PEER_SECRET)
+                capabilities = body.get("capabilities") or ["view"]
+                # 能力层：view/audio 要 screen，control 要 control；默认全拒。
+                # media_manager.request 里还会再查一次（撤销授权立刻生效）。
+                session = media_manager.request(peer, capabilities,
                                                 incoming=True,
                                                 call_id=str(body.get("callId") or "") or None,
                                                 source_ip=request.remote,
@@ -1253,9 +1326,22 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 call_id = str(body.get("callId") or "")
                 current = media_manager.require(call_id)
                 sender = str(body.get("from") or "")
+                # decision 同样先验签（旧实现只有来源 IP 比较，等于没有身份）。
+                trusted, trust_detail = await _identify_peer(
+                    store, request, sender, ident=ident, device_port=device_port,
+                    sensitive=True)
+                if not trusted:
+                    reason = (trust_detail or "").split(":", 1)[0].strip() or "untrusted"
+                    return _media_unknown_source(request, reason)
+                if not secure_channel.peer_secret(sender):
+                    return _media_unknown_source(
+                        request, secure_channel.UNKNOWN_PEER_SECRET)
                 expected_sender = current.initiator if current.receiver == ident.get("fingerprint") else current.receiver
                 if sender != expected_sender:
-                    raise ValueError("decision sender mismatch")
+                    raise SessionError("decision-sender-mismatch",
+                                       "decision sender is not this session's peer")
+                # 签名已经证明身份；来源 IP 只作为附加信号（对端地址可能刚被
+                # 签名自愈成新地址，这里比的是自愈后的路由缓存）。
                 expected_ip = media_manager.peer_address(sender)
                 if expected_ip and request.remote and expected_ip != request.remote:
                     raise SessionError("source-mismatch",
@@ -1271,11 +1357,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 denied = media_manager.accept_denial(call_id, str(body.get("reason") or "denied"))
                 return web.json_response({"ok": True, "action": "denied", "session": denied})
             return web.json_response({"ok": False, "error": "unknown-action"}, status=400)
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            return web.json_response({"ok": False, "error": "bad-json", "detail": str(exc)}, status=400)
         except SessionError as exc:
+            # SessionError 是 ValueError 的子类：必须先接住，否则 capability /
+            # source-mismatch 这些安全错误会被当成 400 bad-json 吞掉。
             return web.json_response({"ok": False, "error": exc.kind,
                                       "detail": exc.detail}, status=403)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return web.json_response({"ok": False, "error": "bad-json", "detail": str(exc)}, status=400)
 
     async def media_signal_post(request: web.Request) -> web.Response:
         if media_manager is None:
@@ -1301,11 +1389,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 media_manager.revoke(session.call_id, "peer hangup")
             media_manager._emit(session, "signal-received")
             return web.json_response({"ok": True, "callId": session.call_id})
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            return web.json_response({"ok": False, "error": "bad-json", "detail": str(exc)}, status=400)
         except SessionError as exc:
+            # SessionError 是 ValueError 的子类：必须先接住，否则 capability /
+            # source-mismatch 这些安全错误会被当成 400 bad-json 吞掉。
             return web.json_response({"ok": False, "error": exc.kind,
                                       "detail": exc.detail}, status=403)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return web.json_response({"ok": False, "error": "bad-json", "detail": str(exc)}, status=400)
 
     async def challenge_post(request: web.Request) -> web.Response:
         """HMAC challenge：发现层「找到地址」之后，用它证明对端确实持有密钥。

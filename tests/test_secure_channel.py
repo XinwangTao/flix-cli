@@ -210,7 +210,8 @@ class PairSecretStoreTests(unittest.TestCase):
         self.store.add_pair(PEER, "1234")
         self.assertIsNone(self.store.pair_secret(PEER))
         self.assertEqual(self.store.pair_secret_stats(),
-                         {"paired": 1, "withSecret": 0, "legacy": 1})
+                         {"paired": 1, "withSecret": 0, "legacy": 1,
+                          "strong": 0, "weak": 0})
 
     def test_secret_round_trip_and_stats(self):
         self.store.add_pair(PEER, "1234")
@@ -219,7 +220,19 @@ class PairSecretStoreTests(unittest.TestCase):
         self.assertEqual(self.store.pair_secret(PEER), SECRET)
         self.assertIsNone(self.store.pair_secret("other"))
         self.assertEqual(self.store.pair_secret_stats(),
-                         {"paired": 2, "withSecret": 1, "legacy": 1})
+                         {"paired": 2, "withSecret": 1, "legacy": 1,
+                          "strong": 0, "weak": 1})
+
+    def test_secret_origin_is_recorded_and_graded(self):
+        """密钥来源分级：二维码带外=强，明文 HTTP 交换=弱（默认）。"""
+        self.store.add_pair(PEER, "1234")
+        self.store.add_pair("other", "1234")
+        self.store.set_pair_secret(PEER, SECRET)              # 默认 http
+        self.store.set_pair_secret("other", OTHER_SECRET, origin="qr")
+        self.assertEqual(self.store.pair_secret_origin(PEER), "http")
+        self.assertEqual(self.store.pair_secret_origin("other"), "qr")
+        stats = self.store.pair_secret_stats()
+        self.assertEqual((stats["strong"], stats["weak"]), (1, 1))
 
     def test_secret_is_upserted_not_duplicated(self):
         self.store.set_pair_secret(PEER, SECRET)
@@ -239,17 +252,21 @@ class _Receiver:
     """
 
     def __init__(self, tmp: Path, *, peer_ip: str = "127.0.0.1",
-                 secret: str | None = SECRET):
+                 secret: str | None = SECRET, pair_gate=None):
         self.store = Store(tmp / "db.sqlite")
         (tmp / "downloads").mkdir(exist_ok=True)
         self.store.set_pref("saveDir", str(tmp / "downloads"))
         self.store.upsert_device(PEER, alias="PHONE", ip=peer_ip, port=8891)
         self.store.add_pair(PEER, "1234")
+        # 配对 ≠ 授权：rdShell / PTY 的既有用例都要先显式授予 exec，然后才断言
+        # 「签名通过就能执行」。没授予就是 403 capability-not-granted。
+        self.store.grant(PEER, "exec")
         if secret:
             self.store.set_pair_secret(PEER, secret)
         self.ident = {"fingerprint": SELF, "alias": "test",
                       "deviceModel": "Windows"}
         self.clipboard: list[str] = []
+        self.pair_gate = pair_gate
         self._runner = None
         self.port = 0
         self.base = ""
@@ -259,7 +276,8 @@ class _Receiver:
 
     async def __aenter__(self):
         app = server.make_app(self.store, self.ident, lambda *_: None,
-                              clipboard_setter=self._clipboard_setter)
+                              clipboard_setter=self._clipboard_setter,
+                              pair_gate=self.pair_gate)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         await web.TCPSite(self._runner, "127.0.0.1", 0).start()
@@ -283,11 +301,12 @@ class _Receiver:
 
 
 def _serve(root: Path, scenario, *, peer_ip: str = "127.0.0.1",
-           secret: str | None = SECRET):
+           secret: str | None = SECRET, pair_gate=None):
     """在同一个事件循环里起接收器 -> 跑场景 -> 收尾。"""
 
     async def run():
-        receiver = _Receiver(root, peer_ip=peer_ip, secret=secret)
+        receiver = _Receiver(root, peer_ip=peer_ip, secret=secret,
+                             pair_gate=pair_gate)
         await receiver.__aenter__()
         try:
             return await scenario(receiver)
@@ -692,6 +711,9 @@ class OutboundSigningTests(_ReceiverTest):
         store = receiver.store
         store.upsert_device(SELF, alias="ME", ip=STALE_IP, port=8891)
         store.add_pair(SELF, "1234")
+        # 我们（SELF）作为发起方要执行对端命令时，对端必须显式授予 exec；
+        # 这里的 store 同时扮演两端，所以给 SELF 也授一份。
+        store.grant(SELF, "exec")
         store.set_pair_secret(SELF, SECRET)
         store.set_pref("identity", {"fingerprint": SELF, "alias": "me"})
 
@@ -730,8 +752,8 @@ class OutboundSigningTests(_ReceiverTest):
         self.assertIn("outbound", reply)
         self.assertEqual(recorded, "127.0.0.1")
 
-    def test_pair_device_stores_the_secret_from_the_response(self):
-        """配对握手：请求带 extra.rdSecret，接受方在响应体里下发密钥。"""
+    def test_pair_device_generates_and_stores_its_own_secret(self):
+        """谁生成谁保存：发起方生成密钥随 extra.secret 送出，且本地先存好。"""
 
         async def scenario(receiver):
             self._bind_local_identity(receiver)
@@ -744,12 +766,12 @@ class OutboundSigningTests(_ReceiverTest):
         code, server_side, client_side = _serve(self.root, scenario)
         self.assertEqual(code, 0)
         self.assertTrue(secure_channel.is_secret(server_side or ""),
-                        "接受方必须为发起方生成 64 hex 共享密钥")
+                        "发起方生成的 64 hex 密钥必须被接受方存下")
         self.assertEqual(server_side, client_side,
-                         "发起方存下的密钥必须与接受方一致")
+                         "两端必须持有同一份密钥（响应体不再回显它）")
 
     def test_pair_device_without_the_negotiation_flag_keeps_the_old_body(self):
-        """官方客户端不带 extra.rdSecret：成功响应体必须逐字是 {0: success}。"""
+        """官方客户端不带 extra.rdSecret / extra.secret：成功响应体逐字不变。"""
 
         async def scenario(receiver):
             intent = model.pair_intent("client-fp", SELF,
@@ -765,22 +787,107 @@ class OutboundSigningTests(_ReceiverTest):
         self.assertEqual(text, "{0: success}")
         self.assertIsNone(stored)
 
-    def test_pair_response_carries_the_secret_when_negotiated(self):
+    def test_pair_response_never_echoes_the_secret(self):
+        """不变量：配对响应体永远不出现 64 hex 密钥（明文信道泄露的唯一防线）。"""
+
         async def scenario(receiver):
+            secret = secure_channel.new_secret()
             intent = model.pair_intent("client-fp", SELF,
                                        receiver.store.own_pair_key())
             intent["extra"][secure_channel.PAIR_EXTRA_WANT_SECRET] = True
+            intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
             async with ClientSession() as client:
                 response = await client.post(f"{receiver.base}/intent",
                                             json=intent)
-                return (response.status, await response.text(),
+                return (response.status, await response.text(), secret,
+                        receiver.store.pair_secret("client-fp"),
+                        receiver.store.pair_secret_origin("client-fp"))
+
+        status, text, secret, stored, origin = _serve(self.root, scenario)
+        self.assertEqual(status, 200)
+        self.assertEqual(text, "{0: success}",
+                         "配对成功响应体不得夹带任何秘密")
+        self.assertNotRegex(text, r"[0-9a-f]{64}",
+                            "响应体里出现 64 hex = 密钥经明文信道泄露")
+        self.assertEqual(stored, secret, "接受方必须存下发起方带来的密钥")
+        self.assertEqual(origin, "http", "走 HTTP 交换的密钥只能算弱来源")
+
+    def test_qr_secret_round_trip_is_marked_as_strong_origin(self):
+        """二维码里的 secret 是带外强来源：回传时按 qr 记，且一次性。"""
+
+        async def scenario(receiver):
+            qr_secret = secure_channel.new_secret()
+            receiver.store.remember_qr_secret(qr_secret)
+            intent = model.pair_intent("client-fp", SELF,
+                                       receiver.store.own_pair_key())
+            intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = qr_secret
+            async with ClientSession() as client:
+                response = await client.post(f"{receiver.base}/intent",
+                                            json=intent)
+                first_text = await response.text()
+                origin = receiver.store.pair_secret_origin("client-fp")
+                replay = await client.post(f"{receiver.base}/intent",
+                                          json=intent)
+                return (response.status, first_text, origin,
+                        replay.status, await replay.text(),
+                        receiver.store.pair_secret_origin("client-fp"))
+
+        status, text, origin, replay_status, replay_text, replay_origin = \
+            _serve(self.root, scenario)
+        self.assertEqual(status, 200)
+        self.assertNotRegex(text, r"[0-9a-f]{64}")
+        self.assertEqual(origin, "qr")
+        # 同一个二维码 secret 只能用一次：第二次回传已不是我们发过的那个，
+        # 只能按明文 HTTP 弱来源记 —— 弱来源不会被升级成强来源。
+        self.assertEqual(replay_status, 200)
+        self.assertNotRegex(replay_text, r"[0-9a-f]{64}")
+        self.assertEqual(replay_origin, "qr",
+                         "同一条二维码密钥被重放不得把强来源降级成弱来源")
+
+    def test_late_approval_path_never_echoes_the_secret(self):
+        """「先回 301、稍后批准」这条分支同样不得回显密钥。"""
+
+        class FakeGate:
+            timeout = 0.1
+            fast_timeout = 0.05
+
+            def __init__(self):
+                self.opened = False
+
+            def is_pending(self, _fp):
+                return False
+
+            def open(self, _fp, _meta):
+                self.opened = True
+                return True
+
+            async def wait(self, _fp, _timeout):
+                return True
+
+            def close(self, _fp):
+                pass
+
+        gate = FakeGate()
+
+        async def scenario(receiver):
+            # 关掉两条自动配对捷径，强制走到「人工批准」这条分支。
+            receiver.store.set_auto_pair_lan(False)
+            receiver.store.set_pref("autoConnect", False)
+            secret = secure_channel.new_secret()
+            intent = model.pair_intent("client-fp", SELF, "9999")  # 错码
+            intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
+            async with ClientSession() as client:
+                response = await client.post(f"{receiver.base}/intent",
+                                            json=intent)
+                return (response.status, await response.text(), secret,
                         receiver.store.pair_secret("client-fp"))
 
-        status, text, stored = _serve(self.root, scenario)
+        status, text, secret, stored = _serve(self.root, scenario,
+                                              pair_gate=gate)
         self.assertEqual(status, 200)
-        self.assertTrue(text.startswith("{0: success, secret: "), text)
-        self.assertIn("0: success", text, "旧客户端仍要能解析出 code=0")
-        self.assertTrue(secure_channel.is_secret(stored or ""))
+        self.assertEqual(text, "{0: success}")
+        self.assertNotRegex(text, r"[0-9a-f]{64}")
+        self.assertEqual(stored, secret)
 
 
 class WireLogRedactionTests(_ReceiverTest):

@@ -16,10 +16,23 @@ try:
 except ImportError:  # 媒体是可选依赖（[media] extra），基础环境里跳过
     raise unittest.SkipTest("media extra not installed")
 
+from flixcli import model, secure_channel
 from flixcli.config import Store
 from flixcli.media_session import SessionManager
 from flixcli.media_transport import MediaRuntime
 from flixcli.server import make_app
+
+# 两端共享的 HMAC 密钥（64 hex）。媒体请求现在**必须**带签名：配对 ≠ 授权，
+# 而且来源 IP 不再是身份依据。
+SECRET = "0123456789abcdef" * 4
+
+
+def _signed(secret: str, path: str, body: bytes,
+            fingerprint: str) -> dict[str, str]:
+    return {**secure_channel.signature_headers(
+                secret, method="POST", path=path, body=body,
+                fingerprint=fingerprint),
+            "Content-Type": "application/json"}
 
 
 @contextlib.contextmanager
@@ -52,6 +65,10 @@ class MediaHttpTests(unittest.TestCase):
                 for store, peer, port in ((a_store, b_fp, 19492), (b_store, a_fp, 19491)):
                     store.upsert_device(peer, ip="127.0.0.1", port=port)
                     store.add_pair(peer, "0000")
+                # 共享密钥（两端各持对方的）+ 接收方显式授予 screen（view 需要）。
+                a_store.set_pair_secret(b_fp, SECRET)
+                b_store.set_pair_secret(a_fp, SECRET)
+                b_store.grant(a_fp, "screen")
                 ma = SessionManager(a_fp, a_store.is_paired, lambda _fp: "127.0.0.1")
                 mb = SessionManager(b_fp, b_store.is_paired, lambda _fp: "127.0.0.1")
                 ra = MediaRuntime(ma, Path(tmp) / "frames-a")
@@ -70,13 +87,19 @@ class MediaHttpTests(unittest.TestCase):
                     runners.append(runner)
                 try:
                     request = ma.request(b_fp, ["view"])
+                    payload = {"action": "request", "from": a_fp,
+                               "callId": request["callId"],
+                               "capabilities": ["view"],
+                               "publicKey": request["publicKey"]}
+                    body = model.dumps(payload)
                     async with aiohttp.ClientSession() as client:
                         async with client.post("http://127.0.0.1:19492/webrtc/v1/session",
-                                               json={"action": "request", "from": a_fp,
-                                                     "callId": request["callId"],
-                                                     "capabilities": ["view"],
-                                                     "publicKey": request["publicKey"]}) as response:
-                            self.assertEqual(response.status, 200)
+                                               data=body,
+                                               headers=_signed(
+                                                   SECRET, "/webrtc/v1/session",
+                                                   body, a_fp)) as response:
+                            detail = await response.text()
+                            self.assertEqual(response.status, 200, detail)
                     decision = mb.approve(request["callId"], ["view"])
                     ma.accept_decision(request["callId"], decision["approved"],
                                        decision["publicKey"], decision["expiresAt"] / 1000)

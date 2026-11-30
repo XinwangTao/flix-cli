@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .config import capability_detail
 from .control import ControlError, RateGate, apply_event, validate_event
 
 VALID_CAPABILITIES = frozenset({"view", "audio", "control"})
@@ -28,6 +29,22 @@ VALID_SIGNAL_TYPES = frozenset({"offer", "answer", "ice", "hangup"})
 MAX_SIGNAL_BYTES = 64 * 1024
 PENDING_TTL = 60.0
 ACTIVE_TTL = 2 * 60 * 60.0
+
+# 媒体能力 → 本机需要授予的能力。**配对 ≠ 授权**：看屏幕要 screen，注入鼠标
+# 键盘要 control；只看不控不会顺带拿到 control。授权由本机（被访问的一方）显式
+# 授予，默认拒绝（见 config.capability_grants）。
+MEDIA_CAPABILITY_GRANTS = {"view": "screen", "audio": "screen",
+                           "control": "control"}
+
+
+def required_grants(capabilities) -> list[str]:
+    """这组媒体能力需要本机授予哪些能力（去重、保持发现顺序）。"""
+    need: list[str] = []
+    for capability in capabilities or ():
+        grant = MEDIA_CAPABILITY_GRANTS.get(str(capability))
+        if grant and grant not in need:
+            need.append(grant)
+    return need
 
 
 class SessionError(ValueError):
@@ -71,15 +88,40 @@ class MediaSession:
 class SessionManager:
     def __init__(self, own_fp: str, is_paired: Callable[[str], bool],
                  peer_address: Callable[[str], str | None] | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 has_grant: Callable[[str, str], bool] | None = None):
         self.own_fp = own_fp
         self.is_paired = is_paired
         self.peer_address = peer_address or (lambda _fp: None)
         self.clock = clock
+        # 能力授权回调：``has_grant(fingerprint, capability) -> bool``。
+        # 为 None 表示「这层没接授权表」（纯会话单测）；生产路径由
+        # ``server.make_app`` 调 :meth:`configure_grants` 接上，HTTP 边界另有
+        # 一道同样的检查 —— 两道都查，撤销授权能立刻掐断正在进行的远程控制。
+        self.has_grant = has_grant
         self.sessions: dict[str, MediaSession] = {}
         self.listeners: list[Callable[[dict], None]] = []
         self.media: dict[str, object] = {}
         self.audit: list[dict] = []
+
+    def configure_grants(self, store) -> None:
+        """把本机能力授权表接到会话层（``make_app`` 里调用一次）。"""
+        callback = getattr(store, "has_grant", None)
+        if callable(callback):
+            self.has_grant = callback
+
+    def _missing_grants(self, peer: str, capabilities) -> str:
+        """第一个缺失的能力的 403 detail；全都授予了返回空串。"""
+        if self.has_grant is None:
+            return ""
+        for capability in required_grants(capabilities):
+            try:
+                granted = bool(self.has_grant(str(peer), capability))
+            except Exception:  # noqa: BLE001 - 授权表读不了 = 不授权
+                granted = False
+            if not granted:
+                return capability_detail(capability, str(peer))
+        return ""
 
     def on_event(self, fn: Callable[[dict], None]) -> None:
         self.listeners.append(fn)
@@ -141,6 +183,13 @@ class SessionManager:
         requested = frozenset(capabilities)
         if not requested or not requested <= VALID_CAPABILITIES or "view" not in requested:
             raise SessionError("bad-capabilities", "view is required; capabilities are view/audio/control")
+        # 配对只说明「我认识它」；看屏幕 / 远程控制必须本机显式授予（默认拒绝）。
+        # 只检查 incoming（我们是被访问的一方）；我们主动发起的会话由对端按它
+        # 自己的授权表检查 —— 授权永远是「本机允许谁访问我」。
+        if incoming:
+            missing = self._missing_grants(peer, requested)
+            if missing:
+                raise SessionError("capability-not-granted", missing)
         if call_id is not None:
             try:
                 call_id = str(uuid.UUID(str(call_id)))
@@ -171,6 +220,11 @@ class SessionManager:
         approved = frozenset(capabilities)
         if not approved <= session.requested or "view" not in approved:
             raise SessionError("bad-capabilities", "approval must include view and be requested")
+        # 本机是接收方：批准前再查一次授权表 —— 请求到达后被用户撤销授权的情况
+        # 必须在这里挡住，否则「先发请求、再让用户撤销」就是绕过。
+        missing = self._missing_grants(session.initiator, approved)
+        if missing:
+            raise SessionError("capability-not-granted", missing)
         if not session.peer_public_key:
             raise SessionError("bad-public-key", "request did not carry a public key")
         session.approved = approved
@@ -304,6 +358,13 @@ class SessionManager:
         session = self.require(call_id)
         if session.state != "active" or "control" not in session.approved:
             raise SessionError("control-not-approved")
+        # 远程控制是**持续**能力：每个事件都要重新对照授权表。撤销授权必须
+        # 立刻生效（不能等会话自然超时），否则「撤销」只是界面上的一个假动作。
+        # 只有我们是被控方（incoming 会话）时才有「本机授权了谁」这回事。
+        if session.initiator != self.own_fp:
+            missing = self._missing_grants(session.initiator, ("control",))
+            if missing:
+                raise SessionError("capability-not-granted", missing)
         if not session.control_gate.allow():
             raise SessionError("control-rate-limit")
         try:

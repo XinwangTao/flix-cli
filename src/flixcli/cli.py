@@ -836,14 +836,23 @@ def cmd_qrcode(args) -> int:
                 else:
                     out["note"] = ("模型共享未开启：二维码只含配对信息；"
                                    "先运行 flix models start 再生成")
-            out["link"] = pair_uri(ident["fingerprint"], args.device_port, code,
-                                   ips=ips,
-                                   model_base=(model or {}).get("base", ""),
-                                   model_token=(model or {}).get("token", ""))
+            # 二维码是**带外**信道：配对共享密钥直接印在二维码里，用户眼睛看得见，
+            # 不经局域网 HTTP。这是唯一让密钥来源算「强」的路径；扫描方在配对
+            # intent 的 extra.secret 里回传同一个值，我们按 qr 来源落库。
+            from . import secure_channel
+            qr_secret = secure_channel.new_secret()
+            store.remember_qr_secret(qr_secret)
+            link = pair_uri(ident["fingerprint"], args.device_port, code,
+                            ips=ips,
+                            model_base=(model or {}).get("base", ""),
+                            model_token=(model or {}).get("token", ""))
+            out["link"] = link + ("&" if "?" in link else "?") + \
+                f"rd_secret={qr_secret}"
+            out["secretOrigin"] = "qr"
             if model:
                 out["model"] = model
-                out["warning"] = ("二维码含模型令牌，等同密码：勿截图转发；"
-                                  "泄露后运行 flix models token --reset")
+                out["warning"] = ("二维码含配对密钥与模型令牌，等同密码：勿截图转发；"
+                                  "泄露后运行 flix models token --reset 并重新配对")
         emit(out, args.json)
         return 0
     finally:
@@ -871,6 +880,93 @@ def cmd_devices(args) -> int:
     finally:
         store.close()
     return 0
+
+
+def _resolve_paired_target(store, target: str) -> tuple[str, str] | None:
+    """把 fp / fp 前缀 / ip[:port] 解析成**已配对**设备的 (fingerprint, alias)。
+
+    未配对设备永远没有能力：授权只对已配对设备有意义，所以这里找不到就明确报错，
+    不回退到「按地址发消息」那条宽松路径。
+    """
+    text = (target or "").strip()
+    if not text:
+        return None
+    query = ("SELECT p.fingerprint, COALESCE(d.alias,'') FROM pair_devices p"
+             " LEFT JOIN persistence_devices d ON d.fingerprint = p.fingerprint")
+    row = store.con.execute(query + " WHERE p.fingerprint=?", (text,)).fetchone()
+    if not row:
+        row = store.con.execute(
+            query + " WHERE p.fingerprint LIKE ? ORDER BY p.fingerprint LIMIT 1",
+            (text.rstrip("%") + "%",)).fetchone()
+    if not row:
+        ip = text.rpartition(":")[0] or text
+        row = store.con.execute(
+            query + " WHERE d.ip=? LIMIT 1", (ip,)).fetchone()
+    return (str(row[0]), str(row[1] or "")) if row else None
+
+
+def cmd_trust(args) -> int:
+    """能力授权：配对 = 我认识它；授权 = 我允许它做什么（默认只给 message）。
+
+    `exec`（rdShell/PTY）、`screen`（看屏幕）、`control`（远程控制）必须在本机
+    显式授予；撤销立刻生效（新请求 403，进行中的远程控制也会被掐断）。
+    """
+    from .config import CAPABILITIES, PRIVILEGED_CAPABILITIES
+    store = Store()
+    try:
+        if args.list or not args.target:
+            rows = store.grant_table()
+            if args.json:
+                emit(rows, True)
+                return 0
+            if not rows:
+                print("没有已配对设备（先 flix pair 或扫码配对）")
+                return 0
+            print(f"{'alias':20} {'fingerprint':10} {'地址':22} "
+                  f"{'secret':8} capabilities")
+            for row in rows:
+                where = (f"{row['ip']}:{row['port']}" if row["ip"] else "-")
+                print(f"{(row['alias'] or '-'):20} {row['fingerprint'][:8]:10} "
+                      f"{where:22} {(row['secretOrigin'] or 'legacy'):8} "
+                      f"{','.join(row['grants'])}")
+            return 0
+        target = (args.target or "").strip()
+        resolved = _resolve_paired_target(store, target)
+        if not resolved:
+            emit({"error": "unknown-device",
+                  "detail": f"{target} 不是已配对设备；先配对再授予能力"
+                            "（未配对设备永远没有能力）"}, args.json)
+            return 2
+        fingerprint, alias = resolved
+        caps = [c.strip().lower() for c in (args.allow or "").split(",") if c.strip()]
+        if "all" in caps:
+            caps = list(PRIVILEGED_CAPABILITIES)
+        unknown = [c for c in caps if c not in CAPABILITIES]
+        if unknown:
+            emit({"error": "bad-capability",
+                  "detail": f"unknown: {','.join(unknown)}; choose from "
+                            f"{','.join(CAPABILITIES)}"}, args.json)
+            return 1
+        if args.revoke:
+            revoked = [c for c in (caps or PRIVILEGED_CAPABILITIES)
+                       if store.revoke_grant(fingerprint, c)]
+            emit({"ok": True, "action": "revoke", "fingerprint": fingerprint,
+                  "alias": alias, "revoked": revoked,
+                  "grants": store.grants(fingerprint)}, args.json)
+            return 0
+        if not caps:
+            emit({"ok": True, "action": "show", "fingerprint": fingerprint,
+                  "alias": alias, "grants": store.grants(fingerprint),
+                  "detail": "授予：--allow exec,screen,control；撤销：--revoke"},
+                 args.json)
+            return 0
+        granted = [c for c in caps if store.grant(fingerprint, c)]
+        emit({"ok": True, "action": "grant", "fingerprint": fingerprint,
+              "alias": alias, "granted": granted,
+              "grants": store.grants(fingerprint)}, args.json)
+        return 0
+    finally:
+        store.close()
 
 
 def cmd_outbox(args) -> int:
@@ -1641,11 +1737,24 @@ def _models_doctor(store, args) -> int:
     # 请求带 X-Rd-* 签名头；老配对没有密钥，只能走「配对 + 来源地址一致」，敏感
     # 通道（rdShell / PTY）在地址漂移时会被 403 unknown-peer-secret。重配对一次
     # 就能交换密钥 —— 这一行就是「为什么手机的命令突然被拒」的答案。
+    # 来源分级：二维码 = 带外强来源；明文 HTTP 交换 = 弱来源（同网段可嗅探）。
     secrets = store.pair_secret_stats()
     add("配对密钥", True if secrets["withSecret"] else None,
-        f"本机与 {secrets['withSecret']} 个 peer 已建立密钥 / "
+        f"本机与 {secrets['withSecret']} 个 peer 已建立密钥（强/二维码 "
+        f"{secrets['strong']} · 弱/HTTP {secrets['weak']}） / "
         f"{secrets['legacy']} 个仍是旧配对",
-        "旧配对没有共享密钥：重配对一次即可交换（敏感通道需要签名）")
+        "弱来源密钥可在配对时被同网段嗅探：重要设备用 `flix qrcode --link` "
+        "扫码重新配对一次；旧配对没有共享密钥，重配对即可交换")
+
+    # 能力授权（配对 ≠ 授权）：exec/screen/control 默认全拒，只有本机显式授予
+    # 才有。手机「命令被 403 capability-not-granted」的现场，答案就在这一行。
+    privileged = [row for row in store.grant_table()
+                  if set(row["grants"]) & {"exec", "screen", "control"}]
+    add("能力授权", None,
+        f"{len(privileged)} 台设备被显式授予 exec/screen/control；"
+        f"其余配对设备只有 message（气泡/文件/剪贴板）",
+        "flix trust <fp> --allow exec,screen,control 授予；"
+        "flix trust --list 查看；--revoke 撤销（立刻生效）")
 
     # 2. 端口监听 + 谁在听
     listening = False
@@ -2028,6 +2137,18 @@ def main(argv: list[str] | None = None) -> int:
 
     add("self", "print our identity", cmd_self)
     add("devices", "list known devices from local store", cmd_devices)
+
+    p = add("trust", "grant/revoke a paired device's capabilities "
+                     "(message/exec/screen/control); pairing only grants message",
+            cmd_trust)
+    p.add_argument("target", nargs="?",
+                   help="fingerprint (prefix ok) or ip[:port]; omit to list")
+    p.add_argument("--allow", default="", metavar="CAPS",
+                   help="comma list to grant: exec,screen,control (or all)")
+    p.add_argument("--revoke", action="store_true",
+                   help="revoke instead of grant (default: all privileged)")
+    p.add_argument("--list", action="store_true",
+                   help="list paired devices and their granted capabilities")
 
     p = add("outbox", "inspect the durable delivery queue "
                       "(text bubbles that could not be delivered yet)",
