@@ -72,3 +72,7 @@ Library/Logs/
 
 # 真机联调/临时工作目录（隔离 APPDATA、证据报告）
 /.tmp/
+
+# 手机界面截图（真机联调产物）
+/.ui-shots/
+
