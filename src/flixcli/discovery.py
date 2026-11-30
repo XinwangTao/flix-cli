@@ -23,8 +23,8 @@ import struct
 import sys
 from typing import Callable
 
-from . import (ANNOUNCE_BURST, DEVICE_PORT, MULTICAST_GROUP, _win_ipv4_table,
-               default_iface_ip)
+from . import (ANNOUNCE_BURST, DEVICE_PORT, MULTICAST_GROUP, PROBE_PORTS,
+               _win_ipv4_table, default_iface_ip)
 
 
 def build_announce(ident: dict, port: int = DEVICE_PORT, app_version: int = 1) -> bytes:
@@ -213,7 +213,7 @@ def local_hosts(iface_ip: str | None = None) -> list[str]:
 
 async def scan_lan(on_device: Callable[[dict], None], ident: dict,
                    device_port: int = DEVICE_PORT,
-                   ports: tuple[int, ...] = (DEVICE_PORT, 18991),
+                   ports: tuple[int, ...] = PROBE_PORTS,
                    hosts: list[str] | None = None,
                    timeout: float = 0.6,
                    concurrency: int = 128) -> list[dict]:
@@ -223,6 +223,9 @@ async def scan_lan(on_device: Callable[[dict], None], ident: dict,
     process, and official clients only announce at startup. A bounded TCP
     sweep finds both cases and never needs the peer to announce. `ping_v2`
     proves the fingerprint, so a scan hit is as trustworthy as an announce.
+
+    ``ports`` 默认取 :data:`flixcli.PROBE_PORTS`（8891 → 18991 → 8892）：官方
+    Android Flix 2.0.7 只监听 8892，旧默认 (8891, 18991) 永远扫不到它。
     """
     from .channel import ping_v2
 

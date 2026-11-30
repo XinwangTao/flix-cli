@@ -7,9 +7,10 @@
   * ``exec`` / ``screen`` / ``control`` **默认全拒**，只能由本机显式授予
     （``flix trust … --allow``），撤销立刻生效；
   * 旧库升级不隐式授予任何特权；
-  * ``/webrtc/v1/session`` 的 request / decision 必须过 ``_identify_peer`` 验签，
-    未验签来源在日志与响应里只写「未知设备（来源 <ip>）」，绝不把请求体里的
-    ``from`` 当成身份展示。
+  * ``/webrtc/v1/session`` 的 request / decision 必须过 ``_identify_peer``
+    （配对 + 来源地址，签名在 v2.8.0 是可选增强）；身份不成立时日志与响应只写
+    「未知设备（来源 <ip>）」，绝不把请求体里的 ``from`` 当成身份展示。
+    **能力授权在身份之后再加一道**：没有 screen/control 授权一律 403。
 """
 from __future__ import annotations
 
@@ -263,17 +264,23 @@ class MediaCapabilityHttpTests(unittest.IsolatedAsyncioTestCase):
                    "publicKey": _public_key()}
         return payload, model.dumps(payload)
 
-    async def test_request_without_signature_is_unknown_source(self):
+    async def test_unsigned_request_still_needs_an_explicit_screen_grant(self):
+        """v2.8.0：签名可选（官方客户端不签名），但能力授权这道门一步不松。
+
+        旧断言是「无签名 -> 未知设备 403」。现在无签名的已配对 peer 在记录地址上
+        能过 `_identify_peer`（配对 + 来源地址一致），却仍然拿不到屏幕共享：
+        403 的 reason 从 ``unknown-source`` 变成 ``capability-not-granted: screen``。
+        这不是放宽——真正的边界从「有没有签名」移到了「本机授权表」。
+        """
         payload, _body = self._request_payload()
         response = await self.server.client.post(
             "/webrtc/v1/session", json=payload)
         detail = await response.text()
         self.assertEqual(response.status, 403, detail)
         body = json.loads(detail)
-        self.assertEqual(body["error"], "unknown-source")
-        # 未验签来源不得把请求体里的 from 当成身份展示
-        self.assertIn("未知设备（来源", body["detail"])
-        self.assertNotIn(PEER, body["detail"])
+        self.assertEqual(body["error"], "capability-not-granted",
+                         "无签名不再是拒绝理由，缺 screen 授权才是")
+        self.assertIn("capability-not-granted: screen", body["detail"])
 
     async def test_request_denied_without_screen_grant(self):
         body = model.dumps(self._request_payload()[0])
@@ -335,26 +342,59 @@ class MediaCapabilityHttpTests(unittest.IsolatedAsyncioTestCase):
             headers=_signed(body, "/webrtc/v1/session"))
         self.assertEqual(response.status, 200, await response.text())
 
-    async def test_decision_requires_signature(self):
+    async def test_unsigned_decision_from_the_recorded_address_is_identity_enough(self):
+        """v2.8.0：decision 不再要求签名；漂移来源 / 未配对来源仍然 unknown-source。
+
+        旧断言是「无签名 decision -> 403 unknown-source」。签名降级为可选后，身份
+        来自「配对 + 记录地址 + 它确实是本会话的对端」，所以无签名 decision 在
+        记录地址上被接受；而 (a) 记录地址漂移（特权通道拒绝）与 (b) 完全未配对
+        的声称者仍然只能拿到 ``unknown-source``。
+        """
         session = self.server.manager.request(PEER, ["view"])
+
+        def _decision(sender: str = PEER) -> dict:
+            return {"action": "decision", "from": sender,
+                    "callId": session["callId"], "approve": True,
+                    "capabilities": ["view"], "publicKey": _public_key(),
+                    "expiresAt": int((time.time() + 600) * 1000)}
+
+        # (1) 记录地址 + 已配对：无签名也认，decision 被接受。
+        accepted = await self.server.client.post("/webrtc/v1/session",
+                                                json=_decision())
+        payload = await accepted.json()
+        self.assertEqual(accepted.status, 200, payload)
+        self.assertEqual(payload["action"], "approved")
+
+        # (2) 未配对的声称者：身份不成立，只回「未知设备（来源 …）」。
+        stranger = await self.server.client.post("/webrtc/v1/session",
+                                                 json=_decision("ghost-fp"))
+        detail = await stranger.text()
+        self.assertEqual(stranger.status, 403, detail)
+        self.assertEqual(json.loads(detail)["error"], "unknown-source")
+        self.assertIn("未知设备（来源", json.loads(detail)["detail"])
+
+    async def test_drifted_decision_is_unknown_source(self):
+        """地址漂移的 decision 仍被拒：特权通道不因「无签名可选」而接受弱身份。"""
+        session = self.server.manager.request(PEER, ["view"])
+        # 记录地址挪到别处，制造漂移现场（真实来源仍是 127.0.0.1）。
+        self.server.store.upsert_device(PEER, alias="PHONE",
+                                        ip="10.10.200.54", port=8891)
         decision = {"action": "decision", "from": PEER,
                     "callId": session["callId"], "approve": True,
                     "capabilities": ["view"], "publicKey": _public_key(),
                     "expiresAt": int((time.time() + 600) * 1000)}
-        # 无签名：只占住旧 IP 也不行
-        unsigned = await self.server.client.post("/webrtc/v1/session",
+        response = await self.server.client.post("/webrtc/v1/session",
                                                 json=decision)
-        detail = await unsigned.text()
-        self.assertEqual(unsigned.status, 403, detail)
-        self.assertEqual(json.loads(detail)["error"], "unknown-source")
-
-        body = model.dumps(decision)
-        signed = await self.server.client.post(
-            "/webrtc/v1/session", data=body,
-            headers=_signed(body, "/webrtc/v1/session"))
-        payload = await signed.json()
-        self.assertEqual(signed.status, 200, payload)
-        self.assertEqual(payload["action"], "approved")
+        detail = await response.text()
+        self.assertEqual(response.status, 403, detail)
+        body = json.loads(detail)
+        self.assertEqual(body["error"], "unknown-source")
+        self.assertIn("address-drift-needs-repair", body["detail"])
+        # 特权通道的拒绝不得改写记录地址
+        self.assertEqual(
+            self.server.store.con.execute(
+                "SELECT ip FROM persistence_devices WHERE fingerprint=?",
+                (PEER,)).fetchone()[0], "10.10.200.54")
 
     async def test_control_events_stop_after_revoke(self):
         """远程控制是持续能力：撤销授权必须立刻掐断正在进行的控制。"""

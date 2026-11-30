@@ -18,8 +18,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import (DEVICE_PORT, __version__, is_port_text, local_ip,
-                   virtual_interfaces)
+from . import (DEVICE_PORT, PROBE_PORTS, __version__, is_port_text, local_ip,
+               virtual_interfaces)
 from .adb import AdbClient, AdbError
 from .channel import PeerError, post_bubble, post_intent, post_json
 from .config import APP_DIR, Store, load_or_create_identity
@@ -142,12 +142,35 @@ async def cmd_send_text(args) -> int:
 
 
 def _sibling_device_port(port: int) -> int | None:
-    """RelayDesk 的两个常规设备端口：8891（首选）与 18991（8891 被占用时）。"""
+    """RelayDesk 的两个常规设备端口：8891（首选）与 18991（8891 被占用时）。
+
+    只回答「同机兄弟端口」这一个问题；官方 Android 的 8892 属于候选链的
+    最后兜底，不在兄弟关系里（见 :func:`_device_port_chain`）。
+    """
     if port == DEVICE_PORT:
         return 18991
     if port == 18991:
         return DEVICE_PORT
     return None
+
+
+def _device_port_chain(port: int | None) -> list[int]:
+    """连不上时依次重试的端口链：请求端口 → 同机兄弟端口 → PROBE_PORTS。
+
+    PROBE_PORTS（8891 → 18991 → 8892）把官方 Android Flix 的真实端口 8892
+    放在最后：普通两台 RelayDesk 在前两个端口就命中，不会为官方端口多付延迟。
+    """
+    chain: list[int] = []
+
+    def add(candidate: int | None) -> None:
+        if candidate and candidate not in chain:
+            chain.append(int(candidate))
+
+    add(port or DEVICE_PORT)
+    add(_sibling_device_port(port or DEVICE_PORT))
+    for candidate in PROBE_PORTS:
+        add(candidate)
+    return chain
 
 
 async def cmd_shell(args) -> int:
@@ -201,11 +224,9 @@ async def cmd_shell(args) -> int:
         # GUI 启动 `serve` 时优先用 8891，只有 8891 被占用才退回 18991
         # （见 gui.py 的 device_port 选择）。所以「另一台机器到底开在哪个端口」
         # 是随机器而定的：同一个人在两台机器上敲同一条命令，可能一个通一个不通。
-        # 这里在连不上时自动再试另一个候选端口，并把实际用到的端口告诉用户。
-        candidates = [port or args.port]
-        sibling = _sibling_device_port(candidates[0])
-        if sibling:
-            candidates.append(sibling)
+        # 候选链：请求端口 → 同机兄弟端口 → PROBE_PORTS（含官方 Android 的
+        # 8892，放最后）；连不上时自动换下一个，并把实际用到的端口告诉用户。
+        candidates = _device_port_chain(port or args.port)
         result = None
         last_error = None
         used_port = candidates[0]

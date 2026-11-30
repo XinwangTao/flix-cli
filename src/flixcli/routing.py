@@ -8,14 +8,15 @@ import subprocess
 import sys
 import time
 
-from . import DEVICE_PORT, is_port_text
+from . import DEVICE_PORT, PROBE_PORTS, is_port_text
 
 # RelayDesk 的两个常规设备端口：8891（首选）与 18991（8891 被占用时）。
 _SIBLING_PORTS = {8891: 18991, 18991: 8891}
 
-# 设备通道的常规候选端口：8891 首选，8891 被官方客户端占用时退回 18991。
+# 设备通道的备用候选端口：从统一常量 PROBE_PORTS（8891 → 18991 → 8892）里
+# 去掉首选 DEVICE_PORT。8892 是官方 Android Flix 2.0.7 的真实端口，放最后。
 # 放在这里而不是从 cli 导入：cli 已经反依赖 routing，反向导入会成环。
-ALT_DEVICE_PORTS = (18991,)
+ALT_DEVICE_PORTS = tuple(p for p in PROBE_PORTS if p != DEVICE_PORT)
 
 # 发现层的候选回退预算：缓存地址彻底失效时（DHCP 换址、Wi-Fi 切 USB 桥、热点
 # 模式下手机变成网关），除了同机兄弟端口还要能扫默认网关和本机 /24 邻居。
@@ -120,7 +121,9 @@ async def resolve_live(store, ident: dict, to: str,
         return ip, port, fp
 
     candidates: list[int] = []
-    for candidate in (port, port_arg, _sibling_port_for_resolution(port or port_arg)):
+    for candidate in (port, port_arg,
+                      _sibling_port_for_resolution(port or port_arg),
+                      *ALT_DEVICE_PORTS):
         if candidate and int(candidate) not in candidates:
             candidates.append(int(candidate))
 

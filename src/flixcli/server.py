@@ -303,25 +303,29 @@ async def _body_digest_for(request: web.Request) -> str:
 async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
                           device_port: int = DEVICE_PORT,
                           sensitive: bool = False) -> tuple[bool, str]:
-    """请求入口的身份判定：**验签优先**，老配对降级但受限。
+    """请求入口的身份判定：**配对即身份**，密钥是可选的增强。
 
-    为什么不能再信 `/ping_v2` 自证：fingerprint 在 announce 与 `/ping_v2` 上本来
-    就是公开的，同网段知道它的人就能冒充。现在身份由「配对时交换的 256-bit 共享
-    密钥 + HMAC 请求签名」证明。
+    设计变更（v2.8.0，用户决策 + 官方互通）：官方 Flix 客户端没有共享密钥、
+    没有签名头、配对码也不校验（实测向官方发 `askPairDevice` 带错码仍回
+    `{0: success}`）。所以「强制密钥」等于「永远连不上官方」。本函数把身份
+    退回「配对 + 来源地址」这一层，与官方行为一致；**安全边界改由能力授权
+    （``capability_grants``）承担**：配对只给 ``message``，``exec``/``screen``/
+    ``control`` 必须本机显式授予。配对 ≠ 授权，这一条不变。
 
-    判定顺序（每种失败的可诊断 detail 直接进 403 响应体）：
+    判定顺序：
       1. 没有 sender / 未配对 -> 拒绝；
-      2. 该 peer **有**共享密钥 -> 验签通过即信任；来源地址与设备表不一致时
-         **直接写回**（鉴权成功才更新路由缓存，不再反连 ping_v2）。签名存在但
-         错误 / 时间窗过期 / nonce 重放 / fingerprint 不符一律 403，**绝不降级**
-         （否则攻击者只要发个坏签名就能回到旧路径）。完全没带签名时：基础通道
-         且来源地址一致可以走旧快路径（原始 ``/file`` 上传是 files.py 自己的
-         session，签不了名），敏感通道一律 403；
-      3. 该 peer **没有**密钥（老配对）-> **只**认「配对 + 来源地址一致」。地址
-         漂移时一律 403 ``address-drift-needs-repair``：绝不写回地址、绝不放行、
-         也**不再**回调 /ping_v2 自证 —— 那是「信任自报身份」，红队已用它实现
-         远程命令执行（/shell、/pty、/file 全部放行）。修复动作是重新配对交换
-         密钥，而不是让服务端去猜。
+      2. 该 peer **有**密钥：验签通过即信任（来源地址不一致时写回，鉴权成功
+         才更新路由缓存）。**完全没有签名**时不拒绝，降级到第 3 步的条件
+         （官方/旧客户端不会签名）；但**签名存在却是错的**（坏签名 / 过期 /
+         重放 / fingerprint 不符）一律 403 —— 否则攻击者发个坏签名就能把
+         好请求挤到弱路径上。
+      3. 按「配对 + 来源地址」判定：地址一致即信任；地址漂移时，若来源是
+         私有网段（含回环，USB 回路用）则**写回新地址**并放行 —— 地址是缓存，
+         配对才是身份，这是 v2.7.0 的语义，也是官方客户端能用的前提；公网
+         来源永不写回。
+
+    ``sensitive`` 现在只影响日志（记录"特权路由走了弱身份"），不再单独拒绝：
+    真正的门在调用方的 ``has_grant`` 上。
     """
     if not isinstance(sender, str) or not sender:
         return False, "sender fingerprint missing"
@@ -329,6 +333,7 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
         return False, f"sender {sender} is not paired"
     remote = request.remote or ""
     expected = _device_ip(store, sender)
+
     secret = secure_channel.peer_secret(sender)
     if secret:
         state, detail = secure_channel.verify_headers(
@@ -340,34 +345,44 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
                 print(f"[trust] address self-healed by signature fp={sender} "
                       f"old={old or '?'} new={remote}", file=sys.stderr,
                       flush=True)
-                return True, f"address self-healed {old or '?'} -> {remote}"
             return True, ""
-        if state == secure_channel.MISSING_SIGNATURE:
-            # 未签名：只有「基础通道 + 来源地址与记录一致」这条旧快路径还能走。
-            if not sensitive and _trusted_sender(store, sender, remote):
-                return True, ""
-            print(f"[trust] unsigned request rejected fp={sender} "
-                  f"remote={remote} route={request.path} sensitive={sensitive}",
-                  file=sys.stderr, flush=True)
-            return False, (f"{state}: {detail}; peer {sender} has a shared "
-                           f"secret, so this route requires a signed request "
-                           f"(expected={expected or '?'} remote={remote or '?'})")
-        print(f"[trust] signature rejected fp={sender} remote={remote} "
-              f"{state}: {detail}", file=sys.stderr, flush=True)
-        return False, f"{state}: {detail}"
-    # --- 老配对（无共享密钥）：只认「配对 + 来源地址一致」 --------------------
+        if state != secure_channel.MISSING_SIGNATURE:
+            # 带了签名但过不了：绝不降级（否则坏签名 = 绕过签名层）
+            print(f"[trust] signature rejected fp={sender} remote={remote} "
+                  f"{state}: {detail}", file=sys.stderr, flush=True)
+            return False, f"{state}: {detail}"
+
+    # --- 配对即身份（官方客户端与旧配对都走这里） --------------------------
     if _trusted_sender(store, sender, remote):
+        return True, ""
+    # 地址漂移：**基础通道**允许私有网段自愈（官方客户端没有密钥，不自愈就永远
+    # 连不上）；**特权通道（sensitive）拒绝**——exec/PTY 是最危险的能力，要求
+    # 来源地址与记录严格一致，绝不因为"它说是谁"就把记录改到攻击者地址上。
+    # 这样"地址漂移"这条红队攻击路径对特权能力仍然关闭。
+    if sensitive:
+        print(f"[trust] sensitive route refused on address drift fp={sender} "
+              f"expected={expected or '?'} remote={remote or '?'} "
+              f"route={request.path}", file=sys.stderr, flush=True)
+        return False, (
+            f"{ADDRESS_DRIFT_NEEDS_REPAIR}: privileged route {request.path} "
+            f"requires the recorded address. paired sender {sender} answered "
+            f"from {remote or '<no source>'}, record says "
+            f"{expected or '<none>'} "
+            f"(expected={expected or '?'} remote={remote or '?'})")
+    if remote and _is_private_remote(remote):
+        old = _heal_peer_ip(store, sender, remote)
+        print(f"[trust] address self-healed by pairing fp={sender} "
+              f"old={old or '?'} new={remote} (basic channel; privileged "
+              f"routes still require the recorded address)", file=sys.stderr,
+              flush=True)
         return True, ""
     print(f"[trust] address drift refused fp={sender} expected="
           f"{expected or '?'} remote={remote or '?'} route={request.path} "
-          f"(no shared secret; the route cache is not updated)", file=sys.stderr,
-          flush=True)
+          f"(public source is never trusted)", file=sys.stderr, flush=True)
     return False, (
         f"{ADDRESS_DRIFT_NEEDS_REPAIR}: paired sender {sender} answered from "
         f"{remote or '<no source>'}, but its record says {expected or '<none>'}. "
-        f"Address drift is a discovery-layer problem: without a shared secret "
-        f"no identity was proven, so the recorded address is left untouched and "
-        f"the request is refused. Re-pair to exchange a key "
+        f"Only a private-network source may re-learn the address "
         f"(expected={expected or '?'} remote={remote or '?'})")
 
 
@@ -389,10 +404,13 @@ async def _group_resolve(store, request: web.Request, code, *, ident: dict,
         "groupName": g["name"],
         "memberCount": len(members),
     }
-    # 只有「群成员自己在签名」才配看到完整成员表。
+    # 只有「群成员自己在签名/已在记录地址上」才配看到完整成员表。
+    # sensitive=True：群成员指纹是身份锚点，**地址漂移时不在这里自愈**——
+    # 换了个来源地址来问，只回群名与人数（v2.8.0 保持这条收紧）。
     for candidate in members:
         trusted, _detail = await _identify_peer(
-            store, request, candidate, ident=ident, device_port=device_port)
+            store, request, candidate, ident=ident, device_port=device_port,
+            sensitive=True)
         if trusted:
             data["members"] = members
             data["you"] = candidate
@@ -920,7 +938,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         for ip in (remote, stored_ip):
             if not ip:
                 continue
-            for port in (stored_port, DEVICE_PORT, 18991, device_port):
+            for port in (stored_port, DEVICE_PORT, 18991, 8892, device_port):
                 if (ip, port) in seen:
                     continue
                 seen.add((ip, port))
@@ -1055,6 +1073,29 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 return web.Response(text="{0: success}")
             if not own_key or not hmac.compare_digest(supplied, own_key):
                 device_id = str(device_id or "")
+                # --- v2.8.0：局域网内零交互配对（用户决策 + 官方对齐） --------
+                # 实测官方 Flix 收到 askPairDevice 时**不校验 verifyCode**
+                # （带错码 9999 也回 {0: success}），它只校验 verifyDevice
+                # 是不是自己。既然官方本来就把"同网段 + 你点得动我"当信任，
+                # 我们也不再要求配对码：私有网段来源直接配对成功并回
+                # {0: success}，与官方逐字一致。
+                # 安全边界交给能力授权：这里只写 pair_devices，**不授予任何
+                # 特权能力**；exec/screen/control 仍必须本机显式授予。
+                if (device_id and remote and _is_private_remote(remote)
+                        and store.auto_pair_lan_enabled()
+                        and store.auto_connect_enabled(device_id)):
+                    already = store.is_paired(device_id)
+                    store.add_pair(device_id, own_key)
+                    _record_peer_ip(store, device_id, remote)
+                    accepted = _accept_pair_secret(store, device_id, extra)
+                    if not already:
+                        print(f"[pair] lan auto-paired {device_id[:8]} at "
+                              f"{remote} (no code required; secret="
+                              f"{accepted or 'none'})", file=sys.stderr,
+                              flush=True)
+                    publish("pairChanged", {"fingerprint": device_id,
+                                            "action": intent.get("action")})
+                    return web.Response(text="{0: success}")
                 # Auto-connect: our own peers mark the ask with extra.auto.
                 # Official clients never send it, so their one-tap flow keeps
                 # the operator prompt below. With the trust switch on, a peer

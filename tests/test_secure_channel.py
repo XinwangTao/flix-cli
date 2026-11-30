@@ -1,19 +1,25 @@
-"""共享密钥 + HMAC 请求签名：把「身份」从自报 fingerprint 换成密码学证明。
+"""共享密钥 + HMAC 请求签名：v2.8.0 起签名是**可选增强**，能力授权才是门。
 
 覆盖五层：
   1. 协议层（规范串 / 签名 / 时间窗 / nonce 重放 / 错误密钥）；
   2. 存储层（pair_secrets 读写与 doctor 统计，老配对没有密钥）；
   3. 服务端入口（/bubble、/file、/intent rdShell、/shell/pty、/rd/v1/challenge
-     在「有密钥 / 无密钥」「地址一致 / 地址漂移」下的放行与 403）；
+     在「有密钥 / 无密钥」「地址一致 / 地址漂移」「已授权 / 未授权」下的放行与 403）；
   4. 客户端（按载荷里的收件人签名；配对响应里的 secret 会被存下来）；
   5. 红队 PoC 回归 + 诊断日志脱敏。
 
-攻击模型（红队已用它拿到远程命令执行）：同网段一台主机知道某设备的 fingerprint，
-就能在 `/ping_v2` 里自报它，让服务端把 `persistence_devices.ip` 改到自己这边并
-放行 —— fingerprint 在 announce / ping_v2 上本来就是公开的。现在：
-  * 有共享密钥 -> 只认 HMAC 签名，验签成功才写回地址；
-  * 没有共享密钥 -> 只认「配对 + 来源地址一致」，地址漂移一律 403
-    `address-drift-needs-repair`，**绝不**写回、**绝不**再回调 ping_v2 自证。
+身份模型（v2.8.0 用户决策 + 官方互通）：官方 Flix 客户端没有共享密钥、没有
+签名头，强制签名等于永远连不上官方。所以：
+  * 身份 = **配对 + 来源地址**；有密钥时验签通过是更强证明（可写回漂移地址）；
+  * 完全没有签名 -> 回到配对+地址判定；**签名存在却错误 -> 403**（不许降级）；
+  * 基础通道（bubble/file/剪贴板/群同步）私有来源漂移 -> **自愈写回并放行**；
+  * 特权通道（rdShell / PTY / webrtc）漂移 -> 403 `address-drift-needs-repair`，
+    **不自愈**；地址一致时由 `capability_grants` 决定（exec/screen/control
+    必须本机显式授予，配对只给 message）。
+
+红队旧 PoC 的残余风险（有意接受，已在测试里固化成断言）：fingerprint 是公开
+的，所以同私有网段的任何主机知道 fingerprint 就能发气泡 / 传文件 / 写剪贴板；
+远程执行命令、看屏幕、远程控制不在这条路径上。
 """
 from __future__ import annotations
 
@@ -344,7 +350,7 @@ class _ReceiverTest(unittest.TestCase):
 
 
 class ServerSignatureTests(_ReceiverTest):
-    """入口路由：有密钥的 peer 必须签名；地址漂移只能靠签名自愈。"""
+    """入口路由：签名可选、配对即身份；基础通道漂移自愈，特权通道漂移拒绝。"""
 
     def test_signed_bubble_from_a_drifted_address_heals_and_is_stored(self):
         """鉴权成功才写回地址 —— 这才是地址漂移的正确解法。"""
@@ -367,8 +373,13 @@ class ServerSignatureTests(_ReceiverTest):
         self.assertEqual(recorded, "127.0.0.1")
         self.assertEqual(len(bubbles), 1)
 
-    def test_unsigned_bubble_from_a_drifted_address_is_refused(self):
-        """攻击者知道 fingerprint 也没用：没有密钥就签不出请求。"""
+    def test_unsigned_bubble_from_a_drifted_address_heals(self):
+        """v2.8.0：无签名的私有来源漂移 -> 自愈写回并入库（官方客户端的前提）。
+
+        旧断言是「没有密钥签不出来 -> 403」。官方客户端根本不签名，所以这条
+        基础通道改成「配对 + 私有来源」即放行。残余风险：同网段知道 fingerprint
+        的主机可以冒充已配对设备发消息（消息级，不含执行能力）。
+        """
 
         async def scenario(receiver):
             async with ClientSession() as client:
@@ -377,13 +388,13 @@ class ServerSignatureTests(_ReceiverTest):
                 return (response.status, await response.text(),
                         receiver.recorded_ip(), receiver.store.bubbles())
 
-        status, detail, recorded, bubbles = _serve(self.root, scenario,
-                                                   peer_ip=STALE_IP)
-        self.assertEqual(status, 403)
-        self.assertIn(secure_channel.MISSING_SIGNATURE, detail)
-        self.assertIn(f"expected={STALE_IP}", detail)
-        self.assertEqual(recorded, STALE_IP, "未鉴权的请求不得改写路由缓存")
-        self.assertEqual(bubbles, [])
+        status, text, recorded, bubbles = _serve(self.root, scenario,
+                                                 peer_ip=STALE_IP)
+        self.assertEqual(status, 200, text)
+        self.assertEqual(text, "received bubble")
+        self.assertEqual(recorded, "127.0.0.1",
+                         "私有来源漂移由配对身份自愈写回")
+        self.assertEqual(len(bubbles), 1)
 
     def test_unsigned_bubble_from_the_recorded_address_still_works(self):
         """地址一致的快路径保持兼容（原始 /file 上传是 files.py 自己的
@@ -451,19 +462,32 @@ class ServerSignatureTests(_ReceiverTest):
         self.assertEqual(status, 403)
         self.assertIn(secure_channel.EXPIRED_TIMESTAMP, detail)
 
-    def test_rd_shell_requires_a_signature_even_from_the_recorded_address(self):
-        """rdShell 是敏感通道：有密钥的 peer 一律要签名。"""
+    def test_rd_shell_runs_unsigned_from_the_recorded_address_once_exec_granted(self):
+        """rdShell 是特权通道：v2.8.0 起**签名可选**，门是能力授权。
+
+        旧断言是「地址一致也必须签名」。官方客户端不签名，所以这里改成：
+        地址一致 + 本机已授予 exec -> 执行；撤销 exec 后同一个请求立刻
+        403 ``capability-not-granted``（授权才是真正的边界）。
+        """
 
         async def scenario(receiver):
             intent = model.shell_intent(PEER, SELF, "sid-1", "echo nope", 5)
             async with ClientSession() as client:
-                response = await client.post(f"{receiver.base}/intent",
-                                            json=intent)
-                return response.status, await response.text()
+                first = await client.post(f"{receiver.base}/intent",
+                                         json=intent)
+                first_detail = await first.text()
+                receiver.store.revoke_grant(PEER, "exec")
+                second = await client.post(f"{receiver.base}/intent",
+                                          json=intent)
+                return (first.status, first_detail, second.status,
+                        await second.text())
 
-        status, detail = _serve(self.root, scenario)
-        self.assertEqual(status, 403)
-        self.assertIn(secure_channel.MISSING_SIGNATURE, detail)
+        first_status, first_detail, second_status, second_detail = _serve(
+            self.root, scenario)
+        self.assertEqual(first_status, 200, first_detail)
+        self.assertIn("nope", first_detail)
+        self.assertEqual(second_status, 403, second_detail)
+        self.assertIn("capability-not-granted: exec", second_detail)
 
     def test_rd_shell_runs_when_signed(self):
         async def scenario(receiver):
@@ -484,20 +508,33 @@ class ServerSignatureTests(_ReceiverTest):
         self.assertEqual(recorded, "127.0.0.1")
         self.assertEqual(len(audit), 1)
 
-    def test_pty_upgrade_without_a_signature_is_refused(self):
+    def test_pty_upgrade_without_a_signature_from_a_drifted_source_is_refused(self):
+        """特权通道 PTY：无签名的漂移请求仍然 403，且**不**自愈写回地址。
+
+        这是 v2.8.0 唯一没变的强约束之一：exec/PTY 是最危险的能力，不能用
+        「基础通道那套私有来源自愈」把它带过去；要么地址严格一致，要么有有效签名。
+        """
+
         async def scenario(receiver):
             async with ClientSession() as client:
                 response = await client.get(
                     f"{receiver.base}/shell/pty?from={PEER}")
-                return response.status, await response.json()
+                return (response.status, await response.json(),
+                        receiver.recorded_ip())
 
-        status, payload = _serve(self.root, scenario, peer_ip=STALE_IP)
+        status, payload, recorded = _serve(self.root, scenario,
+                                           peer_ip=STALE_IP)
         self.assertEqual(status, 403)
         self.assertEqual(payload["error"], "source-mismatch")
-        self.assertIn(secure_channel.MISSING_SIGNATURE, payload["detail"])
+        self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, payload["detail"])
+        self.assertEqual(recorded, STALE_IP, "特权通道的拒绝不得改写记录地址")
 
-    def test_clipboard_intent_without_a_signature_from_a_drifted_source(self):
-        """剪贴板是基础通道，但「有密钥 + 地址漂移」同样必须签名。"""
+    def test_clipboard_intent_without_a_signature_from_a_drifted_source_heals(self):
+        """剪贴板是基础通道：v2.8.0 起无签名的私有来源漂移自愈并写入剪贴板。
+
+        旧断言「有密钥 + 地址漂移必须签名」被产品决策推翻（官方客户端不签名）。
+        残余风险：同网段知道 fingerprint 的主机可以往本机剪贴板写内容。
+        """
 
         async def scenario(receiver):
             intent = {"action": model.ACTION_CLIPBOARD, "deviceId": PEER,
@@ -505,16 +542,17 @@ class ServerSignatureTests(_ReceiverTest):
             async with ClientSession() as client:
                 response = await client.post(f"{receiver.base}/intent",
                                             json=intent)
-                return response.status, await response.text(), receiver.clipboard
+                return (response.status, await response.text(),
+                        receiver.clipboard, receiver.recorded_ip())
 
-        status, detail, clipboard = _serve(self.root, scenario,
-                                           peer_ip=STALE_IP)
-        self.assertEqual(status, 403)
-        self.assertIn(secure_channel.MISSING_SIGNATURE, detail)
-        self.assertEqual(clipboard, [])
+        status, detail, clipboard, recorded = _serve(self.root, scenario,
+                                                     peer_ip=STALE_IP)
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(clipboard, ["evil"])
+        self.assertEqual(recorded, "127.0.0.1")
 
-    def test_file_upload_without_a_signature_from_a_drifted_source(self):
-        """/file 也走同一个入口（流式正文用空 body 摘要）。"""
+    def test_file_upload_without_a_signature_from_a_drifted_source_heals(self):
+        """/file 也走同一个入口：无签名的私有来源漂移自愈并落盘（流式空 body 摘要）。"""
 
         async def scenario(receiver):
             rid = str(uuid.uuid4())
@@ -525,15 +563,16 @@ class ServerSignatureTests(_ReceiverTest):
                     params={"share_id": rid, "file_name": "photo.bin"},
                     data=b"data")
                 return (response.status, await response.text(),
-                        (self.root / "downloads" / "photo.bin").exists(),
+                        (self.root / "downloads" / "photo.bin").read_bytes()
+                        if (self.root / "downloads" / "photo.bin").exists()
+                        else None,
                         receiver.recorded_ip())
 
         status, detail, landed, recorded = _serve(self.root, scenario,
                                                   peer_ip=STALE_IP)
-        self.assertEqual(status, 403)
-        self.assertIn(secure_channel.MISSING_SIGNATURE, detail)
-        self.assertFalse(landed)
-        self.assertEqual(recorded, STALE_IP)
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(landed, b"data")
+        self.assertEqual(recorded, "127.0.0.1")
 
     def test_file_upload_signed_from_a_drifted_source_lands(self):
         async def scenario(receiver):
@@ -554,19 +593,27 @@ class ServerSignatureTests(_ReceiverTest):
 
 
 class RedTeamPoCTests(_ReceiverTest):
-    """红队 PoC 固化：伪造 peer（不同来源 IP + 自报他人 fingerprint + 无签名）。
+    """红队 PoC 固化（v2.8.0 重写）：同私有网段可冒充消息，但特权通道仍关闭。
 
-    改前（提交版）：/bubble 200 且日志 `address self-healed`、/shell 真执行、
-    /file 落盘、/pty 101 —— 知道公开 fingerprint 就能远程执行命令。
-    改后：四个入口全部 403，且 `persistence_devices.ip` 一个字节都不动。
+    旧实现的可利用点：知道公开 fingerprint 就能伪造 /ping_v2 自证，让服务端把
+    地址改到自己这边，然后 /intent rdShell、/shell/pty 全部放行（远程命令执行）。
+
+    v2.8.0 的取舍（用户决策：官方互通优先）：
+      * 基础通道（/bubble、/file）无签名也不再拒绝 —— 私有来源漂移直接自愈。
+        这是**有意接受**的消息级冒充风险：fingerprint 在 announce 上是公开的。
+      * 自愈**不再回调 /ping_v2**，信任来自「配对 + 私有来源」，对端自报什么
+        都不影响判定（见 ``test_a_fake_ping_v2_answer_cannot_influence_the_heal``）。
+      * 特权通道（rdShell / PTY）漂移仍然 403 且不写回 —— 下面两条必须永远绿。
     """
 
     def _forged_peer_ip(self) -> str:
-        # 记录里的地址 = 假 peer 的真实来源；本机发请求时来源是 127.0.0.1，
-        # 于是「来源 != 记录」= 红队的地址漂移现场。
+        # 记录里的地址 = 假 peer 的真实来源（私有网段）；本机发请求时来源是
+        # 127.0.0.1，于是「来源 != 记录」= 红队的地址漂移现场。
         return ATTACKER_IP
 
-    def test_forged_bubble_is_refused_and_the_cache_is_untouched(self):
+    def test_forged_bubble_from_a_private_source_is_accepted_and_only_the_cache_heals(self):
+        """残余风险固化：同网段冒充气泡**有意**被接受，且只改写地址缓存。"""
+
         async def scenario(receiver):
             before = receiver.recorded_ip()
             bubble = receiver.bubble("forged")
@@ -578,15 +625,17 @@ class RedTeamPoCTests(_ReceiverTest):
 
         status, detail, before, after, bubbles = _serve(
             self.root, scenario, peer_ip=self._forged_peer_ip(), secret=None)
-        self.assertEqual(status, 403, detail)
-        self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, detail)
-        self.assertEqual(before, after)
-        self.assertEqual(bubbles, [])
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(before, ATTACKER_IP)
+        self.assertEqual(after, "127.0.0.1", "基础通道私有漂移自愈写回")
+        self.assertEqual(len(bubbles), 1)
 
-    def test_forged_file_upload_is_refused_and_lands_nothing(self):
+    def test_forged_file_upload_from_a_private_source_lands_and_only_the_cache_heals(self):
+        """残余风险固化：同网段冒充 /file 上传**有意**落盘（message 能力）。"""
+
         async def scenario(receiver):
             rid = str(uuid.uuid4())
-            _arm_pending_file(receiver.store, rid)
+            _arm_pending_file(receiver.store, rid, name="evil.bin")
             before = receiver.recorded_ip()
             async with ClientSession() as client:
                 response = await client.post(
@@ -598,9 +647,10 @@ class RedTeamPoCTests(_ReceiverTest):
 
         status, before, after, landed = _serve(
             self.root, scenario, peer_ip=self._forged_peer_ip(), secret=None)
-        self.assertEqual(status, 403)
-        self.assertEqual(before, after)
-        self.assertFalse(landed)
+        self.assertEqual(status, 200)
+        self.assertEqual(before, ATTACKER_IP)
+        self.assertEqual(after, "127.0.0.1")
+        self.assertTrue(landed)
 
     def test_forged_rd_shell_does_not_execute(self):
         async def scenario(receiver):
@@ -635,29 +685,33 @@ class RedTeamPoCTests(_ReceiverTest):
         self.assertEqual(before, after)
         self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, payload.get("detail", ""))
 
-    def test_forged_peer_cannot_use_ping_v2_to_heal_anymore(self):
-        """回归：旧实现唯一的放行分支就是「回调来源主机 /ping_v2 自证」。
+    def test_a_fake_ping_v2_answer_cannot_influence_the_heal(self):
+        """自愈不依赖对端自报：伪造 /ping_v2 应答对判定零影响（连调都不调）。
 
-        现在那个分支被删掉了 —— 即使对端在 /ping_v2 里自报正确 fingerprint，
-        未签名的请求也只能拿到 403。
+        旧实现唯一放行分支是「回调来源主机 /ping_v2 自证 fingerprint」，所以一个
+        假 ping 服务就能改写路由缓存。v2.8.0 自愈的信任来源是「配对 + 私有来源」，
+        ``_identify_peer`` 根本不探 /ping_v2；本用例把 fake_ping 的调用计数固定为 0。
         """
 
         async def scenario(receiver):
+            calls: list = []
+
             async def fake_ping(ip, ident, **kwargs):
+                calls.append((ip, kwargs.get("port")))
                 return {"fingerprint": PEER, "port": kwargs.get("port")}
 
             with mock.patch("flixcli.channel.ping_v2", fake_ping):
                 async with ClientSession() as client:
                     response = await client.post(f"{receiver.base}/bubble",
                                                 json=receiver.bubble())
-                    return response.status, await response.text(), \
-                        receiver.recorded_ip()
+                    return (response.status, await response.text(), calls,
+                            receiver.recorded_ip())
 
-        status, detail, recorded = _serve(
+        status, detail, calls, recorded = _serve(
             self.root, scenario, peer_ip=ATTACKER_IP, secret=None)
-        self.assertEqual(status, 403, detail)
-        self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, detail)
-        self.assertEqual(recorded, ATTACKER_IP)
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(calls, [], "自愈不得回调 /ping_v2，更不得采信它的自报")
+        self.assertEqual(recorded, "127.0.0.1")
 
 
 class ChallengeRouteTests(_ReceiverTest):

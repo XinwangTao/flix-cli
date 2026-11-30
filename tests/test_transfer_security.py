@@ -1,14 +1,24 @@
-"""回归测试：认证的、有边界的文件接收 + 地址漂移必须重新配对。
+"""回归测试：认证的、有边界的文件接收 + v2.8.0 的地址漂移契约。
 
-2026-11-30 红队 PoC 之后这里的天平彻底翻转：旧实现里「已配对 + 来源地址不一致
-时回调 /ping_v2 自证后自愈」是可利用的漏洞（知道公开 fingerprint 就能让服务端把
-地址改到自己这边，随后 /bubble、/file、/intent rdShell、/shell/pty 全部放行，
-红队拿到了远程命令执行）。
+**v2.8.0 的产品决策（用户）**：不要配对密钥，局域网内自动扫描就配对好，并且
+要和官方 Flix 通信。官方客户端实测没有共享密钥 / 没有签名头 / 不校验配对码，
+所以「强制签名」等于「永远连不上官方」。身份模型改成：**配对即身份，密钥是
+可选增强；真正的安全边界由能力授权（capability_grants）承担**。
 
-现在的规则：
-  * 有共享密钥 -> 只认 HMAC 请求签名，验签成功才写回地址；
-  * 没有共享密钥 -> 只认「配对 + 来源地址一致」，地址漂移一律 403
-    ``address-drift-needs-repair``，**不写回、不放行、不再回调 ping_v2**。
+地址漂移（来源 IP 与配对时记录的地址不一致）的新契约：
+  * **基础通道**（/bubble、/file、剪贴板、群同步、agent）：配对 + 私有网段来源
+    -> 允许**地址自愈**（写回新地址）并放行。这是有意的放宽，风险见下。
+  * **特权通道**（rdShell、/shell/pty、/webrtc）：地址漂移一律 403
+    ``address-drift-needs-repair``，**不自愈、不写回**；地址一致时按
+    「能力授权」放行（exec/screen/control 必须本机显式授予）。
+  * **签名**：有密钥且验签通过 -> 放行并写回地址（密码学证明仍是最强身份）；
+    完全没有签名 -> 退回「配对 + 来源地址」判定；**签名存在却错误 -> 403**，
+    绝不允许坏签名把请求挤到弱路径上。
+
+残余风险（有意接受，不许悄悄改回去）：fingerprint 在 announce / ping_v2 上是
+公开的，所以**同私有网段**的任何主机只要知道 fingerprint，就能冒充某台已配对
+设备发气泡 / 传文件 / 写剪贴板（消息级冒充）。特权能力（执行命令 / 看屏幕 /
+远程控制）不在这条放宽路径上：要么地址严格一致且能力已授权，要么带有效签名。
 """
 from __future__ import annotations
 
@@ -248,9 +258,15 @@ def _signed(secret: str, *, path: str, body: bytes = b"",
 
 
 class AddressDriftRefusedTests(_DriftCase):
-    """**没有共享密钥**的已配对 peer：地址漂移一律拒绝，且不改写路由缓存。"""
+    """**没有共享密钥**的已配对 peer，地址漂移时：基础通道自愈，特权通道拒绝。
 
-    def test_no_secret_no_heal_no_upload(self):
+    类名沿用旧契约（SECURITY.md 引用了它），但断言已翻转为 v2.8.0：
+    基础通道（bubble/file/剪贴板/群同步）的漂移**有意**被自愈 —— 这是官方
+    客户端（不签名）能连上的前提；rdShell / PTY 仍必须拒绝，见本类后两条。
+    """
+
+    def test_private_drift_heals_and_uploads_without_a_secret(self):
+        """基础通道 /file：私有来源漂移 -> 自愈写回 + 放行（v2.8.0 有意放开）。"""
         calls: list = []
 
         async def fake_ping(ip, ident, **kwargs):
@@ -267,15 +283,16 @@ class AddressDriftRefusedTests(_DriftCase):
                 return response.status, await response.text()
 
         status, detail = self._scenario(scenario)
-        self.assertEqual(status, 403, detail)
-        self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, detail)
-        self.assertIn(f"expected={self.STALE_IP}", detail)
-        self.assertIn("remote=127.0.0.1", detail)
-        self.assertEqual(calls, [], "不再回调 /ping_v2 自证")
-        self.assertEqual(self.sender_ip(), self.STALE_IP, "不得改写路由缓存")
-        self.assertFalse((self.downloads / PHOTO).exists())
+        self.assertEqual(status, 200, detail)
+        self.assertEqual((self.downloads / PHOTO).read_bytes(), b"data")
+        self.assertEqual(self.sender_ip(), "127.0.0.1",
+                         "私有网段来源漂移必须写回新地址")
+        self.assertEqual(calls, [],
+                         "自愈的信任来自「配对 + 私有来源」，不是对端自报的 /ping_v2")
 
-    def test_bubble_entry_is_refused_too(self):
+    def test_bubble_entry_heals_and_is_stored(self):
+        """基础通道 /bubble：漂移自愈后气泡入库（消息级可被同网段冒充，已记录）。"""
+
         async def scenario(client, base):
             bubble = {"id": str(uuid.uuid4()), "from": self.SENDER,
                       "to": "self", "type": BUBBLE_TEXT, "time": 1,
@@ -284,12 +301,13 @@ class AddressDriftRefusedTests(_DriftCase):
             return response.status, await response.text()
 
         status, detail = self._scenario(scenario)
-        self.assertEqual(status, 403, detail)
-        self.assertIn(server.ADDRESS_DRIFT_NEEDS_REPAIR, detail)
-        self.assertEqual(self.sender_ip(), self.STALE_IP)
-        self.assertEqual(self.store.bubbles(), [])
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(len(self.store.bubbles()), 1)
+        self.assertEqual(self.sender_ip(), "127.0.0.1")
 
-    def test_clipboard_entry_is_refused_too(self):
+    def test_clipboard_entry_heals_and_sets_the_clipboard(self):
+        """基础通道 /intent 剪贴板：漂移自愈后写入本机剪贴板。"""
+
         async def scenario(client, base):
             intent = {"action": model.ACTION_CLIPBOARD,
                       "deviceId": self.SENDER,
@@ -298,25 +316,25 @@ class AddressDriftRefusedTests(_DriftCase):
             return response.status, await response.text()
 
         status, detail = self._scenario(scenario)
-        self.assertEqual(status, 403, detail)
-        self.assertEqual(self.clipboard, [])
-        self.assertEqual(self.sender_ip(), self.STALE_IP)
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(self.clipboard, ["drifted"])
+        self.assertEqual(self.sender_ip(), "127.0.0.1")
 
-    def test_group_sync_entry_is_refused_too(self):
+    def test_group_sync_entry_heals_and_merges(self):
+        """基础通道群同步：漂移自愈后快照入库。"""
+        gid = "11111111-1111-4111-8111-111111111111"
+
         async def scenario(client, base):
             intent = model.group_sync_intent(
-                self.SENDER, "11111111-1111-4111-8111-111111111111", "研发群",
-                [self.SENDER, "self"], 1)
+                self.SENDER, gid, "研发群", [self.SENDER, "self"], 1)
             response = await client.post(f"{base}/intent", json=intent)
             return response.status, await response.text()
 
-        status, _text = self._scenario(scenario)
-        # 群同步对端只按 400 + 固定字符串处理（既有握手契约）。
-        self.assertEqual(status, 400)
-        self.assertEqual(self.store.group_rev(
-            "11111111-1111-4111-8111-111111111111"), -1,
-            "被拒的群同步不得写进 groups")
-        self.assertEqual(self.sender_ip(), self.STALE_IP)
+        status, text = self._scenario(scenario)
+        self.assertEqual(status, 200, text)
+        self.assertEqual(self.store.group_rev(gid), 1,
+                         "自愈放行的群同步必须真的写进 groups")
+        self.assertEqual(self.sender_ip(), "127.0.0.1")
 
     def test_rd_shell_entry_is_refused_too(self):
         async def scenario(client, base):
@@ -364,7 +382,12 @@ class AddressDriftRefusedTests(_DriftCase):
 
 
 class AddressDriftSignedTests(_DriftCase):
-    """**有共享密钥**：有效签名才放行，并且验签成功才写回地址。"""
+    """**有共享密钥**：有效签名仍是最强身份证明；坏签名绝不降级。
+
+    v2.8.0 变更：**没有签名不再等于拒绝**（官方客户端不签名）。缺签名时退回
+    「配对 + 私有来源地址」这条基础通道判定；但签名存在却验不过（坏密钥 /
+    过期 / 重放）仍然 403 —— 否则发个烂签名就能绕过签名层。
+    """
 
     def test_signed_file_upload_lands_and_heals(self):
         secret = self.exchange_secret()
@@ -382,7 +405,12 @@ class AddressDriftSignedTests(_DriftCase):
         self.assertEqual((self.downloads / PHOTO).read_bytes(), b"data")
         self.assertEqual(self.sender_ip(), "127.0.0.1", "验签成功才写回地址")
 
-    def test_unsigned_file_upload_is_refused_even_with_a_secret(self):
+    def test_unsigned_file_upload_with_a_secret_falls_back_to_pairing(self):
+        """有密钥但**不签名**：v2.8.0 不再拒绝，退回配对+私有来源并自愈。
+
+        这是官方互通的直接代价：官方 Flix 客户端根本不发签名头。安全边界改由
+        能力授权承担（/file 属于 message 能力，配对即授予）。
+        """
         self.exchange_secret()
 
         async def scenario(client, base):
@@ -394,10 +422,10 @@ class AddressDriftSignedTests(_DriftCase):
             return response.status, await response.text()
 
         status, detail = self._scenario(scenario)
-        self.assertEqual(status, 403)
-        self.assertIn(secure_channel.MISSING_SIGNATURE, detail)
-        self.assertEqual(self.sender_ip(), self.STALE_IP)
-        self.assertFalse((self.downloads / PHOTO).exists())
+        self.assertEqual(status, 200, detail)
+        self.assertEqual((self.downloads / PHOTO).read_bytes(), b"data")
+        self.assertEqual(self.sender_ip(), "127.0.0.1",
+                         "缺签名的漂移请求由私有来源自愈写回")
 
     def test_wrong_secret_is_refused_and_never_heals(self):
         self.exchange_secret()

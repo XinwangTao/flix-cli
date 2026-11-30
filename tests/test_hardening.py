@@ -5,7 +5,6 @@ absence was reproduced on a live daemon.
 """
 from __future__ import annotations
 
-import asyncio
 import importlib.metadata
 import json
 import tempfile
@@ -21,7 +20,7 @@ from flixcli.config import Store
 from flixcli.model import (ACTION_ASK_PAIR, ACTION_CLIPBOARD, ACTION_SHELL,
                            BUBBLE_TEXT)
 from flixcli.pairgate import PairGate
-from flixcli.server import make_app
+from flixcli.server import ADDRESS_DRIFT_NEEDS_REPAIR, make_app
 from flixcli.webapp import make_web_app
 
 ME = {"fingerprint": "self-fp", "alias": "me", "deviceModel": "Windows"}
@@ -34,14 +33,22 @@ def _store(root: Path) -> Store:
     return store
 
 
+def _recorded_ip(store: Store, fingerprint: str) -> str:
+    row = store.con.execute(
+        "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
+        (fingerprint,)).fetchone()
+    return row[0] if row else ""
+
+
 class PairingHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.store = _store(self.root)
-        # These tests pin the operator-gated flow; auto-connect has its own
-        # suite (tests/test_auto_connect.py).
-        self.store.set_auto_connect(False)
+        # 固定本机配对码，"0000" 一定是错码。
+        self.store.set_pref("device_pair_key", "4321")
+        # v2.8.0：默认开关全开（入站局域网零交互配对生效）。需要人工门禁的
+        # 用例在各自用例里显式关开关；直配用例见 test_auto_connect.py。
         self.gate = PairGate(timeout=1.0)
         self.client = TestClient(TestServer(make_app(
             self.store, ME, lambda *_: None, pair_gate=self.gate)))
@@ -53,33 +60,53 @@ class PairingHardeningTests(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     async def test_ask_without_correct_code_waits_for_operator(self):
-        task = asyncio.create_task(self.client.post("/intent", json={
+        """v2.8.0 契约：局域网私有网段零交互配对（官方不校验配对码），
+        安全边界改由 capability_grants 承担。
+
+        旧断言：错码 + 来源 127.0.0.1 → 挂起等操作员**拒绝**。
+        新断言：来源是私有网段（TestClient 从 127.0.0.1 发起）+ verifyDevice
+        命中本机 → 直接配对回 ``{0: success}``，pair_gate 根本不会被打开，
+        不存在「等操作员」这一步。残余风险：同网段任意主机可自称任意指纹
+        完成配对；因此同时钉住安全底线——配对只授予 message。
+
+        （用例名沿用旧契约；断言已按 v2.8.0 改写。）
+        """
+        r = await self.client.post("/intent", json={
             "action": ACTION_ASK_PAIR, "deviceId": "attacker",
-            "extra": {"verifyDevice": ME["fingerprint"], "verifyCode": "0000"}}))
-        for _ in range(20):
-            await asyncio.sleep(0.02)
-            if self.gate.pending():
-                break
-        self.assertEqual([p["fingerprint"] for p in self.gate.pending()],
-                         ["attacker"])
-        self.assertTrue(self.gate.approve("attacker", False))
-        r = await task
+            "extra": {"verifyDevice": ME["fingerprint"], "verifyCode": "0000"}})
         self.assertEqual(r.status, 200)
-        self.assertIn("301", await r.text())
-        self.assertFalse(self.store.is_paired("attacker"))
+        self.assertEqual(await r.text(), "{0: success}")
+        self.assertTrue(self.store.is_paired("attacker"))
+        self.assertEqual(self.gate.pending(), [],
+                         "局域网直配不得在 pair_gate 留下待批准项")
+        self.assertFalse(self.gate.approve("attacker", False),
+                         "没有挂起项可批准：证明流程完全绕过了人工门禁")
+        self.assertEqual(self.store.grants("attacker"), ["message"])
+        for capability in ("exec", "screen", "control"):
+            self.assertFalse(self.store.has_grant("attacker", capability),
+                             f"配对不得顺带授予 {capability}")
 
     async def test_ask_without_code_pairs_after_operator_approval(self):
-        task = asyncio.create_task(self.client.post("/intent", json={
+        """v2.8.0 契约：局域网私有网段零交互配对（官方不校验配对码），
+        安全边界改由 capability_grants 承担。
+
+        旧断言：错码 → 操作员在 pair_gate 批准后才配对。
+        新断言：私有网段直配，**不需要也不经过**操作员批准；pair_gate 没有
+        任何可批准项（approve 返回 False），配对已在请求返回时落库。
+        风险边界同 test_ask_without_correct_code_waits_for_operator：只给
+        message。
+
+        （用例名沿用旧契约；断言已按 v2.8.0 改写。）
+        """
+        r = await self.client.post("/intent", json={
             "action": ACTION_ASK_PAIR, "deviceId": "attacker",
-            "extra": {"verifyDevice": ME["fingerprint"], "verifyCode": "0000"}}))
-        for _ in range(20):
-            await asyncio.sleep(0.02)
-            if self.gate.pending():
-                break
-        self.assertTrue(self.gate.approve("attacker", True))
-        r = await task
+            "extra": {"verifyDevice": ME["fingerprint"], "verifyCode": "0000"}})
         self.assertIn("0: success", await r.text())
-        self.assertTrue(self.store.is_paired("attacker"))
+        self.assertTrue(self.store.is_paired("attacker"),
+                        "直配必须在响应返回时已完成，不依赖迟到的批准")
+        self.assertFalse(self.gate.approve("attacker", True),
+                         "pair_gate 不应存在可批准的挂起项")
+        self.assertEqual(self.store.grants("attacker"), ["message"])
 
     async def test_ask_with_own_code_pairs_and_records_source(self):
         r = await self.client.post("/intent", json={
@@ -136,11 +163,41 @@ class MessageHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.bubbles(), [])
 
     async def test_paired_but_wrong_source_is_rejected(self):
+        """v2.8.0 契约：局域网私有网段零交互配对（官方不校验配对码），
+        安全边界改由 capability_grants 承担。
+
+        地址漂移不再一刀切拒绝，而是按通道分级：
+          * **特权通道**（rdShell/PTY/webrtc，sensitive=True）漂移一律
+            403 ``address-drift-needs-repair``，且**绝不写回**记录地址——否则
+            「知道 fingerprint + 换个来源地址」就能拿到执行能力；
+          * **基础通道**（bubble/file/clipboard/group）在私有网段漂移时
+            **自愈并放行**。这是 v2.8.0 有意的取舍：官方客户端没有密钥，不自愈
+            就永远连不上。残余风险：同网段主机可冒充某已配对设备发消息/传文件
+            （消息级冒充），敏感能力仍由授权表挡住。
+        """
         self.store.add_pair(PEER, "1234")
         self.store.upsert_device(PEER, ip="10.9.9.9")
+        self.store.grant(PEER, "exec")
+
+        # 1) 特权通道：已配对 + 已授予 exec，但来源地址漂移 -> 403 且地址不改写。
+        shell = {"action": ACTION_SHELL, "deviceId": PEER,
+                 "extra": {"id": "x1", "command": "echo SHOULD-NOT-RUN"}}
+        r = await self.client.post("/intent", json=shell)
+        detail = await r.text()
+        self.assertEqual(r.status, 403, detail)
+        self.assertIn(ADDRESS_DRIFT_NEEDS_REPAIR, detail)
+        self.assertEqual(_recorded_ip(self.store, PEER), "10.9.9.9",
+                         "特权通道拒绝时不得把记录地址改到来源地址")
+        self.assertEqual(self.store.shell_audit(), [],
+                         "被拒的特权请求不得执行、不得留审计行")
+
+        # 2) 基础通道：同一漂移来源的 bubble 自愈并放行（有意放开，风险见
+        #    docstring）。
         r = await self.client.post("/bubble", json=self._bubble(PEER))
-        self.assertEqual(r.status, 403)
-        self.assertEqual(self.store.bubbles(), [])
+        self.assertEqual(r.status, 200)
+        self.assertEqual(len(self.store.bubbles()), 1)
+        self.assertEqual(_recorded_ip(self.store, PEER), "127.0.0.1",
+                         "基础通道在私有网段漂移时应写回新地址")
 
     async def test_paired_from_known_source_is_accepted(self):
         self.store.add_pair(PEER, "1234")

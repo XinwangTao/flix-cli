@@ -51,6 +51,16 @@ WEB_PORT_DEFAULT = 8892
 DESKTOP_API_PORT = 8898
 ANNOUNCE_BURST = 11                   # [RT capture_discovery.txt]
 
+# 设备通道探测/扫描的候选端口，顺序有意义（先打的先付延迟）：
+#   8891  我们自己的默认端口（DEVICE_PORT），日常命中率最高；
+#   18991 同机第二实例端口（8891 被官方客户端占用时的退路）；
+#   8892  官方 Android Flix 2.0.7 的真实监听端口（实测 `GET /` 404
+#        `Route not found`，`POST /ping_v2` 200 回它自己的 deviceModal）。
+# 官方端口放最后：只有前面都不通时才多付一次探测延迟。
+# 注意 WEB_PORT_DEFAULT 也是 8892（我们 web 发送页的约定端口），两者数值相同
+# 但语义不同；不要为了「不冲突」改掉 web 端口默认值。
+PROBE_PORTS = (DEVICE_PORT, 18991, 8892)
+
 # Address space that can carry a LAN announce.  VPN/tunnel adapters that serve
 # this space are not LAN links: Clash TUN hands out 198.18.0.1/30 (benchmark
 # range), Tailscale/CGNAT uses 100.64/10, and APIPA/link-local never has peers.

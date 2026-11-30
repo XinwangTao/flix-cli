@@ -8,20 +8,142 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 # The daemon runs inside the windowed exe (no console). Windows gives every
 # console child (clip.exe) a brand-new visible terminal unless suppressed;
 # 0 on non-Windows keeps Popen happy there.
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-from . import DEVICE_PORT, is_port_text, local_ip, model
+from . import DEVICE_PORT, PROBE_PORTS, is_port_text, local_ip, model
 from .adb import AdbClient
 from .media_session import SessionManager
 from .media_transport import MediaRuntime
-from .channel import PeerError, pair_device, ping_v2, post_bubble, post_intent
+from .channel import PeerError, ping_v2, post_bubble, post_intent
 from .desktop_api import serve_desktop_api
 from .discovery import Discovery
 from .server import serve_channel
+
+
+def probe_ports(device_port: int = DEVICE_PORT) -> tuple[int, ...]:
+    """LAN 扫描的候选端口：:data:`flixcli.PROBE_PORTS` 的顺序优先。
+
+    PROBE_PORTS 是 8891 → 18991 → 8892（官方 Android 的真实端口放最后），
+    末尾再补当前实例真正监听的 ``device_port``（隔离实例/高端口测试用）。
+    去重保证同一个端口不会被探测两次。
+    """
+    try:
+        own = int(device_port or 0)
+    except (TypeError, ValueError):
+        own = 0
+    return tuple(dict.fromkeys((*PROBE_PORTS, own) if own else PROBE_PORTS))
+
+
+class AutoPairBackoff:
+    """发起侧「发现即自动配对」的重发节奏：1s → 2s → 4s → … 上限 300s。
+
+    三件互相独立的事：
+      * 去重：同一指纹从 ``begin`` 到 ``succeed``/``fail`` 期间算「在途」，
+        不会并发出第二次 askPairDevice；
+      * 退避：每失败一次延迟翻倍，封顶 :data:`MAX_DELAY_S`（5 分钟），
+        不会每秒重打对端，也不会因为失败把事件循环刷爆；
+      * 复位：配对成功后清空记录；已配对设备由调用方直接跳过，不再发起。
+    ``clock`` 可注入（测试用假时钟推进时间，不用真的 sleep）。
+    """
+
+    BASE_DELAY_S = 1.0
+    MAX_DELAY_S = 300.0
+
+    def __init__(self, clock: Callable[[], float] | None = None):
+        self._clock = clock or time.monotonic
+        self._failures: dict[str, int] = {}
+        self._next_at: dict[str, float] = {}
+        self._busy: set[str] = set()
+
+    def should_attempt(self, fp: str) -> bool:
+        if not fp or fp in self._busy:
+            return False
+        return self._clock() >= self._next_at.get(fp, 0.0)
+
+    def begin(self, fp: str) -> None:
+        self._busy.add(fp)
+
+    def release(self, fp: str) -> None:
+        self._busy.discard(fp)
+
+    def succeed(self, fp: str) -> None:
+        self._busy.discard(fp)
+        self._failures.pop(fp, None)
+        self._next_at.pop(fp, None)
+
+    def fail(self, fp: str) -> float:
+        """记一次失败，返回到下次允许重试的秒数（指数退避，封顶 5 分钟）。"""
+        count = self._failures.get(fp, 0)
+        delay = min(self.BASE_DELAY_S * (2 ** min(count, 16)), self.MAX_DELAY_S)
+        self._failures[fp] = count + 1
+        self._busy.discard(fp)
+        self._next_at[fp] = self._clock() + delay
+        return delay
+
+    def attempts(self, fp: str) -> int:
+        return self._failures.get(fp, 0)
+
+
+async def auto_pair_once(store, ident: dict, dev: dict, *,
+                         device_port: int = DEVICE_PORT,
+                         pair=None, ping=None) -> str:
+    """发起侧「发现即自动配对」的单次尝试；返回状态码，不抛异常。
+
+    流程：askPairDevice（extra.auto=true，码给空 —— 官方不校验，我们接收侧
+    对私有网段也已放宽）→ 对端回 ``{0: success}`` → 用 /ping_v2 反证该地址
+    确实自称这个指纹（announce 未签名，只凭它说自己是谁不可信）→ 写库。
+
+    状态码：
+      skip         无需发起（没有指纹/地址，或已经配对）
+      disabled     autoPairLan 总开关关闭，或该设备的 autoConnect 被关
+      paired       配对成功并已写库
+      refused      对端拒绝（非 0 应答）
+      unreachable  请求没到对端/超时
+      unverifiable 对端回了成功，但 ping_v2 无法反证指纹
+      mismatch     反证时对方自称的是别的指纹
+    """
+    from .channel import pair_device as _pair_device
+    from .channel import ping_v2 as _ping_v2
+
+    fp = str(dev.get("fingerprint") or "")
+    ip = str(dev.get("ip") or "")
+    if not fp or not ip or store.is_paired(fp):
+        return "skip"
+    # 关闭开关：autoPairLan 是「局域网自动配对」总开关（接收侧用同一个）；
+    # autoConnect 保留按设备的覆盖能力，两个都打开才发起。
+    if not store.auto_pair_lan_enabled() or not store.auto_connect_enabled(fp):
+        return "disabled"
+    try:
+        port = int(dev.get("port") or DEVICE_PORT)
+    except (TypeError, ValueError):
+        port = DEVICE_PORT
+    pair = pair or _pair_device
+    ping = ping or _ping_v2
+    try:
+        code, message = await pair(ip, ident["fingerprint"], fp, "",
+                                   port=port, auto=True)
+    except Exception:  # noqa: BLE001 - 网络失败是常态，交给调用方退避
+        return "unreachable"
+    if code != 0:
+        print(f"[pair] auto-connect {fp[:8]} refused: {message}",
+              file=sys.stderr, flush=True)
+        return "refused"
+    # `{0: success}` 只说明对端接受了某个来源；announce 未签名，必须反证
+    # 这个地址上的服务确实自称是 fp，否则等于把配对写给冒充者。
+    try:
+        modal = await ping(ip, ident, port=port,
+                           device_port=device_port, timeout=3.0)
+    except Exception:  # noqa: BLE001
+        return "unverifiable"
+    if not modal or modal.get("fingerprint") != fp:
+        return "mismatch"
+    store.add_pair(fp, store.own_pair_key())
+    return "paired"
 
 
 async def set_clipboard_text(text: str) -> None:
@@ -251,72 +373,52 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         _maybe_auto_connect(dev)
 
     # -- auto-connect ------------------------------------------------------
-    # A discovered peer that is not paired yet gets one askPairDevice with
-    # extra.auto=true. Both ends of our own build answer it by proving the
-    # source identity (ping_v2) and writing the pair, so two machines on the
-    # same LAN connect with no click at all. Retries are spaced out: a peer
-    # that keeps refusing (auto-connect off there) must not be hammered.
-    AUTO_PAIR_RETRY_S = 180.0
-    auto_pair_seen: dict[str, float] = {}
-    auto_pair_busy: set[str] = set()
+    # 发现即配对（发起侧）：新出现且未配对的设备会自动收到一次 askPairDevice
+    # （extra.auto=true）。接收侧（server.py）对私有网段直接回 {0: success}，
+    # 所以同网段两台机器无需人工点击；USB/adb reverse 的来源是 127.0.0.1，
+    # 接收侧同样视为私有地址，因此 USB 场景也能自动配对。
+    # 重发节奏由 AutoPairBackoff 管：失败 1s/2s/4s… 封顶 5 分钟，成功即复位；
+    # 同一指纹在请求在途时不并发重发，已配对设备直接跳过。
+    auto_pair_backoff = AutoPairBackoff()
 
     async def _auto_pair(dev: dict) -> None:
         fp = dev.get("fingerprint") or ""
-        ip = dev.get("ip") or ""
-        if not fp or not ip or store.is_paired(fp):
-            return
-        port = int(dev.get("port") or DEVICE_PORT)
-        auto_pair_busy.add(fp)
         try:
-            code, message = await pair_device(ip, ident["fingerprint"], fp, "",
-                                              port=port, auto=True)
-        except Exception as error:  # noqa: BLE001 - network best effort
-            print(f"[pair] auto-connect {fp[:8]} unreachable: {error}",
+            outcome = await auto_pair_once(store, ident, dev,
+                                           device_port=device_port)
+        except Exception as error:  # noqa: BLE001 - 一次失败不能拖垮发现循环
+            outcome = "error"
+            print(f"[pair] auto-connect {fp[:8]} crashed: {error}",
                   file=sys.stderr, flush=True)
-            return
-        finally:
-            auto_pair_busy.discard(fp)
-        if code != 0:
-            print(f"[pair] auto-connect {fp[:8]} refused: {message}",
+        if outcome == "paired":
+            auto_pair_backoff.succeed(fp)
+            if api_publish:
+                api_publish({"type": "pairChanged",
+                             "payload": {"fingerprint": fp, "auto": True}})
+            print(f"[pair] auto-connected {dev.get('alias')} ({fp[:8]})",
                   file=sys.stderr, flush=True)
-            return
-        # `{0: success}` only says the peer accepted someone; announces are
-        # unsigned, so prove the fingerprint really answers at that address
-        # before the pair is written on our side too.
-        try:
-            modal = await ping_v2(ip, ident, port=port,
-                                  device_port=device_port, timeout=3.0)
-        except Exception as error:  # noqa: BLE001
-            print(f"[pair] auto-connect {fp[:8]} unverifiable: {error}",
-                  file=sys.stderr, flush=True)
-            return
-        if modal.get("fingerprint") != fp:
-            print(f"[pair] auto-connect {fp[:8]} identity mismatch at {ip}",
-                  file=sys.stderr, flush=True)
-            return
-        store.add_pair(fp, store.own_pair_key())
-        if api_publish:
-            api_publish({"type": "pairChanged",
-                         "payload": {"fingerprint": fp, "auto": True}})
-        print(f"[pair] auto-connected {dev.get('alias')} ({fp[:8]})",
-              file=sys.stderr, flush=True)
+        elif outcome in ("skip", "disabled"):
+            # 不需要/不允许发起：清掉在途标记与退避记录，用户随后手动打开
+            # 开关时下一次发现可以立即重试。
+            auto_pair_backoff.succeed(fp)
+        else:
+            delay = auto_pair_backoff.fail(fp)
+            print(f"[pair] auto-connect {fp[:8]} {outcome}; retry in "
+                  f"{delay:.0f}s", file=sys.stderr, flush=True)
 
     def _maybe_auto_connect(dev: dict) -> None:
         fp = dev.get("fingerprint") or ""
         if not fp or not dev.get("ip") or store.is_paired(fp):
             return
-        if not store.auto_connect_enabled(fp):
+        if not store.auto_pair_lan_enabled() or not store.auto_connect_enabled(fp):
             return
-        if fp in auto_pair_busy:
+        if not auto_pair_backoff.should_attempt(fp):
             return
-        now = time.monotonic()
-        if now - auto_pair_seen.get(fp, 0.0) < AUTO_PAIR_RETRY_S:
-            return
-        auto_pair_seen[fp] = now
+        auto_pair_backoff.begin(fp)
         try:
             asyncio.get_running_loop().create_task(_auto_pair(dev))
-        except RuntimeError:  # callback outside the loop (tests/CLI one-shot)
-            auto_pair_seen.pop(fp, None)
+        except RuntimeError:  # 回调不在事件循环里（测试/CLI 一次性路径）
+            auto_pair_backoff.release(fp)
 
     def resolve(to: str) -> tuple[str | None, int, str]:
         """fingerprint (exact/prefix) or ip[:port] -> (ip, port, fingerprint)."""
@@ -386,17 +488,20 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         """Active LAN sweep, then a unicast announce round.
 
         The sweep finds peers whose port answers (ours by ping_v2, official by
-        a bare TCP 8891 connect). The unicast announce then hands our modal to
+        a bare TCP connect). The unicast announce then hands our modal to
         every candidate IP, because official clients never answer a probe but
         do parse a valid announce arriving on UDP 8891 — that is what makes
         them show us without restarting.
+
+        扫描端口取 probe_ports(device_port)：8891 → 18991 → 8892（官方
+        Android Flix 2.0.7 只监听 8892），末尾再补本实例端口。
         """
         from .discovery import local_hosts, scan_lan
         hosts = local_hosts(disc.iface)
         found = await scan_lan(
             on_device, ident, device_port,
             hosts=hosts or None,
-            ports=tuple(dict.fromkeys((DEVICE_PORT, 18991, device_port))))
+            ports=probe_ports(device_port))
         try:
             await asyncio.to_thread(disc.announce_unicast, ident, hosts)
         except Exception as exc:  # announce is best effort, never fatal
