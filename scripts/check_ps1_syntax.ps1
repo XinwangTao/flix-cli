@@ -17,7 +17,7 @@ $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 
 $files = Get-ChildItem $repo -Filter *.ps1 -Recurse -File |
-    Where-Object { $_.FullName -notmatch '\\(\.venv|node_modules|build|dist|dist_new|\.git)\\' }
+    Where-Object { $_.FullName -notmatch '\\(\.venv|node_modules|build|dist|dist_new|\.git|\.claude|\.lancer|\.tmp)\\' }
 
 $syntax = 0
 $encoding = 0

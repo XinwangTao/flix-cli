@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "node_modules", ".venv", "build", "dist", "dist_new",
-             ".pytest_cache", ".mypy_cache", "android"}
+             ".pytest_cache", ".mypy_cache", "android", ".claude", ".lancer", ".tmp" }
 BAD_C0 = {chr(code) for code in range(0x20)} - {"\t", "\n", "\r"}
 BAD_ZERO_WIDTH = {"\u200b", "\u200c", "\u200d", "\ufeff"}
 

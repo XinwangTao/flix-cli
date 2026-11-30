@@ -15,7 +15,7 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "build", "dist", "dist_new",
              ".pytest_cache", ".mypy_cache", "android",
              # reverse/ 是逆向研究用的样本目录，里面故意留了非法语法
              # （scan_any.py 第 4 行是 `import requests?`），不该被当代码检查
-             "reverse"}
+             "reverse", ".claude", ".lancer", ".tmp" }
 CHECK = ("os", "sys", "json", "re", "time", "subprocess", "tempfile",
          "urllib", "pathlib", "shutil", "asyncio", "hmac", "hashlib")
 
