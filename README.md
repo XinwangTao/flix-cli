@@ -356,8 +356,12 @@ flix shell --pty --shell powershell 4c4ca286
   `pair_devices` 里已配对的发送方，且数据报来源 IP 必须与该设备记录一致；未配对或来源不符一律 403。
 - **配对需要验证码**：`askPairDevice` 的 `verifyCode` 必须等于本机 4 位配对码（常量时间比较），
   无码请求在联网前就被拒绝（`pair-code-required`）。旧版官方客户端不看这个字段，但 flixcli 两端都校验。
-- **Web PIN 限流**：4 位 PIN 在所有入口（`GET /<pin>`、`/validate-code`、上传、WebSocket）共享
-  同一来源计数；10 次/5 分钟后限流，成功登录清零。
+- **Web 连接码（PIN）**：6 位（`PIN_LENGTH`，10^6 种）；新流程只在 `POST /validate-code`
+  提交连接码，成功后只发 `HttpOnly` + `SameSite=Lax` 会话 cookie（12 小时），连接码不进
+  URL/页面（迁移窗口内的旧 4 位链接只作一次性入口：`GET /<4 位码>` → `302 /?legacy=1`）。
+  所有入口（`GET /<pin>` 兼容路径、`/validate-code`、上传、WebSocket）共享同一份服务端
+  失败计数：单来源连续 5 次失败锁 5 分钟，另加全局 20 次/分钟预算。`/upload` 整包上限
+  512 MiB（`MAX_UPLOAD_BYTES`），超限 413。细节见 `docs/web-pin-threat-model.md`。
 - **单实例**：同一 `APPDATA` 只允许一个 flixd；第二个实例以退出码 5 退出，不再抢端口/锁冲突。
 - **Desktop API** 只监听 127.0.0.1，并校验 `Host`/`Origin` 与 JSON Content-Type，阻断浏览器 CSRF 与 DNS rebinding。
 - **线日志默认关闭**：只有设置 `FLIX_WIRE_LOG` 才落盘，正文只记哈希，`pin=` 参数打码，单文件 5 MB 轮转。

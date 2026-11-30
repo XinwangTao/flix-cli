@@ -12,6 +12,10 @@ Usage:
     python scripts/audit_rounds.py fuzz      # R74-R83
     python scripts/audit_rounds.py ab        # R84-R93
     python scripts/audit_rounds.py tools     # R94-R100
+    python scripts/audit_rounds.py core --only R09,R49   # 只跑指定轮次
+
+``--only`` 只做筛选，不改任何断言：单轮复跑/反向验证（把实现故意改坏，
+断言必须转红）时不必赔上整组的环境依赖（e2e 固定端口、外部基线 worktree）。
 """
 from __future__ import annotations
 
@@ -39,6 +43,13 @@ OUT = Path(r"D:\UserData\Temp\flix-audit")
 OUT.mkdir(parents=True, exist_ok=True)
 
 RESULTS: list[dict] = []
+
+# ``--only R09,R49``: 只跑指定轮次；空集合 = 跑整组。只影响筛选，不影响断言。
+ONLY: set[str] = set()
+
+
+def want(num: int) -> bool:
+    return not ONLY or f"R{num:02d}" in ONLY
 
 
 def record(num: int, name: str, ok: bool, detail: str = "") -> None:
@@ -218,9 +229,100 @@ def r08() -> tuple[bool, str]:
 
 
 def r09() -> tuple[bool, str]:
-    src = (ROOT / "src/flixcli/webapp.py").read_text(encoding="utf-8")
-    ok = "/ws?pin=" in src and "encodeURIComponent(PIN)" in src
-    return ok, "ws url"
+    """``/web`` 连接码面：6 位 + 验码换 HttpOnly cookie，码不进 URL/页面。
+
+    旧断言盯的是 v2.7.1 的实现（页面里 ``/ws?pin=`` + ``encodeURIComponent(PIN)``）；
+    4→6 位、码撤出 URL 之后它只会恒红，等于失效。这里改成盯**当前性质**，并起一个
+    内存 aiohttp 服务做活体检查（``make_web_app`` 是 daemon 用的同一个工厂，
+    只绑 127.0.0.1 临时端口，不碰生产 8892/8891）：
+
+    1. 连接码 6 位纯数字（``PIN_LENGTH``）；
+    2. 登录页里没有连接码、没有 ``pin=``，且 ``POST /validate-code`` 存在；
+    3. ``/ws`` 未带 cookie/pin → 401；带会话 cookie → 101（cookie 真在鉴权）；
+    4. 错码 401；正确码 200 + ``HttpOnly`` + ``SameSite=Lax`` 会话 cookie；
+    5. 发送页里没有连接码、没有 ``pin=``，WebSocket 地址是 ``/ws`` 而非 ``/ws?pin=``。
+
+    反向验证（必须真的会红）：把实现里 ``httponly=True`` 去掉，或把页面 WS 地址
+    拼回 ``?pin=``，本函数必须返回 FAIL。
+    """
+    try:
+        return asyncio.run(_r09_live())
+    except Exception as exc:  # noqa: BLE001 - 起不来就是 FAIL，不吞
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+async def _r09_live() -> tuple[bool, str]:
+    from aiohttp import WSServerHandshakeError
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from flixcli import webapp
+    from flixcli.config import Store
+
+    root = Path(tempfile.mkdtemp(prefix="r09-", dir=OUT))
+    store = Store(root / "db.sqlite")
+    store.set_pref("saveDir", str(root / "downloads"))
+    me = {"fingerprint": "audit-r09", "alias": "audit", "deviceModel": "Windows"}
+    app, _push = webapp.make_web_app(
+        store, me, lambda *_: None, lambda: str(root / "downloads"), 8891)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    checks: dict[str, bool] = {}
+    bad_ws: list[int] = []
+    r_bad = r_ok = None
+    try:
+        pin = store.own_web_pin()
+        # 1) 码强度：6 位纯数字（策略锚点：写死 6，降位必须让本审计转红）。
+        checks["pin_six_digits"] = (
+            webapp.PIN_LENGTH == 6 and len(pin) == 6 and pin.isdigit())
+
+        # 2) 未鉴权页面即登录页：不含码本身，也不含 pin= 拼接，且验码入口存在。
+        login_html = await (await client.get("/")).text()
+        checks["login_page_no_pin"] = (
+            pin not in login_html and "pin=" not in login_html
+            and "/validate-code" in login_html)
+
+        # 3) /ws 未鉴权必须 401（握手前拒），不能把 URL 里的 pin 当默认凭据。
+        #    探针码必须确定不等于真实连接码（否则这一路会真连上，断言误红）。
+        wrong = "000000" if pin != "000000" else "000001"
+        for path in ("/ws", f"/ws?pin={wrong}"):
+            try:
+                ws = await client.ws_connect(path)
+                await ws.close()
+                bad_ws.append(0)
+            except WSServerHandshakeError as exc:
+                bad_ws.append(exc.status)
+        checks["ws_requires_auth"] = bad_ws == [401, 401]
+
+        # 4) 错码 401；正确码 200 + HttpOnly/SameSite=Lax 会话 cookie。
+        r_bad = await client.post("/validate-code", json={"code": wrong})
+        r_ok = await client.post("/validate-code", json={"code": pin})
+        cookie = "; ".join(r_ok.headers.getall("Set-Cookie", []))
+        checks["validate_code_cookie"] = (
+            r_bad.status == 401 and r_ok.status == 200
+            and webapp.SESSION_COOKIE in cookie
+            and "HttpOnly" in cookie and "SameSite=Lax" in cookie)
+
+        # 5) 带 cookie 的发送页：没有码/没有 pin=，WS 地址是 /ws。
+        page_html = await (await client.get("/")).text()
+        checks["page_no_pin"] = (pin not in page_html
+                                 and "pin=" not in page_html)
+        checks["ws_url_has_no_pin"] = (
+            "/ws'" in page_html and "encodeURIComponent(PIN)" not in page_html)
+
+        # 6) 会话 cookie 真的能过 /ws 握手（101），否则上面「只发 cookie」没意义。
+        ws = await client.ws_connect("/ws")
+        checks["ws_cookie_accepted"] = not ws.closed
+        await ws.close()
+    finally:
+        await client.close()
+        store.close()
+
+    failed = [name for name, ok in checks.items() if not ok]
+    detail = (f"pin_len={len(pin)} ws_statuses={bad_ws} "
+              f"bad={getattr(r_bad, 'status', '?')} ok={getattr(r_ok, 'status', '?')}")
+    if failed:
+        return False, f"failed={failed} {detail}"
+    return True, f"6-digit + session cookie + no pin in URL ({detail})"
 
 
 def r10() -> tuple[bool, str]:
@@ -440,6 +542,8 @@ def r50() -> tuple[bool, str]:
 
 def run_core() -> None:
     for i, fn in enumerate(CORE_FIX_ROUNDS, start=1):
+        if not want(i):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001 - a crashed round is a FAIL
@@ -447,6 +551,8 @@ def run_core() -> None:
         record(i, fn.__name__, ok, detail)
 
     for idx, (name, path) in enumerate(CORE_TEST_FILES, start=21):
+        if not want(idx):
+            continue
         try:
             ok, detail = make_test_round(path)()
         except Exception as exc:  # noqa: BLE001
@@ -457,6 +563,8 @@ def run_core() -> None:
             ("live wrong-source rdShell", r47), ("live pairing code", r48),
             ("live PIN probing", r49), ("live upload traversal", r50)]
     for idx, (name, fn) in enumerate(live, start=45):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -592,6 +700,8 @@ def run_cli() -> None:
         ("mcp help", cli_help("mcp")),
     ]
     for idx, (name, fn) in enumerate(cli_rounds, start=51):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -614,6 +724,8 @@ def run_cli() -> None:
                                             "text": "x"}))),
     ]
     for idx, (name, fn) in enumerate(mcp_rounds, start=66):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -814,6 +926,8 @@ FUZZ_ROUNDS = [
 
 def run_fuzz() -> None:
     for idx, (name, fn) in enumerate(FUZZ_ROUNDS, start=74):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -1073,6 +1187,8 @@ AB_ROUNDS = [
 
 def run_ab() -> None:
     for idx, (name, fn) in enumerate(AB_ROUNDS, start=84):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -1174,6 +1290,8 @@ TOOLS_ROUNDS = [
 
 def run_tools() -> None:
     for idx, (name, fn) in enumerate(TOOLS_ROUNDS, start=94):
+        if not want(idx):
+            continue
         try:
             ok, detail = fn()
         except Exception as exc:  # noqa: BLE001
@@ -1184,7 +1302,16 @@ def run_tools() -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("group", choices=["core", "cli", "fuzz", "ab", "tools"])
+    ap.add_argument("--only", default="",
+                    help="只跑指定轮次，逗号分隔（如 R09 或 R09,R49）；默认跑整组")
     args = ap.parse_args()
+    for token in (t.strip() for t in args.only.split(",")):
+        if not token:
+            continue
+        try:
+            ONLY.add(f"R{int(token.lstrip('Rr')):02d}")
+        except ValueError:
+            ap.error(f"--only 只接受轮次号（如 R09）：{token!r}")
     if args.group == "core":
         run_core()
     elif args.group == "cli":
@@ -1197,6 +1324,9 @@ def main() -> int:
         run_tools()
     else:
         print(f"group {args.group} not implemented yet")
+        return 2
+    if not RESULTS:
+        print(f"--only 没匹配到 {args.group} 组的任何轮次：{args.only!r}")
         return 2
     failed = [r for r in RESULTS if not r["ok"]]
     out = OUT / f"rounds_{args.group}.json"

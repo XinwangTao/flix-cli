@@ -39,8 +39,9 @@
 
 - 计数挂在 `web.Application` 上、按 `request.remote` 分桶：**换 TCP 连接、换 aiohttp
   session 都绕不过去**（`tests/test_web_pin.py::test_five_failures_lock_source_even_on_new_connection`）。
-- 锁定期间**正确的连接码也返回 429**：否则「正确码能过」就是给爆破者的试金石。
-  代价是同一 IP 后面的真人要等 5 分钟；局域网单机场景可接受。
+- 锁定期间**正确的连接码也返回 429**（`/validate-code`、`/ws`）：否则「正确码能过」
+  就是给爆破者的试金石。代价是同一 IP 后面的真人要等 5 分钟；局域网单机场景可接受。
+  兼容路径 `GET /<pin>` 一律 `302` 回登录页（成功/失败/被限流不做区分），不给探测信号。
 - 已登录的会话不受锁定影响（已鉴权直接放行），避免别人爆破把真用户锁在门外。
 - 验码成功只清**本来源**的连败计数，不清全局预算（不把攻击者花掉的额度还回去）。
 
@@ -107,5 +108,8 @@ GET /1234（旧 4 位链接）-> 302 /?legacy=1（跳转目标里没有连接码
 10^6 种 / 20 次每分钟 = 50000 分钟 ≈ 34.7 天不间断
 ```
 
-回归：`pytest tests/test_web_pin.py -q`（23 passed）。改参数请只动
+回归：`pytest tests/test_web_pin.py -q`（本机实测 25 passed）。改参数请只动
 `src/flixcli/webapp.py` 顶部常量，不要把数字散落回各 handler。
+审计脚本 `scripts/audit_rounds.py` 的 R09 用同一个 `make_web_app` 工厂做活体断言：
+6 位码、`/validate-code` 换 `HttpOnly` cookie、`/ws` 未鉴权 401 / 带 cookie 101、
+页面与 WS 地址均不含连接码（原断言盯 `"/ws?pin="` 的实现已随 4→6 位失效，已改）。

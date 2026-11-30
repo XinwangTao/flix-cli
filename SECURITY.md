@@ -54,8 +54,17 @@
   该 peer 有共享密钥时，任何候选命中后仍必须用 `POST /rd/v1/challenge`（空 body +
   签名头）证明它真的持有密钥；挑战被拒（403）按不可达处理，老版本没有这条路由
   （404）只按旧配对降级。
-- Web 界面 4 位 PIN 在 `GET /<pin>`、`/validate-code`、上传与 WebSocket 入口共享限流计数
-  （10 次/5 分钟，按来源 IP），暴力枚举会先撞上 429/跳转，而不是无限次尝试。
+- **Web 连接码面（`/web`，`--web-port` 显式开启，惯例端口 8892）**：连接码 **6 位**
+  （`PIN_LENGTH`，10^6 种）。
+  新流程只在 `POST /validate-code` 提交连接码，成功后只下发 `HttpOnly` + `SameSite=Lax`
+  会话 cookie（12 小时，`SESSION_TTL_S`），连接码不进 URL、页面或后续请求；迁移窗口内的
+  旧 4 位链接只作一次性入口（`GET /<4 位码>` → `302 /?legacy=1`）。
+  页面、`/ws`、`/upload`、`/devices`、`/group*` 共用同一份服务端失败计数：单来源连续
+  **5 次**失败锁 **5 分钟**（`IP_FAIL_LIMIT` / `IP_LOCKOUT_S`），另加**全局 20 次/分钟**
+  预算（`GLOBAL_FAIL_LIMIT` / `GLOBAL_WINDOW_S`）防换 IP 分布式爆破；锁定期间正确码在
+  `/validate-code`、`/ws` 也返回 429（兼容路径 `GET /<pin>` 一律 302 回登录页）。
+  `/upload` 整包上限 **512 MiB**（`MAX_UPLOAD_BYTES`），超限 413。
+  细节与红队复现见 `docs/web-pin-threat-model.md`。
 - 同一个 `APPDATA` 只允许运行一个 flixd（`DAEMON.LOCK`）；第二个实例直接退出，避免端口与
   SQLite/偏好文件竞争。
 - Desktop API（`127.0.0.1:8898`）校验 `Host`/`Origin` 与 JSON Content-Type，阻止网页通过

@@ -301,6 +301,20 @@ class MainActivity : Activity() {
                     android.util.Log.i("RelayDeskProbe", "settings: secrets=" +
                         store.pairSecretCount() + " legacy=" + store.legacyPairCount())
                 }
+                // 扫码配对全链路（不用相机、不用点屏）：把二维码 URI 直接喂进真实
+                // 解析函数，省掉 QrScanActivity 与确认对话框。用法：
+                //   am start -n com.relaydesk.app.debug/.MainActivity
+                //     -e rdProbe pairscan -e uri 'relaydesk://pair?fp=..&ip=..&port=..&code=..&rd_secret=..'
+                // URI 里的密钥只进内存/配对报文/db；日志只打形状（Secure.redact）。
+                "pairscan" -> {
+                    val uri = intent.getStringExtra("uri").orEmpty()
+                    intent.removeExtra("uri")
+                    if (uri.isEmpty()) {
+                        android.util.Log.i("RelayDeskProbe", "pairscan: 缺少 uri")
+                    } else {
+                        handleScannedCode(uri, autoConfirm = true)
+                    }
+                }
                 // 手机 -> 电脑的真实文件传输：不需要文件选择器，也不需要点屏幕。
                 // 用法：am start ... -e rdProbe sendfile -e peer <指纹>
                 "sendfile" -> {
@@ -1884,7 +1898,13 @@ class MainActivity : Activity() {
         startActivityForResult(Intent(this, QrScanActivity::class.java), QR_SCAN_REQUEST)
     }
 
-    private fun handleScannedCode(raw: String) {
+    /**
+     * 二维码解析 → 配对。
+     *
+     * `autoConfirm` 只给自动化入口用（HyperOS 禁输入注入，见 handleDeepLink 的
+     * `rdProbe pairscan`）；普通扫码永远走「发现设备」确认对话框。
+     */
+    private fun handleScannedCode(raw: String, autoConfirm: Boolean = false) {
         val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return
         if (uri.scheme != "relaydesk" || uri.host != "pair") {
             toast("这不是 RelayDesk 配对码")
@@ -1898,6 +1918,16 @@ class MainActivity : Activity() {
         // configures model sharing instead of typing a base URL and token.
         val modelBase = uri.getQueryParameter("model_base").orEmpty()
         val modelToken = uri.getQueryParameter("model_token").orEmpty()
+        // 带外共享密钥：桌面 `flix qrcode --link` 把 256-bit 密钥直接印在二维码里
+        // （`rd_secret=<64 hex>`，屏幕是唯一的带外信道）。形状不对就**忽略并继续
+        // legacy 配对** —— 一个坏参数不能让整次配对失败。密钥只进内存 / 配对报文 /
+        // db，绝不进日志、toast、异常文案（日志只打 [Secure.redact] 的形状）。
+        val qrSecret = uri.getQueryParameter("rd_secret")
+            ?.trim()
+            ?.lowercase(java.util.Locale.US)
+            ?.takeIf { Secure.isSecret(it) }
+        android.util.Log.i("RD", "qr scan fp=${fp.take(8)} ip=$ip port=$port " +
+            "rd_secret=${Secure.redact(uri.getQueryParameter("rd_secret"))}")
         if (fp.isEmpty() || ip.isEmpty()) {
             toast("配对码不完整")
             return
@@ -1921,6 +1951,11 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 val name = modal?.optString("alias")?.takeIf { it.isNotEmpty() } ?: realFp.take(8)
+                if (autoConfirm) {
+                    pairScanned(realFp, ip, port, name, modal, code,
+                                modelBase, modelToken, qrSecret)
+                    return@post
+                }
                 AlertDialog.Builder(this, dlgTheme())
                     .setTitle("发现设备")
                     .setMessage("「$name」（$ip:$port）\n配对码：${code.ifEmpty { "—" }}\n" +
@@ -1928,7 +1963,7 @@ class MainActivity : Activity() {
                         "请与对方屏幕核对后确认。")
                     .setPositiveButton("配对") { _, _ ->
                         pairScanned(realFp, ip, port, name, modal, code,
-                                    modelBase, modelToken)
+                                    modelBase, modelToken, qrSecret)
                     }
                     .setNegativeButton("取消", null)
                     .show()
@@ -1938,7 +1973,8 @@ class MainActivity : Activity() {
 
     private fun pairScanned(fp: String, ip: String, port: Int, name: String,
                             modal: JSONObject?, peerCode: String = "",
-                            modelBase: String = "", modelToken: String = "") {
+                            modelBase: String = "", modelToken: String = "",
+                            qrSecret: String? = null) {
         val myKey = store.ownPairKey(prefs)
         // The peer verifies the 4-digit code *it* printed in its own QR, so the
         // scanned code must be sent back; sending our own key was rejected
@@ -1950,13 +1986,28 @@ class MainActivity : Activity() {
         refreshDevices()
         Thread {
             try {
+                // 二维码密钥随配对报文送给对端：`extra.secret`，键名与桌面
+                // `secure_channel.PAIR_EXTRA_SECRET`（"secret"）逐字一致。新桌面
+                // 只落库、**不在响应里回显**（「谁生成谁保存」）；旧桌面忽略未知键，
+                // 配对照旧成功（只是没有密钥）。
+                android.util.Log.i("RD", "pair ask fp=${fp.take(8)} " +
+                    "extra.secret=${Secure.redact(qrSecret)}")
                 val reply = ChannelClient.postIntent(ip, port,
-                    Wire.pairIntent(fingerprint, fp, verifyCode, requestSecret = true),
+                    Wire.pairIntent(fingerprint, fp, verifyCode, requestSecret = true,
+                                    secret = qrSecret),
                     peerFp = fp)
                 mainHandler.post {
                     if (reply.code == 0) {
                         store.addPair(fp, myKey)
-                        val hasSecret = rememberPairSecret(fp, reply.raw)
+                        // 新桌面不回显密钥：二维码里那份就是双方持有的同一份，
+                        // 由扫描方自己落库就升级成强来源。旧桌面（v2.7.1）仍会把
+                        // 自生成的密钥回显在响应体里 —— 那条兼容路径照旧走。
+                        val hasSecret = if (qrSecret != null) {
+                            store.setPairSecret(fp, qrSecret)
+                            android.util.Log.i("RD", "pair secret stored " +
+                                "fp=${fp.take(8)} origin=qr")
+                            store.hasPairSecret(fp)
+                        } else rememberPairSecret(fp, reply.raw)
                         if (modelBase.isNotEmpty()) {
                             prefs.edit()
                                 .putString("model_base", modelBase)
@@ -1965,9 +2016,11 @@ class MainActivity : Activity() {
                                 .apply()
                             toast("已配对并写入模型网关：$modelBase")
                         } else if (hasSecret) {
-                            toast("已配对 · 已建立共享密钥")
+                            toast(if (qrSecret != null) "已配对 · 已建立共享密钥（二维码）"
+                                  else "已配对 · 已建立共享密钥")
                         } else toast("已配对（旧设备，未建立密钥）")
                         refreshDevices()
+                        refreshSettings()
                         resyncGroupsTo(fp)
                         store.devices().firstOrNull { it.optString("fingerprint") == fp }
                             ?.let { openChat(it) }
@@ -2555,12 +2608,14 @@ class MainActivity : Activity() {
     /**
      * 配对回执里可能带共享密钥（协议 v1：`{0: success, secret: <64hex>}`）。
      * 存下来 = 这台设备以后必须签名；拿不到 = 旧设备，继续走兼容路径。
-     * 密钥绝不进 toast / logcat 明文，只记「已建立/未建立」。
+     * 这是**旧桌面回显**兼容路径（来源走过明文 HTTP，按弱来源看待）；新桌面
+     * 「谁生成谁保存」不回显，密钥来自二维码时由 [pairScanned] 直接落库。
+     * 密钥绝不进 toast / logcat 明文，只记「已建立/未建立」/ fp 前缀。
      */
     private fun rememberPairSecret(peerFp: String, replyText: String): Boolean {
         val secret = Secure.extractSecret(replyText) ?: return false
         store.setPairSecret(peerFp, secret)
-        android.util.Log.i("RD", "pair secret stored fp=$peerFp")
+        android.util.Log.i("RD", "pair secret stored fp=${peerFp.take(8)} origin=http-echo")
         return true
     }
 

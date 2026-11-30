@@ -95,6 +95,19 @@ object Secure {
     fun isSecret(candidate: String?): Boolean =
         candidate != null && SECRET_RE.matches(candidate)
 
+    /**
+     * 日志/提示里描述密钥的**唯一**合法写法：只说形状，一个密钥字符都不带。
+     *
+     * 二维码 `rd_secret`、配对报文 `extra.secret`、`pair_secrets` 里的值只允许出现在
+     * 内存与 prefs/db 的密文字段；`Log.*`、toast、异常文案一律打这个函数的结果
+     * （或只打 fp 前缀）。连 4 位前缀也不打：64 hex 里每一位都是有效熵。
+     */
+    fun redact(secret: String?): String = when {
+        secret == null -> "secret:none"
+        isSecret(secret) -> "secret:64hex"
+        else -> "secret:invalid"
+    }
+
     /** 客户端签名头。签名密钥缺失/非法时返回空 map（调用方按无签名处理）。 */
     fun signHeaders(method: String, path: String, bodySha256Hex: String,
                     fingerprint: String, secretHex: String,

@@ -822,6 +822,264 @@ def _mask_token(token: str) -> str:
     return f"{text[:6]}…{text[-4:]}"
 
 
+# ---------- 设备授权（配对 ≠ 授权） ----------
+# 第一性原理：配对 = 「我认识这台设备」（身份层），授权 = 「我允许它做什么」
+# （能力层）。旧实现把两步合成一步，于是「拿到共享密钥」直接等于「可以远程执行
+# 命令」。服务端现在按能力表拒绝（403 capability-not-granted），GUI 这一侧要做
+# 的只有一件：让用户看得见「现在到底给了什么」，并给一个写同一张表的按钮。
+PRIVILEGED_CAPABILITY_HINTS = {
+    "exec": "远程命令（rdShell 一次性 exec / PTY）",
+    "screen": "查看屏幕（屏幕共享）",
+    "control": "远程控制（鼠标 / 键盘）",
+}
+
+
+def _fingerprint_prefix(fingerprint: str, size: int = 8) -> str:
+    """指纹前缀：完整指纹是设备身份，没必要整串摊在（可能被共享的）画面上。"""
+    text = str(fingerprint or "")
+    return text[:size] if text else "（未知）"
+
+
+def _secret_origin_text(origin: str) -> str:
+    """密钥来源分级（强 / 弱 / 无）。**永远不返回密钥本身**。
+
+    用 config 的常量做键：来源分级只有一处定义，GUI 不会自己编一套。
+    """
+    from .config import SECRET_ORIGIN_HTTP, SECRET_ORIGIN_QR
+    return {
+        SECRET_ORIGIN_QR: "强（二维码带外）",
+        SECRET_ORIGIN_HTTP: "弱（HTTP 明文交换）",
+    }.get(str(origin or ""), "无（legacy 配对）")
+
+
+def _capability_summary(grants) -> str:
+    """`message,exec` 这种给人看的能力列表；空列表也要说清楚是「无」。"""
+    caps = [str(cap) for cap in (grants or []) if cap]
+    return ",".join(caps) if caps else "无"
+
+
+class DeviceTrustDialog(QDialog):
+    """给一台已配对设备授予 exec / screen / control，或撤销。
+
+    所有写入都走 `Store.grant/revoke_grant`（和 `flix trust` 同一条路），没有
+    第二条授权通道；撤销立即生效 —— 服务端每个敏感请求都现查能力表，不需要重启
+    守护进程。对话框只显示密钥的**来源分级**：这个窗口会出现在共享屏幕上，密钥
+    明文一旦画出来就等于交给了看画面的人。
+
+    ``store_factory`` 必须每次返回一个新的 ``Store``（默认就是）；测试用临时库。
+    """
+
+    changed = Signal()
+
+    def __init__(self, store_factory=None, fingerprint: str = "", parent=None):
+        super().__init__(parent)
+        from .config import PRIVILEGED_CAPABILITIES
+
+        self._store_factory = store_factory or self._default_store
+        self.fingerprint = str(fingerprint or "")
+        self.setWindowTitle("设备授权")
+        self.setObjectName("trustDialog")
+        self.setMinimumWidth(560)
+        self.setMinimumHeight(520)
+
+        box = QVBoxLayout(self)
+        box.setContentsMargins(22, 18, 22, 16)
+        box.setSpacing(10)
+
+        title = QLabel("设备授权")
+        title.setObjectName("pageTitle")
+        box.addWidget(title)
+        note = QLabel(
+            "配对只代表「我认识这台设备」。远程命令、看屏幕、远程控制必须在这里"
+            "显式授予；未授予时默认只允许收发消息与文件。")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        box.addWidget(note)
+
+        self.device_list = QListWidget()
+        self.device_list.setObjectName("contentList")
+        self.device_list.setMinimumHeight(132)
+        self.device_list.currentItemChanged.connect(self._on_device_changed)
+        box.addWidget(self.device_list, 1)
+
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        card_box = QVBoxLayout(card)
+        card_box.setContentsMargins(16, 12, 16, 12)
+        card_box.setSpacing(6)
+        self.device_title = QLabel("选择一台已配对设备")
+        self.device_title.setObjectName("entityName")
+        card_box.addWidget(self.device_title)
+        self.device_detail = QLabel("")
+        self.device_detail.setObjectName("muted")
+        self.device_detail.setWordWrap(True)
+        card_box.addWidget(self.device_detail)
+        self.capabilities_label = QLabel("")
+        self.capabilities_label.setObjectName("settingsText")
+        self.capabilities_label.setWordWrap(True)
+        card_box.addWidget(self.capabilities_label)
+        baseline = QLabel(
+            "message（收发消息与文件）随配对自动授予、不能撤销；"
+            "下面三项与它无关，勾选后立即写入本机授权表。")
+        baseline.setObjectName("muted")
+        baseline.setWordWrap(True)
+        card_box.addWidget(baseline)
+        self.capability_checks: dict[str, QCheckBox] = {}
+        for capability in PRIVILEGED_CAPABILITIES:
+            check = QCheckBox(PRIVILEGED_CAPABILITY_HINTS.get(capability, capability))
+            check.setObjectName("trustCapability")
+            check.setProperty("capability", capability)
+            check.toggled.connect(
+                lambda on, cap=capability: self.set_capability(cap, bool(on)))
+            self.capability_checks[capability] = check
+            card_box.addWidget(check)
+        box.addWidget(card)
+
+        row = QHBoxLayout()
+        self.revoke_all_button = QPushButton("撤销全部特权")
+        self.revoke_all_button.setObjectName("secondaryButton")
+        self.revoke_all_button.setCursor(Qt.PointingHandCursor)
+        self.revoke_all_button.clicked.connect(self.revoke_all)
+        self.close_button = QPushButton("完成")
+        self.close_button.setObjectName("primaryBtn")
+        self.close_button.setCursor(Qt.PointingHandCursor)
+        self.close_button.clicked.connect(self.accept)
+        row.addWidget(self.revoke_all_button)
+        row.addStretch()
+        row.addWidget(self.close_button)
+        box.addLayout(row)
+
+        self.reload()
+
+    @staticmethod
+    def _default_store():
+        from .config import Store
+        return Store()
+
+    # -- 读 ----------------------------------------------------------------
+
+    def _rows(self) -> list[dict]:
+        with self._store_factory() as store:
+            return store.grant_table()
+
+    def _selected_fingerprint(self) -> str:
+        item = self.device_list.currentItem()
+        return str(item.data(Qt.UserRole) or "") if item is not None else ""
+
+    # -- 画 ----------------------------------------------------------------
+
+    def reload(self) -> None:
+        """从库里重建已配对设备列表，再重画面板。"""
+        rows = self._rows()
+        wanted = self._selected_fingerprint() or self.fingerprint
+        self.device_list.blockSignals(True)
+        self.device_list.clear()
+        for row in rows:
+            item = QListWidgetItem(
+                f"{row.get('alias') or '（未命名）'} · "
+                f"{_fingerprint_prefix(row.get('fingerprint'))}\n"
+                f"    {_secret_origin_text(row.get('secretOrigin'))} · "
+                f"{_capability_summary(row.get('grants'))}")
+            item.setData(Qt.UserRole, row.get("fingerprint") or "")
+            self.device_list.addItem(item)
+        self.device_list.blockSignals(False)
+        self.fingerprint = wanted
+        self._select_fingerprint(wanted)
+        self.refresh()
+
+    def _select_fingerprint(self, fingerprint: str) -> None:
+        count = self.device_list.count()
+        if not count:
+            return
+        if fingerprint:
+            for index in range(count):
+                item = self.device_list.item(index)
+                if item.data(Qt.UserRole) == fingerprint:
+                    self.device_list.setCurrentItem(item)
+                    return
+            # 指定了设备但它没配对：不替用户选另一台（那会显示错的授权状态）。
+            self.device_list.setCurrentRow(-1)
+            return
+        self.device_list.setCurrentRow(0)
+
+    def refresh(self) -> None:
+        """按库里的授权表重画面板 —— store 是唯一事实来源，不缓存半份状态。"""
+        fingerprint = self._selected_fingerprint() or self.fingerprint
+        rows = self._rows()
+        row = next((r for r in rows if r.get("fingerprint") == fingerprint), None)
+        if row is None:
+            self.fingerprint = fingerprint
+            self.device_title.setText(
+                "没有已配对设备" if not rows
+                else ("这台设备还没有配对" if fingerprint else "选择一台已配对设备"))
+            self.device_detail.setText(
+                "先配对（flix pair / 扫码），配对之后才有能力可授予。")
+            self.capabilities_label.setText("当前能力：无")
+            for check in self.capability_checks.values():
+                check.blockSignals(True)
+                check.setChecked(False)
+                check.setEnabled(False)
+                check.blockSignals(False)
+            self.revoke_all_button.setEnabled(False)
+            return
+        self.fingerprint = fingerprint
+        where = (f"{row.get('ip')}:{row.get('port')}"
+                 if row.get("ip") else "地址未知")
+        self.device_title.setText(
+            row.get("alias") or _fingerprint_prefix(fingerprint))
+        self.device_detail.setText(
+            f"指纹 {_fingerprint_prefix(fingerprint)} · {where} · "
+            f"密钥来源 {_secret_origin_text(row.get('secretOrigin'))}")
+        grants = [str(cap) for cap in (row.get("grants") or [])]
+        self.capabilities_label.setText(f"当前能力：{_capability_summary(grants)}")
+        for capability, check in self.capability_checks.items():
+            check.blockSignals(True)
+            check.setChecked(capability in grants)
+            check.setEnabled(True)
+            check.blockSignals(False)
+        self.revoke_all_button.setEnabled(
+            any(cap in grants for cap in self.capability_checks))
+
+    # -- 写 ----------------------------------------------------------------
+
+    def set_capability(self, capability: str, granted: bool) -> bool:
+        """授予 / 撤销一项能力（走 Store.grant / revoke_grant，没有别的通道）。"""
+        capability = str(capability or "")
+        if capability not in self.capability_checks:
+            return False
+        fingerprint = self._selected_fingerprint() or self.fingerprint
+        if not fingerprint:
+            return False
+        with self._store_factory() as store:
+            ok = (store.grant(fingerprint, capability) if granted
+                  else store.revoke_grant(fingerprint, capability))
+        self.refresh()
+        if ok:
+            self.changed.emit()
+        return ok
+
+    def revoke_all(self) -> list[str]:
+        """撤销这台设备的全部特权；message 是配对基线，不在其中。"""
+        fingerprint = self._selected_fingerprint() or self.fingerprint
+        if not fingerprint:
+            return []
+        with self._store_factory() as store:
+            revoked = [cap for cap in self.capability_checks
+                       if store.revoke_grant(fingerprint, cap)]
+        self.refresh()
+        if revoked:
+            self.changed.emit()
+        return revoked
+
+    def _on_device_changed(self, current, _previous=None) -> None:
+        # 清空选择（未配对的目标设备）不算「换了一台」：保留 self.fingerprint，
+        # 否则面板会退回「选择设备」而不是说清楚「这台还没配对」。
+        if current is None:
+            return
+        self.fingerprint = str(current.data(Qt.UserRole) or "")
+        self.refresh()
+
+
 class MainWindow(QMainWindow):
     HOT_MARGIN = 6
     SIDEBAR_WIDE = 320
@@ -1853,12 +2111,21 @@ class MainWindow(QMainWindow):
         self.open_dir_button.setObjectName("secondaryButton")
         self.open_dir_button.setCursor(Qt.PointingHandCursor)
         self.open_dir_button.clicked.connect(self.open_save_dir)
+        # 配对 ≠ 授权：设备管理（谁能远程命令 / 看屏幕 / 控制）也要能从设置页进。
+        self.trust_button = QPushButton("设备授权…")
+        self.trust_button.setObjectName("secondaryButton")
+        self.trust_button.setToolTip(
+            "逐台查看已配对设备的密钥来源（强/弱/无）与当前能力，"
+            "并授予远程命令、查看屏幕、远程控制")
+        self.trust_button.setCursor(Qt.PointingHandCursor)
+        self.trust_button.clicked.connect(lambda: self.device_trust_dialog())
         self.theme_button = QPushButton()
         self.theme_button.setObjectName("secondaryButton")
         self.theme_button.setCursor(Qt.PointingHandCursor)
         self.theme_button.clicked.connect(self.toggle_theme)
         row.addWidget(self.copy_button)
         row.addWidget(self.open_dir_button)
+        row.addWidget(self.trust_button)
         row.addWidget(self.theme_button)
         row.addStretch()
         card_box.addLayout(row)
@@ -3786,6 +4053,8 @@ class MainWindow(QMainWindow):
             auto.setChecked(self._device_auto_connect_on(key))
             auto.toggled.connect(
                 lambda on, fp=key: self.set_device_auto_connect(fp, on))
+            # 配对只给 message；exec/screen/control 必须在这里点一次（同一张表）。
+            menu.addAction("设备授权…", lambda: self.device_trust_dialog(key))
             menu.addSeparator()
         menu.addAction("刷新会话", self.refresh)
         menu.addAction("查看传输任务", lambda: self.set_mode("transfers"))
@@ -3807,6 +4076,21 @@ class MainWindow(QMainWindow):
         self.run_action(
             lambda: self.api.post("/api/pair", {"to": key}, timeout=45),
             lambda _result: self.statusBar().showMessage(f"已与 {label} 配对", 6000))
+
+    def device_trust_dialog(self, fingerprint: str = "") -> None:
+        """设备授权入口：配对只给 message，exec/screen/control 在这里点一次。
+
+        写库走 `Store.grant/revoke_grant`（和 `flix trust` 同一条路），撤销后
+        服务端下一次请求就 403 —— 不需要重启守护进程，也不另开授权通道。
+        """
+        key = str(fingerprint or "")
+        if not key and (self.current or {}).get("kind") == "device":
+            key = str((self.current or {}).get("key") or "")
+        dialog = DeviceTrustDialog(fingerprint=key, parent=self)
+        dialog.changed.connect(
+            lambda: self.statusBar().showMessage(
+                "授权已更新（对端下一次请求立即生效）", 5000))
+        dialog.exec()
 
     # ---------- group management ----------
 
@@ -3932,6 +4216,7 @@ class MainWindow(QMainWindow):
         menu.addAction("新建群组…", self.create_group_dialog)
         menu.addAction("手动添加设备…", self.manual_add_dialog)
         menu.addAction("显示连接二维码…", self.show_connect_qr)
+        menu.addAction("设备授权…", lambda: self.device_trust_dialog())
         menu.exec(self.cursor().pos())
 
     def adb_pair_qr(self):
