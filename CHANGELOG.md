@@ -1,3 +1,16 @@
+## [v2.8.1] - 2026-11-30
+
+### 修复
+
+- **无控制台启动时退出崩溃**：桌面快捷方式启动的打包版退出瞬间报
+  `AttributeError: 'NoneType' object has no attribute 'flush'`。
+  根因是 `pythonw` / PyInstaller `--noconsole` 下 `sys.stdout` 与 `sys.stderr` 都是
+  `None`，而退出块只捕 `OSError` 就裸调 `flush()`。
+- 新增 `flixcli.console`：`NullStream` 黑洞 sink + `ensure_std_streams()`（幂等、
+  不覆盖真实流）+ `flush_quietly()` / `safe_stream()`。入口（`launch_relaydesk.py`、
+  `gui.main`）与退出路径、`server.py` 的 rdShell 诊断统一接入。
+- 新增 `tests/test_console_sink.py`（12 项，含真 pythonw 子进程验证与
+  「旧写法不许回来」的源码断言）。
 ## [v2.8.0] - 2026-11-30
 
 > 用户决策：不要配对密钥，局域网扫到就配上，并且必须能和官方 Flix 通信。
@@ -605,5 +618,6 @@
 [v2.2.0]: https://github.com/XinwangTao/flix-cli/compare/v2.1.0...v2.2.0
 [v2.1.0]: https://github.com/XinwangTao/flix-cli/compare/v2.0.0...v2.1.0
 [v2.0.0]: https://github.com/XinwangTao/flix-cli/releases/tag/v2.0.0
+
 
 
