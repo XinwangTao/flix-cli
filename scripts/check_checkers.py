@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,10 +33,19 @@ def run(script: str) -> tuple[int, str]:
 
 
 def probe(name: str, script: str, target: Path, mutate, restore_content: str) -> None:
-    """注入 mutate(原文) -> 跑检查器 -> 期望非 0 -> 恢复。"""
+    """注入 mutate(原文) -> 跑检查器 -> 期望非 0 -> 恢复。
+
+    注入点必须真的改动了文件，否则这条用例什么也没验证（2026-11-30 踩过：
+    注入点写死 ``version = "2.6.6"``，版本升到 2.7.0 后 replace 无效，
+    检查器返回 0 被误判成「检查器失灵」）。所以这里显式断言内容变了。
+    """
     original = target.read_text(encoding="utf-8")
     try:
-        target.write_text(mutate(original), encoding="utf-8")
+        mutated = mutate(original)
+        if mutated == original:
+            record(name, False, "注入点失效：文件内容没有变化（注入字符串已过时？）")
+            return
+        target.write_text(mutated, encoding="utf-8")
         code, out = run(script)
         tail = " ".join(out.splitlines()[-1:])[:70] if out else ""
         record(name, code != 0, f"exit={code} {tail}")
@@ -80,10 +90,12 @@ def main() -> int:
     probe("注入：去掉 import os", "check_missing_imports.py", target,
           lambda t: t.replace("import os\n", "", 1), "")
 
-    # 5) 配置语法：把 pyproject 的 version 行弄坏
+    # 5) 配置语法：把 pyproject 的 version 行弄坏。
+    #    用正则而不是写死版本号：版本号每个 release 都会变，写死一次就静默失效一次。
     pyproject = ROOT / "pyproject.toml"
     probe("注入：pyproject 语法错误", "check_config_syntax.py", pyproject,
-          lambda t: t.replace('version = "2.6.6"', 'version = 2.6.6 [', 1), "")
+          lambda t: re.sub(r'(?m)^version\s*=\s*"[^"]*"',
+                           'version = broken [', t, count=1), "")
 
     # 6) 恢复后必须回到全绿
     back_ok = True
