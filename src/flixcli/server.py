@@ -19,6 +19,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -30,6 +31,7 @@ from typing import Callable
 from aiohttp import web
 
 from . import DEVICE_PORT, model
+from . import secure_channel
 from .media_session import SessionError
 from . import ptyshell
 from .remoteshell import DEFAULT_TIMEOUT_S, run_command
@@ -137,33 +139,55 @@ def _record_peer_ip(store, fingerprint: str, ip: str) -> None:
     store.con.commit()
 
 
-# 地址漂移自愈的限流：IP 只是缓存的位置，配对身份才是 fingerprint，但「来源变了」
-# 不能无条件改写设备表，否则任何知道某设备 fingerprint 的局域网主机都能把它的地址
-# 挪走（后续的「来源 IP 一致」校验就形同虚设）。这里按 fingerprint 计次数，且计数
-# 发生在探测**之前**——被拒的尝试也计入，避免伪造来源无限触发对局域网的 ping_v2。
-ADDRESS_HEAL_LIMIT = 3
-ADDRESS_HEAL_WINDOW_S = 3600.0
-_address_heal_marks: dict[str, list[float]] = {}
+# 地址漂移但没有密码学证明时的拒绝码。**发现层的问题不能靠鉴权层猜**：
+# 旧实现会回调来源主机的 /ping_v2，只要对方自报 fingerprint 相等就改写
+# persistence_devices.ip 并放行 —— 而 fingerprint 在 announce / ping_v2 上本来就
+# 是公开的，于是同网段任何主机都能把某设备的记录地址改到自己这边，随后
+# /bubble、/file、/intent rdShell、/shell/pty 全部放行（红队实测：远程执行命令）。
+# 现在只有「带有效 HMAC 签名」的请求才允许写回地址；没有共享密钥的旧配对在
+# 地址漂移时一律拒绝，并告诉用户下一步是重新配对。
+ADDRESS_DRIFT_NEEDS_REPAIR = "address-drift-needs-repair"
 
 
-def _address_heal_allowed(fingerprint: str, now: float | None = None) -> bool:
-    """同一 fingerprint 每小时最多 ADDRESS_HEAL_LIMIT 次自愈尝试（进程内）。"""
-    now = time.monotonic() if now is None else now
-    marks = [t for t in _address_heal_marks.get(fingerprint, [])
-             if now - t < ADDRESS_HEAL_WINDOW_S]
-    if len(marks) >= ADDRESS_HEAL_LIMIT:
-        _address_heal_marks[fingerprint] = marks
-        return False
-    marks.append(now)
-    _address_heal_marks[fingerprint] = marks
-    return True
+# --- 诊断日志脱敏 -------------------------------------------------------------
+# wire_capture.log 会被人贴进 Issue、也会留在地上：URL 里的凭据（模型网关令牌、
+# 发送页 PIN、请求签名）必须打码。红队实测旧实现把 `?token=<网关令牌>` 整条写进
+# 日志，令牌因此进了日志与浏览器历史。
+_REDACT_QUERY_KEYS = (
+    "pin", "token", "access_token", "upstream_token", "api_key", "apikey",
+    "secret", "sig", "x-rd-sig", "nonce", "password", "passwd",
+)
+_REDACT_QUERY_RE = re.compile(
+    r"(?i)(^|[?&])(" + "|".join(re.escape(k) for k in _REDACT_QUERY_KEYS)
+    + r")=[^&]*")
+_REDACT_HEADERS = frozenset({
+    "x-api-key", "authorization", "proxy-authorization", "x-rd-sig",
+    "cookie", "set-cookie",
+})
+
+
+def _redact_query(path_qs: str) -> str:
+    """URL 查询串里的凭据值替换成 ``***``；其它键原样保留。"""
+    if not path_qs or "=" not in path_qs:
+        return path_qs
+    return _REDACT_QUERY_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}=***", path_qs)
+
+
+def _redact_headers(headers) -> dict:
+    """请求头里只打码凭据（``x-api-key`` / ``authorization`` / ``x-rd-sig`` …）。"""
+    redacted: dict[str, str] = {}
+    for key, value in dict(headers).items():
+        redacted[key] = "***" if str(key).lower() in _REDACT_HEADERS else value
+    return redacted
+
 
 
 def _heal_peer_ip(store, fingerprint: str, ip: str) -> str:
-    """地址自愈：把 ping_v2 已证实的来源地址写回设备表，返回旧地址。
+    """把**验签通过**的来源地址写回设备表，返回旧地址。
 
     与 `_record_peer_ip` 不同，这里**必须**覆盖旧值：地址漂移的语义就是旧地址
-    已经失效。调用点必须先完成 ping_v2 指纹自证。
+    已经失效。调用点必须已经完成 HMAC 验签 —— 自报 fingerprint 不再算证明。
     """
     row = store.con.execute(
         "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
@@ -242,47 +266,14 @@ async def _peer_answered_at(fingerprint: str, ip: str, ports,
     return ok
 
 
-async def _heal_source_address(store, sender: str, remote: str, expected_ip: str,
-                               ident: dict, device_port: int) -> tuple[bool, str]:
-    """来源地址与设备表不一致时：先自证身份，再自愈；返回 (是否放行, 失败原因)。
-
-    旧行为是直接 403 `source mismatch`：DHCP 换址、手机从 Wi-Fi 切到 USB 桥或 NAT
-    之后，手机端只看到 upload-failed/sendfile failed，桌面日志也看不出「其实是
-    地址漂移」。这里把「来源 IP 相等」换成「对端在 ping_v2 里自报同一个
-    fingerprint」——身份证明从地址变成指纹；/bubble、/intent、/shell/pty、/file
-    所有入口共用这一套。
-    """
-    if not _address_heal_allowed(sender):
-        print(f"[trust] address heal rate-limited fp={sender} "
-              f"(>{ADDRESS_HEAL_LIMIT}/h) expected={expected_ip} "
-              f"remote={remote}", file=sys.stderr, flush=True)
-        return False, (f"address drift self-heal limit reached "
-                       f"({ADDRESS_HEAL_LIMIT}/h); refusing to move "
-                       f"{expected_ip} -> {remote}")
-    row = store.con.execute(
-        "SELECT COALESCE(port, 0) FROM persistence_devices WHERE fingerprint=?",
-        (sender,)).fetchone()
-    stored_port = int(row[0]) if row and row[0] else DEVICE_PORT
-    # 先试该 peer 存储的端口，再试两个常规设备端口（8891 首选 / 18991 备选）。
-    ports = [stored_port, DEVICE_PORT, 18991]
-    ok, why = await _prove_peer_at(sender, remote, ports, ident, device_port)
-    if not ok:
-        print(f"[trust] address heal rejected fp={sender} expected={expected_ip} "
-              f"remote={remote} reason={why}", file=sys.stderr, flush=True)
-        return False, why
-    old = _heal_peer_ip(store, sender, remote)
-    print(f"[trust] address self-healed fp={sender} old={old or '?'} "
-          f"new={remote} port={device_port}", file=sys.stderr, flush=True)
-    return True, ""
-
-
 def _trusted_sender(store, sender, remote) -> bool:
     """Pairing alone is not identity: the fingerprint is public on the wire.
 
-    Sensitive routes require the request to also come from the address we
-    learned for that paired device. This is the strict, no-network fast path;
-    request entry points use `_trusted_sender_async`, which adds the address
-    drift self-heal on top of exactly this rule.
+    This is the strict, no-network fast path: the request must also come from the
+    address we learned for that paired device. It is the **only** way a peer
+    without a shared secret may be trusted; a drifted address is refused with
+    ``address-drift-needs-repair`` (see `_identify_peer`) instead of being
+    self-healed from a self-reported fingerprint.
     """
     if not isinstance(sender, str) or not sender or not store.is_paired(sender):
         return False
@@ -290,37 +281,106 @@ def _trusted_sender(store, sender, remote) -> bool:
     return bool(expected) and bool(remote) and expected == remote
 
 
-async def _trusted_sender_async(store, sender, remote, *, ident: dict,
-                                device_port: int = DEVICE_PORT
-                                ) -> tuple[bool, str]:
-    """请求入口的身份校验：已配对 + 来源地址一致，地址漂移时自证后自愈。
+async def _body_digest_for(request: web.Request) -> str:
+    """规范串里的 body 摘要（两端逐字一致）。
 
-    热路径（地址一致）零网络开销：/bubble 每来一条消息都会走这里，不能每次
-    ping。只有「已配对但来源地址与记录不一致」这一种情况才向来源主机发
-    /ping_v2，对端自报同一个 fingerprint 才把 persistence_devices.ip 写回新
-    来源并放行。未配对、无来源地址、无记录地址、自证失败、超限流一律拒绝。
-
-    返回 (是否可信, 可诊断 detail)；detail 可直接放进 403 响应体。
+    ``/file`` 是流式上传：在 handler 之前读完正文会破坏「边收边写 + 声明大小
+    校验」的语义，所以两端约定 ``/file`` 用空 body 的摘要（文件完整性由
+    size/409 校验负责）。``GET``（``/shell/pty`` 的 WebSocket 升级）没有正文。
+    其它入口的 body 已经被 handler 的 ``request.json()`` 读过，aiohttp 会命中
+    缓存，这里不会二次读网络。
     """
-    if _trusted_sender(store, sender, remote):
-        return True, ""
+    if request.method == "GET" or request.path == "/file":
+        return secure_channel.EMPTY_BODY_SHA256
+    try:
+        return secure_channel.body_digest(await request.read())
+    except Exception:  # noqa: BLE001 - 读不到正文 = 无法验签，交给下面拒绝
+        return ""
+
+
+async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
+                          device_port: int = DEVICE_PORT,
+                          sensitive: bool = False) -> tuple[bool, str]:
+    """请求入口的身份判定：**验签优先**，老配对降级但受限。
+
+    为什么不能再信 `/ping_v2` 自证：fingerprint 在 announce 与 `/ping_v2` 上本来
+    就是公开的，同网段知道它的人就能冒充。现在身份由「配对时交换的 256-bit 共享
+    密钥 + HMAC 请求签名」证明。
+
+    判定顺序（每种失败的可诊断 detail 直接进 403 响应体）：
+      1. 没有 sender / 未配对 -> 拒绝；
+      2. 该 peer **有**共享密钥 -> 验签通过即信任；来源地址与设备表不一致时
+         **直接写回**（鉴权成功才更新路由缓存，不再反连 ping_v2）。签名存在但
+         错误 / 时间窗过期 / nonce 重放 / fingerprint 不符一律 403，**绝不降级**
+         （否则攻击者只要发个坏签名就能回到旧路径）。完全没带签名时：基础通道
+         且来源地址一致可以走旧快路径（原始 ``/file`` 上传是 files.py 自己的
+         session，签不了名），敏感通道一律 403；
+      3. 该 peer **没有**密钥（老配对）-> **只**认「配对 + 来源地址一致」。地址
+         漂移时一律 403 ``address-drift-needs-repair``：绝不写回地址、绝不放行、
+         也**不再**回调 /ping_v2 自证 —— 那是「信任自报身份」，红队已用它实现
+         远程命令执行（/shell、/pty、/file 全部放行）。修复动作是重新配对交换
+         密钥，而不是让服务端去猜。
+    """
     if not isinstance(sender, str) or not sender:
         return False, "sender fingerprint missing"
     if not store.is_paired(sender):
         return False, f"sender {sender} is not paired"
+    remote = request.remote or ""
     expected = _device_ip(store, sender)
-    if not remote:
-        return False, f"paired sender {sender} has no source address"
-    if not expected:
-        return False, (f"paired sender {sender} has no learned address; "
-                       f"cannot verify source {remote}")
-    # 唯一放行分支：已配对 + 地址漂移 + 对端 ping_v2 自证同一个 fingerprint。
-    healed, why = await _heal_source_address(
-        store, sender, remote, expected, ident, device_port)
-    if not healed:
-        return False, (f"source mismatch: expected={expected} remote={remote}; "
-                       f"address drift not verified: {why}")
-    return True, f"address self-healed {expected} -> {remote}"
+    secret = secure_channel.peer_secret(sender)
+    if secret:
+        state, detail = secure_channel.verify_headers(
+            secret, request.headers, method=request.method, path=request.path,
+            digest=await _body_digest_for(request), sender=sender)
+        if state == secure_channel.OK:
+            if remote and expected and expected != remote:
+                old = _heal_peer_ip(store, sender, remote)
+                print(f"[trust] address self-healed by signature fp={sender} "
+                      f"old={old or '?'} new={remote}", file=sys.stderr,
+                      flush=True)
+                return True, f"address self-healed {old or '?'} -> {remote}"
+            return True, ""
+        if state == secure_channel.MISSING_SIGNATURE:
+            # 未签名：只有「基础通道 + 来源地址与记录一致」这条旧快路径还能走。
+            if not sensitive and _trusted_sender(store, sender, remote):
+                return True, ""
+            print(f"[trust] unsigned request rejected fp={sender} "
+                  f"remote={remote} route={request.path} sensitive={sensitive}",
+                  file=sys.stderr, flush=True)
+            return False, (f"{state}: {detail}; peer {sender} has a shared "
+                           f"secret, so this route requires a signed request "
+                           f"(expected={expected or '?'} remote={remote or '?'})")
+        print(f"[trust] signature rejected fp={sender} remote={remote} "
+              f"{state}: {detail}", file=sys.stderr, flush=True)
+        return False, f"{state}: {detail}"
+    # --- 老配对（无共享密钥）：只认「配对 + 来源地址一致」 --------------------
+    if _trusted_sender(store, sender, remote):
+        return True, ""
+    print(f"[trust] address drift refused fp={sender} expected="
+          f"{expected or '?'} remote={remote or '?'} route={request.path} "
+          f"(no shared secret; the route cache is not updated)", file=sys.stderr,
+          flush=True)
+    return False, (
+        f"{ADDRESS_DRIFT_NEEDS_REPAIR}: paired sender {sender} answered from "
+        f"{remote or '<no source>'}, but its record says {expected or '<none>'}. "
+        f"Address drift is a discovery-layer problem: without a shared secret "
+        f"no identity was proven, so the recorded address is left untouched and "
+        f"the request is refused. Re-pair to exchange a key "
+        f"(expected={expected or '?'} remote={remote or '?'})")
+
+
+def _issue_pair_secret(store, fingerprint: str, extra) -> str:
+    """配对成功时由**接受方**生成共享密钥；只有请求方协商了才下发。
+
+    ``extra.rdSecret`` 是我们的扩展位：官方客户端不会带，因此它们的成功响应体
+    仍是逐字的 ``{0: success}``（旧解析器不受影响）。没有协商位却生成密钥会把
+    老客户端锁在敏感通道外（它不会签名），所以必须由请求方显式要求。
+    """
+    if not fingerprint or not secure_channel.wants_pair_secret(extra):
+        return ""
+    secret = secure_channel.new_secret()
+    store.set_pair_secret(fingerprint, secret)
+    return secret
 
 
 def _offer_first_contact_pair(store, sender, remote, publish, pair_gate,
@@ -429,12 +489,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 or not isinstance(bubble.get("from"), str):
             return web.Response(status=400, text="receive bubble failed")
         sender = bubble["from"]
-        # `from` is attacker-controlled in the JSON body. Pairing plus a
-        # matching source address is the only identity this transport has;
-        # a paired peer whose address merely drifted is accepted only after it
-        # proves its fingerprint over /ping_v2 (see `_trusted_sender_async`).
-        trusted, trust_detail = await _trusted_sender_async(
-            store, sender, request.remote, ident=ident, device_port=device_port)
+        # `from` is attacker-controlled in the JSON body. Identity is the shared
+        # secret exchanged at pairing time (HMAC signature); a paired peer
+        # without a secret (旧配对) still rides the address fast path, and a
+        # drifted legacy source may self-heal over /ping_v2 (see
+        # `_identify_peer`).
+        trusted, trust_detail = await _identify_peer(
+            store, request, sender, ident=ident, device_port=device_port)
         if not trusted:
             # A discovered, unpaired peer (typically the official Flix app)
             # gets one operator-confirmable pairing prompt instead of a
@@ -521,8 +582,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             extra = intent.get("extra")
             clipboard_sender = intent.get("deviceId") or (
                 extra.get("from") if isinstance(extra, dict) else None)
-            trusted, trust_detail = await _trusted_sender_async(
-                store, clipboard_sender, request.remote,
+            trusted, trust_detail = await _identify_peer(
+                store, request, clipboard_sender,
                 ident=ident, device_port=device_port)
             if not trusted:
                 return web.Response(status=403, text=trust_detail)
@@ -546,25 +607,25 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             # already armed in file_contents; nothing else to do here.
             return web.Response(text="{0: success}")
         if action == model.ACTION_GROUP_SYNC:
-            return await _group_sync_intent(intent, store, request.remote,
+            return await _group_sync_intent(intent, store, request,
                                             ident=ident,
                                             device_port=device_port)
         if action == model.ACTION_AGENT:
-            return await _agent_intent(intent, store, request.remote,
+            return await _agent_intent(intent, store, request,
                                        ident=ident, device_port=device_port)
         if action == model.ACTION_SHELL:
-            return await _shell_intent(intent, store, request.remote,
+            return await _shell_intent(intent, store, request,
                                        ident=ident, device_port=device_port)
         return web.Response(status=500, text="receive intent failed")
 
-    async def _agent_intent(intent: dict, store, remote=None, *,
+    async def _agent_intent(intent: dict, store, request: web.Request, *,
                             ident: dict, device_port: int = DEVICE_PORT) -> web.Response:
         """Agent-to-agent envelope (v2K).
 
         The transport only ever stores text: whatever the two AIs say to each
         other, nothing here executes it. The trust gate is the same pairing
         check the file routes use — an unpaired sender is dropped silently and
-        a paired sender at a drifted address must prove its fingerprint first.
+        a paired sender at a drifted address must prove its identity first.
         """
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         sender = intent.get("deviceId") or extra.get("from")
@@ -574,8 +635,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         created = extra.get("created")
         if not (isinstance(mid, str) and mid and isinstance(body, str) and body):
             return web.Response(status=400, text="receive intent failed")
-        trusted, trust_detail = await _trusted_sender_async(
-            store, sender, remote, ident=ident, device_port=device_port)
+        trusted, trust_detail = await _identify_peer(
+            store, request, sender, ident=ident, device_port=device_port)
         if not trusted:
             return web.Response(status=403, text=trust_detail)
         try:
@@ -588,15 +649,16 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         publish("agentMessage", {"id": mid, "from": sender})
         return web.Response(text="{0: success}")
 
-    async def _shell_intent(intent: dict, store, remote=None, *,
+    async def _shell_intent(intent: dict, store, request: web.Request, *,
                             ident: dict, device_port: int = DEVICE_PORT) -> web.Response:
         """Remote command execution (rdShell, phase 1 = exec only).
 
         Trust gate matches the other rd* envelopes: an unpaired sender is
-        refused before anything is spawned and nothing is recorded for it; a
-        paired sender whose address drifted must prove its fingerprint over
-        /ping_v2 first. The command runs in a worker thread so a slow child
-        cannot stall the daemon's event loop.
+        refused before anything is spawned and nothing is recorded for it.
+        rdShell is a **sensitive** route: a peer that has no shared secret and
+        whose source address drifted is refused (`unknown-peer-secret`) instead
+        of being self-healed by a self-reported fingerprint. The command runs in
+        a worker thread so a slow child cannot stall the daemon's event loop.
         """
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         sender = intent.get("deviceId") or extra.get("from")
@@ -604,8 +666,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         command = extra.get("command")
         if not (isinstance(sid, str) and sid and isinstance(command, str) and command):
             return web.Response(status=400, text="receive intent failed")
-        trusted, trust_detail = await _trusted_sender_async(
-            store, sender, remote, ident=ident, device_port=device_port)
+        trusted, trust_detail = await _identify_peer(
+            store, request, sender, ident=ident, device_port=device_port,
+            sensitive=True)
         if not trusted:
             return web.Response(status=403, text=trust_detail)
         try:
@@ -642,9 +705,11 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         sender = request.query.get("from", "")
         if not sender or not store.is_paired(sender):
             return web.json_response({"error": "not-paired"}, status=403)
-        # 与 exec 同一套：地址漂移的已配对设备先 ping_v2 自证，其余拒绝。
-        trusted, trust_detail = await _trusted_sender_async(
-            store, sender, request.remote, ident=ident, device_port=device_port)
+        # 与 exec 同一套，并且同样是敏感通道：无密钥的旧配对在地址漂移时必须
+        # 带有效签名，否则 403（不再用 ping_v2 自报指纹自证）。
+        trusted, trust_detail = await _identify_peer(
+            store, request, sender, ident=ident, device_port=device_port,
+            sensitive=True)
         if not trusted:
             return web.json_response(
                 {"error": "source-mismatch", "detail": trust_detail},
@@ -807,7 +872,7 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         return None
 
     async def _auto_pair_verified(device_id: str, remote: str,
-                                  ports) -> None:
+                                  ports, want_secret: bool = False) -> None:
         """Pair a discovered peer after /ping_v2 shows it answering at `remote`.
 
         !! 这不是身份证明。指纹是**对方自己说的**：任何主机都能在 /ping_v2 里
@@ -818,6 +883,11 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         因此 autoPairLan 打开时，**同一网段里任何主机都能与我们配对**。这是明确
         的取舍，开关可以关掉（关掉就走需要 4 位配对码的人工流程，那才是真验证）。
         不要把这里的检查描述成「已验证身份」。
+
+        ``want_secret`` 为真表示发起方是**我们的**新客户端（ask 里带了
+        ``extra.rdSecret``）：此时由接受方生成共享密钥，塞进 confirmPairDevice
+        的 ``extra.secret`` 下发。官方客户端不带这个协商位，绝不生成密钥——否则
+        它无法签名，反而会被敏感通道锁在外面。
 
         Runs as a task: the ask has already returned 301, and the peer learns
         the decision from the confirmPairDevice we send here - the same
@@ -832,6 +902,10 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return
         store.add_pair(device_id, store.own_pair_key())
         _record_peer_ip(store, device_id, remote)
+        secret = ""
+        if want_secret:
+            secret = secure_channel.new_secret()
+            store.set_pair_secret(device_id, secret)
         publish("pairChanged", {"fingerprint": device_id, "action": "auto"})
         endpoint = await _resolve_peer(device_id, remote)
         if endpoint:
@@ -841,17 +915,23 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 ident["fingerprint"], ident["fingerprint"],
                 store.own_pair_key(), action=model.ACTION_CONFIRM_PAIR,
                 accept=True)
+            if secret:
+                intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
             with contextlib.suppress(Exception):
                 await post_intent(ip, intent, port=port)
         print(f"[pair] auto-connected {device_id[:8]} at {remote}",
               file=sys.stderr, flush=True)
 
-    async def _settle_pair_later(device_id: str, remote: str | None) -> None:
+    async def _settle_pair_later(device_id: str, remote: str | None,
+                                 want_secret: bool = False) -> None:
         """Deliver a late operator approval after the ask already returned.
 
         The official flow is asynchronous: the accepting side replies
         confirmPairDevice. Holding the phone's HTTP request past its 8 s
         timeout only produced "pair failed" while the operator was deciding.
+
+        迟到的批准同样要交换共享密钥（``want_secret``），否则「先回 301、稍后
+        批准」这条路径上的 peer 会永远停在旧配对，敏感通道被 403。
         """
         try:
             approved = await pair_gate.wait(device_id, pair_gate.timeout)
@@ -860,6 +940,10 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             store.add_pair(device_id, store.own_pair_key())
             if remote:
                 _record_peer_ip(store, device_id, remote)
+            secret = ""
+            if want_secret:
+                secret = secure_channel.new_secret()
+                store.set_pair_secret(device_id, secret)
             publish("pairChanged", {"fingerprint": device_id,
                                     "action": "confirm"})
             endpoint = await _resolve_peer(device_id, remote)
@@ -870,6 +954,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                     ident["fingerprint"], ident["fingerprint"],
                     store.own_pair_key(), action=model.ACTION_CONFIRM_PAIR,
                     accept=True)
+                if secret:
+                    intent["extra"][secure_channel.PAIR_EXTRA_SECRET] = secret
                 with contextlib.suppress(Exception):
                     await post_intent(ip, intent, port=port)
         finally:
@@ -897,6 +983,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         # Our own extension (model.pair_intent(auto=True)); official clients
         # never send it, so their ask keeps the operator prompt.
         auto_ask = extra.get("auto") is True
+        # 共享密钥协商位（我们的扩展）：只有新客户端会带，官方客户端不带，
+        # 因此它们的成功响应体仍是逐字的 `{0: success}`。
+        want_secret = secure_channel.wants_pair_secret(extra)
         remote = request.remote
         if intent.get("action") == model.ACTION_ASK_PAIR:
             if not isinstance(verify_device, str) or not verify_device:
@@ -929,7 +1018,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                         asyncio.get_running_loop().create_task(
                             _auto_pair_verified(
                                 device_id, remote,
-                                (row[0] if row else 0, device_port)))
+                                (row[0] if row else 0, device_port),
+                                want_secret))
                         return web.Response(text="{301: pair Device Null}")
                 # 局域网自动配对：官方 Felix 客户端不带 extra.auto，光靠上面
                 # 那条永远走到人工批准。这里放宽到「来源是私有网段」即可，
@@ -948,7 +1038,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                     asyncio.get_running_loop().create_task(
                         _auto_pair_verified(
                             device_id, remote,
-                            (row[0] if row else 0, device_port)))
+                            (row[0] if row else 0, device_port),
+                            want_secret))
                     print(f"[pair] lan auto-pair queued for {device_id[:8]} "
                           f"at {remote}", file=sys.stderr, flush=True)
                     return web.Response(text="{301: pair Device Null}")
@@ -966,22 +1057,29 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                     pair_gate.close(device_id)
                     store.add_pair(device_id, own_key)
                     _record_peer_ip(store, device_id, remote)
+                    secret = secure_channel.new_secret() if want_secret else ""
+                    if secret:
+                        store.set_pair_secret(device_id, secret)
                     publish("pairChanged", {"fingerprint": device_id,
                                             "action": intent.get("action")})
-                    return web.Response(text="{0: success}")
+                    return web.Response(
+                        text=secure_channel.pair_success_body(secret))
                 if approved is False:
                     pair_gate.close(device_id)
                     publish("pairRejected", {"fingerprint": device_id,
                                              "reason": "not-approved"})
                     return web.Response(text="{301: pair Device Null}")
                 asyncio.get_running_loop().create_task(
-                    _settle_pair_later(device_id, remote))
+                    _settle_pair_later(device_id, remote, want_secret))
                 return web.Response(text="{301: pair Device Null}")
             if isinstance(device_id, str) and device_id:
                 store.add_pair(device_id, own_key)
                 _record_peer_ip(store, device_id, remote)
+                secret = _issue_pair_secret(store, device_id, extra)
                 publish("pairChanged", {"fingerprint": device_id,
                                         "action": intent.get("action")})
+                return web.Response(
+                    text=secure_channel.pair_success_body(secret))
             return web.Response(text="{0: success}")
         # confirmPairDevice: the peer confirms the pair (clipboard-share UI
         # "允许" sends this with its own fp in both deviceId and verifyDevice).
@@ -996,15 +1094,23 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.Response(text="{302: pair requires a known source}")
         if accept is not False:
             store.add_pair(who, store.own_pair_key())
+            # 接受方（我们这边晚批准的那个）把共享密钥塞在
+            # confirmPairDevice 的 extra.secret 里下发；存下来之后这对 peer 的
+            # 请求就会带签名。
+            shared = secure_channel.secret_from_pair_extra(extra)
+            if shared:
+                store.set_pair_secret(who, shared)
             publish("pairChanged", {"fingerprint": who, "action": "confirm"})
         return web.Response(text="{0: success}")
 
-    async def _group_sync_intent(intent: dict, store, remote=None, *,
+    async def _group_sync_intent(intent: dict, store, request: web.Request, *,
                                  ident: dict,
                                  device_port: int = DEVICE_PORT) -> web.Response:
         """Group metadata snapshot (v2C). Trust gate: the sender must be paired
         or already a member; anything else is dropped without touching state.
-        A paired sender at a drifted address heals like every other entry."""
+        Group sync is a **basic** channel: a paired legacy sender at a drifted
+        address still heals like every other entry (only the sensitive rdShell /
+        PTY routes demand a signature from a secret-less peer)."""
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         gid = extra.get("groupId")
         name = extra.get("name")
@@ -1021,8 +1127,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             ok = False
         if not ok:
             return web.Response(status=400, text="receive intent failed")
-        trusted, trust_detail = await _trusted_sender_async(
-            store, sender, remote, ident=ident, device_port=device_port)
+        trusted, trust_detail = await _identify_peer(
+            store, request, sender, ident=ident, device_port=device_port)
         if not trusted:
             # 群同步的拒绝响应对端只按 400 + 这个字符串处理（既有握手契约），
             # 诊断信息落日志即可，不改变线上 body 形状。
@@ -1045,9 +1151,10 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.Response(status=404, text="Route not found")
         expected_name, declared, existing_path, sender, waiting = row
         # 与 /bubble、/intent 用同一个入口校验：rid 记录存在（上面 404 已保证）
-        # + sender 已配对 + 来源地址一致或经 ping_v2 自证后自愈。
-        trusted, trust_detail = await _trusted_sender_async(
-            store, str(sender), request.remote,
+        # + sender 已配对 + 签名有效（新配对）或来源地址一致/自愈（老配对）。
+        # 注意 /file 是流式上传，签名用空 body 摘要（见 `_body_digest_for`）。
+        trusted, trust_detail = await _identify_peer(
+            store, request, str(sender),
             ident=ident, device_port=device_port)
         if not trusted:
             return web.Response(status=403, text=trust_detail)
@@ -1200,6 +1307,30 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.json_response({"ok": False, "error": exc.kind,
                                       "detail": exc.detail}, status=403)
 
+    async def challenge_post(request: web.Request) -> web.Response:
+        """HMAC challenge：发现层「找到地址」之后，用它证明对端确实持有密钥。
+
+        与 ``/ping_v2`` 的区别：``/ping_v2`` 是**自报**身份（谁都能说），这里是
+        密码学证明。只有带有效签名头的请求才会 200；老版本没有这条路由（404），
+        调用方按「旧设备」降级，不据此拒绝地址。
+        """
+        sender = secure_channel.header_value(request.headers,
+                                             secure_channel.HEADER_FP)
+        secret = secure_channel.peer_secret(sender)
+        if not secret:
+            return web.json_response(
+                {"ok": False, "error": secure_channel.UNKNOWN_PEER_SECRET,
+                 "detail": f"no shared secret for {sender or '<no fingerprint>'}"},
+                status=403)
+        state, detail = secure_channel.verify_headers(
+            secret, request.headers, method=request.method, path=request.path,
+            digest=secure_channel.EMPTY_BODY_SHA256, sender=sender)
+        if state != secure_channel.OK:
+            return web.json_response({"ok": False, "error": state,
+                                      "detail": detail}, status=403)
+        return web.json_response({"ok": True,
+                                  "fingerprint": ident.get("fingerprint", "")})
+
     async def not_found(request: web.Request) -> web.Response:
         return web.Response(status=404, text="Route not found")
 
@@ -1236,12 +1367,12 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             import hashlib as _hashlib
             digest = _hashlib.sha256(body).hexdigest()[:16]
             body_repr = f"<redacted bytes={len(body)} sha256={digest}>"
-        raw_qs = request.path_qs
-        if "pin=" in raw_qs:
-            import re as _re
-            raw_qs = _re.sub(r"pin=[^&]*", "pin=***", raw_qs)
+        # 诊断日志会被人贴到 Issue 里、也会留在磁盘上：URL 里的凭据（网关令牌、
+        # 发送页 PIN、请求签名）必须打码。红队实测旧实现把 `?token=<网关令牌>`
+        # 整条写进 wire_capture.log，令牌因此进了日志/浏览器历史。
+        raw_qs = _redact_query(request.path_qs)
         rec = (f"[{_t.strftime('%H:%M:%S')}] {request.method} {raw_qs}\n"
-               f"headers={dict(request.headers)}\n"
+               f"headers={_redact_headers(request.headers)}\n"
                f"body={body_repr}\n----\n")
         target = _wire_log_file()
         if target is not None:
@@ -1260,6 +1391,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
     app = web.Application(middlewares=[_wire_log])
 
     app.router.add_post("/ping_v2", ping_v2_post)
+    # 发现层的 HMAC challenge：只用来证明「这个地址上的对端确实持有配对密钥」。
+    # 老版本没有这条路由，调用方按 404 降级（旧设备只允许基础通道）。
+    app.router.add_post("/rd/v1/challenge", challenge_post)
     if media_manager is not None:
         app.router.add_post("/webrtc/v1/session", media_session_post)
         app.router.add_post("/webrtc/v1/signal", media_signal_post)

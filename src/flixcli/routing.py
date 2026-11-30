@@ -1,7 +1,11 @@
 """Shared target resolution for CLI/MCP group + direct sends."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import re
+import subprocess
+import sys
 import time
 
 from . import DEVICE_PORT, is_port_text
@@ -12,6 +16,13 @@ _SIBLING_PORTS = {8891: 18991, 18991: 8891}
 # 设备通道的常规候选端口：8891 首选，8891 被官方客户端占用时退回 18991。
 # 放在这里而不是从 cli 导入：cli 已经反依赖 routing，反向导入会成环。
 ALT_DEVICE_PORTS = (18991,)
+
+# 发现层的候选回退预算：缓存地址彻底失效时（DHCP 换址、Wi-Fi 切 USB 桥、热点
+# 模式下手机变成网关），除了同机兄弟端口还要能扫默认网关和本机 /24 邻居。
+# 上限 16 个候选、并发 300 ms —— 这是「找地址」，**不是**「信任」：命中之后
+# 仍要 HMAC challenge 证明对方持有配对密钥。
+SUBNET_PROBE_LIMIT = 16
+SUBNET_PROBE_BUDGET_S = 0.3
 
 
 def _sibling_port_for_resolution(port: int | None) -> int | None:
@@ -274,6 +285,136 @@ def _probe_ports(port: int | None) -> list[int]:
     return out
 
 
+# 默认路由的两种文本形态：Windows `route print` 与 Linux `ip route`。
+_DEFAULT_ROUTE_RE = re.compile(
+    r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)", re.MULTILINE)
+_DEFAULT_VIA_RE = re.compile(r"\bdefault\s+via\s+(\d+\.\d+\.\d+\.\d+)")
+
+
+_GATEWAY_CACHE: tuple[float, str] = (0.0, "")
+_GATEWAY_TTL_S = 30.0
+
+
+def _default_gateway() -> str:
+    """本机默认网关的 IPv4 地址；拿不到（或明显非法）返回空串。
+
+    热点模式下手机**常常就是网关**（Windows 移动热点把对端设成 192.168.137.1），
+    所以缓存地址彻底失效时，它是第一个值得试的候选。只用标准库 + 1.5 s 超时；
+    任何失败都返回空串（发现层不允许因为拿不到网关而失败）。结果缓存 30 秒：
+    它在「解析失败」这条路径上，而失败往往连续发生。
+    """
+    global _GATEWAY_CACHE
+    cached_at, cached = _GATEWAY_CACHE
+    if cached and time.monotonic() - cached_at < _GATEWAY_TTL_S:
+        return cached
+    commands: list[list[str]] = []
+    if sys.platform == "win32":
+        commands.append([
+            "powershell", "-NoProfile", "-Command",
+            "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' |"
+            " Sort-Object RouteMetric | Select-Object -First 1).NextHop"])
+        commands.append(["route", "print", "-4", "0.0.0.0"])
+    else:
+        commands.append(["ip", "route", "show", "default"])
+    for command in commands:
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True,
+                                       timeout=1.5, encoding="utf-8",
+                                       errors="replace")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        text = completed.stdout or ""
+        for pattern in (_DEFAULT_ROUTE_RE, _DEFAULT_VIA_RE):
+            match = pattern.search(text)
+            if match:
+                candidate = match.group(1).strip()
+                if is_port_text(candidate.replace(".", "")) and not \
+                        candidate.startswith("127."):
+                    _GATEWAY_CACHE = (time.monotonic(), candidate)
+                    return candidate
+    _GATEWAY_CACHE = (time.monotonic(), "")
+    return ""
+
+
+def _subnet_candidates(limit: int = SUBNET_PROBE_LIMIT) -> list[str]:
+    """本机所在 /24 的邻居（排除自己），最多 ``limit`` 个。
+
+    排在网关后面，用来救「对端换了地址、又不在网关」这种最常见的家用/办公
+    网段漂移。截断到 16 个候选是有意的：这是**每条命令一次**的兜底，不是
+    全网扫描（主动发现走 ``discovery.scan_lan``）。
+    """
+    try:
+        from .discovery import local_hosts
+        hosts = local_hosts()
+    except Exception:  # noqa: BLE001 - 兜底路径，拿不到网段就跳过
+        return []
+    return [str(host) for host in hosts][:max(1, int(limit))]
+
+
+async def _sweep_candidates(ping, ident: dict, device_port: int,
+                            skip: set[str], timeout: float) -> list[tuple[str, int, dict]]:
+    """并发探测「默认网关 + 本机 /24 邻居」，返回所有正常应答。
+
+    总预算 :data:`SUBNET_PROBE_BUDGET_S`（并发，超时即取消），任何异常都当作
+    「这个候选不存在」。**探测结果只是地址**：调用方仍须用 HMAC challenge 证明
+    对端持有配对密钥才可信。
+    """
+    targets: list[str] = []
+    for ip in [_default_gateway(), *_subnet_candidates()]:
+        if ip and ip not in targets and ip not in skip:
+            targets.append(ip)
+    if not targets:
+        return []
+    ports = _probe_ports(device_port)
+
+    async def probe(ip: str, port: int):
+        try:
+            modal = await ping(ip, ident, port=port, device_port=device_port,
+                               timeout=timeout)
+        except Exception:  # noqa: BLE001 - try the next candidate
+            return None
+        if isinstance(modal, dict) and modal.get("fingerprint"):
+            return ip, port, modal
+        return None
+
+    tasks = [asyncio.ensure_future(probe(ip, port))
+             for ip in targets for port in ports]
+    done, pending = await asyncio.wait(tasks, timeout=SUBNET_PROBE_BUDGET_S)
+    for task in pending:
+        task.cancel()
+    with contextlib.suppress(Exception):
+        await asyncio.gather(*pending, return_exceptions=True)
+    answers: list[tuple[str, int, dict]] = []
+    for task in done:
+        with contextlib.suppress(Exception):
+            result = task.result()
+            if result:
+                answers.append(result)
+    return answers
+
+
+async def _confirm_peer(ip: str, port: int, fingerprint: str) -> bool:
+    """HMAC challenge：证明 ``ip:port`` 上的对端确实持有 ``fingerprint`` 的密钥。
+
+    返回 False 只在「对端有挑战路由但签名不对」时出现（冒充者）；没有密钥可挑
+    战（老配对）或挑战端点不可用（老版本 404 / 网络抖动）返回 True —— 那种情况
+    只能按旧配对降级，不能据此判死一个能应答的地址。
+    """
+    from .channel import verify_peer_signature
+
+    try:
+        verdict = await verify_peer_signature(ip, fingerprint, port=port)
+        if verdict is False:
+            print(f"[trust] HMAC challenge rejected at {ip}:{port} for "
+                  f"{fingerprint[:8]}: the host answers /ping_v2 with this "
+                  f"fingerprint but cannot sign — refusing to trust it",
+                  file=sys.stderr, flush=True)
+            return False
+        return True
+    except Exception:  # noqa: BLE001 - 挑战失败不等于地址不可信
+        return True
+
+
 async def resolve_target_async(store, ident: dict, to: str, *,
                                ping=None, device_port: int = DEVICE_PORT,
                                timeout: float = 2.0
@@ -291,11 +432,18 @@ async def resolve_target_async(store, ident: dict, to: str, *,
     continues. Never answers "unreachable" as "not-paired": the two failures
     need different fixes (network vs `flix pair`).
 
+    候选回退链（发现层，与鉴权层解耦）：原 ``ip:port`` -> 同机兄弟端口
+    （8891/18991）-> 默认网关（热点模式下手机常常就是网关）-> 本机 /24 子网
+    （最多 16 个候选、并发 300 ms 预算）。**「找到地址」不等于「信任」**：有这个
+    peer 的共享密钥时，任何候选命中后仍必须用 HMAC challenge 证明对方真的持有
+    密钥；挑战被拒说明是冒充者，按不可达处理。无密钥的老设备只允许基础通道。
+
     Returns (ip, port, fingerprint, status), status one of:
       "paired"         resolved row is already paired (no network probe)
       "address-drift"  peer proved a paired fingerprint at a new address
       "not-paired"     peer answered, but its fingerprint is not paired
-      "unreachable"    nobody answered /ping_v2 — pairing state is unknown
+      "unreachable"    nobody answered /ping_v2 (or the HMAC challenge was
+                       refused) — pairing state is unknown
       "no-device"      the target itself could not be resolved
     """
     ip, port, fp = resolve_target(store, to)
@@ -321,9 +469,22 @@ async def resolve_target_async(store, ident: dict, to: str, *,
             answered_port = candidate
             break
     if not peer_fp:
+        # 缓存地址连兄弟端口都不应答：退到「默认网关 + 本机 /24」的候选链。
+        # 只把**已配对**的指纹当成命中 —— 否则同网段随便一台未知设备就能把
+        # 一次解析变成 "not-paired"，用户看到的报错就指错了方向。
+        for hit_ip, hit_port, modal in await _sweep_candidates(
+                ping, ident, device_port, {ip}, timeout):
+            candidate_fp = str(modal.get("fingerprint") or "")
+            if candidate_fp and store.is_paired(candidate_fp):
+                ip, peer_fp, answered_port = hit_ip, candidate_fp, hit_port
+                break
+    if not peer_fp:
         return ip, port, fp, "unreachable"
     if not store.is_paired(peer_fp):
         return ip, answered_port, peer_fp, "not-paired"
+    # 鉴权层：找到地址不等于信任。有密钥就必须过 HMAC challenge。
+    if not await _confirm_peer(ip, answered_port, peer_fp):
+        return ip, answered_port, peer_fp, "unreachable"
     old = _remember_peer_address(store, peer_fp, ip, answered_port)
     return ip, answered_port, peer_fp, (
         "address-drift" if old and old != ip else "paired")

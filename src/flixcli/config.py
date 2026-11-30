@@ -60,6 +60,14 @@ CREATE TABLE IF NOT EXISTS pair_devices (
   code TEXT NOT NULL,
   insert_or_update_time INTEGER NOT NULL DEFAULT 0
 );
+-- 配对时交换的 256-bit 共享密钥（64 hex）。老配对没有这一行：那种 peer 只能走
+-- 「配对 + 来源地址一致」的旧路径，敏感通道（rdShell / PTY）在地址漂移时必须有
+-- 签名才放行。CREATE TABLE IF NOT EXISTS 保证老库原地升级。
+CREATE TABLE IF NOT EXISTS pair_secrets (
+  fingerprint TEXT NOT NULL PRIMARY KEY,
+  secret TEXT NOT NULL,
+  created INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS blocked_devices (
   device_id TEXT NOT NULL PRIMARY KEY,
   device_name TEXT,
@@ -172,6 +180,12 @@ class Store:
             self.con.execute(
                 "ALTER TABLE groups ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
         self.con.commit()
+        # 出站请求签名要知道「本机是谁、对端密钥是什么」，而 channel 的每个调用点
+        # 都只拿到 ip:port（那些文件不在本次改造的写范围里）。把最近创建的 Store
+        # 交给签名层：守护进程 / CLI / GUI 各只有一个，测试里是临时库。
+        with contextlib.suppress(Exception):
+            from . import secure_channel
+            secure_channel.configure_signing(self)
 
     # -- devices -------------------------------------------------------------
     def upsert_device(self, fingerprint: str, *, alias: str = "", device_model: str = "",
@@ -335,6 +349,34 @@ class Store:
             key = f"{secrets.randbelow(10000):04d}"
             self.set_pref("device_pair_key", key)
         return key
+
+    # -- 配对共享密钥（HMAC 请求签名） ----------------------------------------
+    def set_pair_secret(self, fingerprint: str, secret: str) -> None:
+        """存下与 ``fingerprint`` 的 256-bit 共享密钥（64 hex）。"""
+        if not fingerprint or not secret:
+            return
+        self.con.execute(
+            "INSERT INTO pair_secrets (fingerprint, secret, created)"
+            " VALUES (?,?,?) ON CONFLICT(fingerprint) DO UPDATE SET"
+            " secret=excluded.secret, created=excluded.created",
+            (str(fingerprint), str(secret), int(time.time())))
+        self.con.commit()
+
+    def pair_secret(self, fingerprint: str) -> str | None:
+        """``fingerprint`` 的共享密钥；老配对（无密钥）返回 None。"""
+        row = self.con.execute(
+            "SELECT secret FROM pair_secrets WHERE fingerprint=?",
+            (str(fingerprint),)).fetchone()
+        return row[0] if row and row[0] else None
+
+    def pair_secret_stats(self) -> dict[str, int]:
+        """``{"paired", "withSecret", "legacy"}``：doctor 那一行用。"""
+        paired = self.con.execute("SELECT COUNT(*) FROM pair_devices").fetchone()[0]
+        with_secret = self.con.execute(
+            "SELECT COUNT(*) FROM pair_secrets s JOIN pair_devices p"
+            " ON p.fingerprint = s.fingerprint").fetchone()[0]
+        return {"paired": int(paired or 0), "withSecret": int(with_secret or 0),
+                "legacy": int((paired or 0) - (with_secret or 0))}
 
     # -- bubbles -------------------------------------------------------------
     def add_text_bubble(self, bubble_id: str, from_dev: str, to_dev: str,

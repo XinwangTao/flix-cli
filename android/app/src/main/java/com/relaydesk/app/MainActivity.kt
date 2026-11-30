@@ -193,6 +193,7 @@ class MainActivity : Activity() {
         store = Store(this)
         fingerprint = Identity.fingerprint(this)
         alias = Identity.alias(this)
+        installSigning()
         buildUi()
         restoreAfterRecreate()
         RelayService.start(this)
@@ -202,6 +203,17 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
         }
         handleDeepLink(intent)
+    }
+
+    /**
+     * 装好签名上下文：发给**有共享密钥的 peer** 的请求带 HMAC 头，旧配对不带。
+     * RelayService 也会装同一份（服务先起时 Activity 还没 onCreate），幂等。
+     */
+    private fun installSigning() {
+        ChannelClient.signing = object : ChannelClient.Signing {
+            override fun myFingerprint(): String = fingerprint
+            override fun secretFor(peerFp: String): String? = store.pairSecret(peerFp)
+        }
     }
 
     override fun onStart() {
@@ -286,7 +298,8 @@ class MainActivity : Activity() {
                 }
                 "settings" -> {
                     openSettings()
-                    android.util.Log.i("RelayDeskProbe", "settings")
+                    android.util.Log.i("RelayDeskProbe", "settings: secrets=" +
+                        store.pairSecretCount() + " legacy=" + store.legacyPairCount())
                 }
                 // 手机 -> 电脑的真实文件传输：不需要文件选择器，也不需要点屏幕。
                 // 用法：am start ... -e rdProbe sendfile -e peer <指纹>
@@ -1571,9 +1584,10 @@ class MainActivity : Activity() {
         val intent = Wire.groupSyncIntent(fingerprint, gid, name, members, rev)
         Thread {
             var failed = 0
-            for ((_, ip, port) in targets) {
+            for ((fpTarget, ip, port) in targets) {
                 try {
-                    ChannelClient.postIntent(ip, port, intent, timeoutMs = 5000)
+                    ChannelClient.postIntent(ip, port, intent, timeoutMs = 5000,
+                        peerFp = fpTarget)
                 } catch (_: Exception) {
                     // Offline, unpaired (400) or an official client answering
                     // 500. The local snapshot stands and the next change ships
@@ -1936,11 +1950,13 @@ class MainActivity : Activity() {
         refreshDevices()
         Thread {
             try {
-                val (code, msg) = ChannelClient.postIntent(ip, port,
-                    Wire.pairIntent(fingerprint, fp, verifyCode))
+                val reply = ChannelClient.postIntent(ip, port,
+                    Wire.pairIntent(fingerprint, fp, verifyCode, requestSecret = true),
+                    peerFp = fp)
                 mainHandler.post {
-                    if (code == 0) {
+                    if (reply.code == 0) {
                         store.addPair(fp, myKey)
+                        val hasSecret = rememberPairSecret(fp, reply.raw)
                         if (modelBase.isNotEmpty()) {
                             prefs.edit()
                                 .putString("model_base", modelBase)
@@ -1948,12 +1964,14 @@ class MainActivity : Activity() {
                                 .putString("model_peer", fp)
                                 .apply()
                             toast("已配对并写入模型网关：$modelBase")
-                        } else toast("已配对 $msg")
+                        } else if (hasSecret) {
+                            toast("已配对 · 已建立共享密钥")
+                        } else toast("已配对（旧设备，未建立密钥）")
                         refreshDevices()
                         resyncGroupsTo(fp)
                         store.devices().firstOrNull { it.optString("fingerprint") == fp }
                             ?.let { openChat(it) }
-                    } else toast("配对被拒：$msg")
+                    } else toast("配对被拒：${reply.message}")
                 }
             } catch (e: Exception) {
                 mainHandler.post { toast("配对失败：${e.message}") }
@@ -2534,25 +2552,43 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /**
+     * 配对回执里可能带共享密钥（协议 v1：`{0: success, secret: <64hex>}`）。
+     * 存下来 = 这台设备以后必须签名；拿不到 = 旧设备，继续走兼容路径。
+     * 密钥绝不进 toast / logcat 明文，只记「已建立/未建立」。
+     */
+    private fun rememberPairSecret(peerFp: String, replyText: String): Boolean {
+        val secret = Secure.extractSecret(replyText) ?: return false
+        store.setPairSecret(peerFp, secret)
+        android.util.Log.i("RD", "pair secret stored fp=$peerFp")
+        return true
+    }
+
     private fun pairCurrent() {
         val peer = requirePeer() ?: return
         val target = resolve(peer) ?: run { toast("对端无地址"); return }
         val myKey = store.ownPairKey(prefs)
+        val peerFp = peer.optString("fingerprint")
         Thread {
             try {
-                val (code, msg) = ChannelClient.postIntent(target.first, target.second,
-                    Wire.pairIntent(fingerprint, peer.optString("fingerprint"), myKey))
+                val reply = ChannelClient.postIntent(target.first, target.second,
+                    Wire.pairIntent(fingerprint, peerFp, myKey, requestSecret = true),
+                    peerFp = peerFp)
                 mainHandler.post {
-                    if (code == 0) {
-                        store.addPair(peer.optString("fingerprint"), myKey)
+                    if (reply.code == 0) {
+                        store.addPair(peerFp, myKey)
                         pairButton.visibility = View.GONE
-                        toast("已配对 $msg")
-                        resyncGroupsTo(peer.optString("fingerprint"))
-                    } else if (code == 301) {
+                        if (rememberPairSecret(peerFp, reply.raw)) {
+                            toast("已配对 · 已建立共享密钥")
+                        } else {
+                            toast("已配对（旧设备，未建立密钥）")
+                        }
+                        resyncGroupsTo(peerFp)
+                    } else if (reply.code == 301) {
                         // The desktop asks its operator; confirmation arrives
                         // later as confirmPairDevice, not in this reply.
                         toast("已请求配对，等待对方确认")
-                    } else toast("配对被拒：$msg")
+                    } else toast("配对被拒：${reply.message}")
                 }
             } catch (e: Exception) {
                 mainHandler.post { toast("配对失败：${e.message}") }
@@ -2642,7 +2678,7 @@ class MainActivity : Activity() {
                 // 缓存里的端口被另一个产品占了就会一直打到错的地方。桌面端
                 // routing.deliver_with_repair() 是同一策略（缓存优先、失败才修）。
                 if (attempt == 1 && peerFp.isNotEmpty()) {
-                    val live = reprobePeer(targetIp, targetPort, peerFp)
+                    val live = reprobePeer(targetIp, targetPort, peerFp).target
                     if (live != null) {
                         targetIp = live.first
                         targetPort = live.second
@@ -2653,39 +2689,61 @@ class MainActivity : Activity() {
         return false
     }
 
+    /** 重探结果：target 非空 = 已用密钥证明的入口；note 是失败时的可诊断原因。 */
+    private class PeerProbe(val target: Pair<String, Int>?, val note: String)
+
     /**
-     * 向地址核实真实身份与端口；命中期望指纹时把结果写回设备表。
+     * 向候选入口核实「这台机器确实是持有该 peer 共享密钥的那台」。
      *
-     * 缓存里的 ip:port 连不上时，同一台对端往往在别的入口上还在：同机两个产品
-     * 互占 8891/18991（兄弟端口），以及 USB/adb 转发用的回环 127.0.0.1。所以
-     * 按「原地址优先、回环兜底」逐个 ping_v2，谁报出期望指纹就以「答话的
-     * ip:port」为准（写回 store 供下次直接命中，不再每次重试都探测）。
+     * 旧实现靠 `/ping_v2` 自报 fingerprint 判定，那是**自报身份**：fingerprint
+     * 在 announce 上公开，同网段谁都能答出目标指纹。现在只有拿得出共享密钥的
+     * 对端才算证明：POST `/rd/v1/challenge`（空 body + 签名头），200 且返回的
+     * `fingerprint == wantFp` 才算命中，才写回设备表。
+     *
+     * 旧配对（无 secret）无法在网络层证明身份 —— 不做「凭自报指纹换地址」的
+     * 盲修，直接返回需要重新配对的原因。
      */
     private fun reprobePeer(ip: String, port: Int, wantFp: String,
-                            alsoLoopback: Boolean = false): Pair<String, Int>? {
+                            alsoLoopback: Boolean = false): PeerProbe {
+        if (store.pairSecret(wantFp) == null) {
+            return PeerProbe(null,
+                "旧配对没有共享密钥，无法重新证明身份；请重新配对以升级到签名身份")
+        }
         val sibling = if (port == Wire.DEVICE_PORT) 18991 else Wire.DEVICE_PORT
         val ports = listOf(port, sibling).filter { it in 1..65535 }.distinct()
         val ips = if (alsoLoopback) listOf(ip, "127.0.0.1").distinct() else listOf(ip)
+        var lastError = "没有候选入口答话"
         for (candidateIp in ips) {
             for (candidatePort in ports) {
                 try {
-                    val modal = ChannelClient.pingV2(candidateIp, candidatePort,
-                        fingerprint, alias, Runtime.servicePort, timeoutMs = 1500)
-                    if (modal.optString("fingerprint") != wantFp) continue
+                    val reply = ChannelClient.challenge(candidateIp, candidatePort,
+                        wantFp, timeoutMs = 1500)
+                    val answered = reply.optString("fingerprint")
+                    if (answered != wantFp) {
+                        lastError = "$candidateIp:$candidatePort 答的是 $answered"
+                        continue
+                    }
                     // 以「答话的端口」为准：经 adb 转发时对端自报的端口可能
                     // 转发不到，实际连通的入口才是这台手机能用的入口。
-                    store.upsertDevice(wantFp, modal.optString("alias"),
-                        modal.optString("deviceModel"), candidatePort,
-                        modal.optInt("version"), candidateIp, modal.optString("os"))
-                    android.util.Log.i("RD", "reprobe: $ip:$port ->" +
+                    val row = store.device(wantFp)
+                    store.upsertDevice(wantFp,
+                        row?.optString("alias").orEmpty(),
+                        row?.optString("deviceModel").orEmpty(), candidatePort,
+                        row?.optInt("version") ?: 0, candidateIp,
+                        row?.optString("os").orEmpty())
+                    android.util.Log.i("RD", "reprobe(challenge): $ip:$port ->" +
                         " $candidateIp:$candidatePort fp=${wantFp.take(8)}")
-                    return candidateIp to candidatePort
-                } catch (_: Exception) {
-                    // 这个候选没答话，试下一个
+                    return PeerProbe(candidateIp to candidatePort, "")
+                } catch (e: Exception) {
+                    lastError = "$candidateIp:$candidatePort" +
+                        " ${e.javaClass.simpleName}: ${e.message}"
+                    // 这个候选没答话/没通过 challenge，试下一个
                 }
             }
         }
-        return null
+        android.util.Log.e("RD", "reprobe(challenge) FAILED fp=${wantFp.take(8)}" +
+            " from $ip:$port: $lastError")
+        return PeerProbe(null, "签名核实未命中（$lastError）")
     }
 
     private fun retryText(msg: JSONObject) {
@@ -3182,6 +3240,10 @@ class MainActivity : Activity() {
         addRow("名称", alias) { editAliasDialog() }
         addRow("设备号", fingerprint.take(8)) { copyText(fingerprint) }
         addRow("配对二维码", "查看 ›") { showQrDialog() }
+        // 身份层诊断：有密钥的配对必须签名，旧配对（无密钥）走兼容路径。
+        addRow("共享密钥", secretSummaryLabel(),
+            valueColor = if (store.legacyPairCount() > 0) getColor(R.color.textMuted)
+                         else getColor(R.color.accent)) { showSecretSummaryDialog() }
 
         addSection("模型网关")
         val gatewayBase = prefs.getString("model_base", "").orEmpty()
@@ -3221,6 +3283,45 @@ class MainActivity : Activity() {
     }
 
     // ---------- channel state (settings) ----------
+
+    /** 设置页「共享密钥」一行：已建密钥的配对 / 仍是旧协议的配对。 */
+    private fun secretSummaryLabel(): String {
+        val withKey = store.pairSecretCount()
+        val legacy = store.legacyPairCount()
+        if (withKey == 0 && legacy == 0) return "尚无配对"
+        return "已建密钥 $withKey · 旧配对 $legacy"
+    }
+
+    /**
+     * 身份层诊断：有 secret 的 peer 签名请求才被信任；旧配对没有 secret，
+     * 只保留「来源地址与记录一致」的普通调用，地址一变就必须重新配对。
+     * 这里列出哪些设备还是旧配对，方便一台一台重新配对升级。
+     */
+    private fun showSecretSummaryDialog() {
+        val withKey = store.pairSecretCount()
+        val legacy = store.legacyPairCount()
+        val legacyNames = store.devices()
+            .filter { it.optString("fingerprint").isNotEmpty() }
+            .filter { store.isPaired(it.optString("fingerprint")) }
+            .filter { !store.hasPairSecret(it.optString("fingerprint")) }
+            .map { it.optString("alias").ifEmpty { it.optString("fingerprint").take(8) } }
+            .distinct()
+        val body = buildString {
+            append("已建立共享密钥：$withKey 台\n")
+            append("旧配对（无密钥）：$legacy 台\n\n")
+            append("有密钥的设备：所有请求带 HMAC 签名，来源不可伪造；")
+            append("地址漂移直接按签名写回，不再相信自报的 fingerprint。\n")
+            if (legacyNames.isNotEmpty()) {
+                append("\n旧配对设备：").append(legacyNames.joinToString("、"))
+                append("\n与它们重新配对一次即可升级到签名身份。")
+            }
+        }
+        AlertDialog.Builder(this, dlgTheme())
+            .setTitle("共享密钥")
+            .setMessage(body)
+            .setPositiveButton("关闭", null)
+            .show()
+    }
 
     /**
      * 通道四态文案。顺序照桌面设置页的教训：先看服务在不在，再看端口在不在听，
@@ -3495,13 +3596,15 @@ class MainActivity : Activity() {
      *
      * 与文本发送同一套策略（[postTextWithRetry]：缓存优先、失败才修，对齐桌面
      * routing.deliver_with_repair）：第一轮用设备表里的地址；失败后向该地址、
-     * 兄弟端口和回环 127.0.0.1 做一次 /ping_v2 核实（对端自报指纹必须匹配），
-     * 命中就把真实入口写回设备表并重试一次。仍失败时把试过的入口和最后错误
+     * 兄弟端口和回环 127.0.0.1 逐个做 `/rd/v1/challenge`（空 body + 共享密钥
+     * 签名），**只有验签通过且返回 fingerprint == 目标 peer** 才算命中，命中
+     * 就把真实入口写回设备表并重试一次。旧配对（无密钥）证明不了身份 —— 不做
+     * 自报指纹的盲修，直接报「需要重新配对」。仍失败时把试过的入口和最后错误
      * 一起带回，而不是只留一句「Failed to connect to …」。
      */
     private fun deliverFileWithRepair(peerFp: String, ip0: String, port0: Int,
                                       rid: String, sendName: String, mime: String,
-                                      file: java.io.File,
+                                      file: java.io.File, groupId: String = "",
                                       onProgress: ((Long) -> Unit)? = null): FileSendOutcome {
         val size = file.length()
         var ip = ip0
@@ -3514,11 +3617,11 @@ class MainActivity : Activity() {
             attempt++
             try {
                 ChannelClient.postBubble(ip, port,
-                    Wire.fileBubble(fingerprint, peerFp, rid, sendName, mime, size),
+                    Wire.fileBubble(fingerprint, peerFp, rid, sendName, mime, size, groupId),
                     timeoutMs = if (attempt == 1) 8000 else 5000)
                 java.io.FileInputStream(file).use { input ->
                     ChannelClient.uploadFile(ip, port, rid, sendName, size, input,
-                        onProgress = onProgress)
+                        peerFp = peerFp, onProgress = onProgress)
                 }
                 android.util.Log.i("RD", "file delivered $rid -> $ip:$port" +
                     " (attempt=$attempt)")
@@ -3528,18 +3631,20 @@ class MainActivity : Activity() {
                 android.util.Log.e("RD", "file send attempt=$attempt" +
                     " to $ip:$port failed: $lastError")
                 if (attempt == 1 && peerFp.isNotEmpty()) {
-                    // 只修一次：核实到对端才值得再试；核实未命中就带着原因失败。
-                    val live = reprobePeer(ip, port, peerFp, alsoLoopback = true)
+                    // 只修一次：必须用共享密钥证明过对端才值得再试；证明不了
+                    // 就带着原因失败（不再凭 ping_v2 自报的 fingerprint 换地址）。
+                    val probe = reprobePeer(ip, port, peerFp, alsoLoopback = true)
+                    val live = probe.target
                     if (live == null) {
-                        verifyNote = "ping_v2 核实未命中（原地址/兄弟端口/回环都没答出该指纹），不再盲试"
+                        verifyNote = probe.note
                         break
                     } else if (live.first == ip && live.second == port) {
-                        verifyNote = "核实命中但入口未变（可能是瞬时故障）"
+                        verifyNote = "签名核实命中但入口未变（可能是瞬时故障）"
                     } else {
                         ip = live.first
                         port = live.second
                         tried.add("$ip:$port")
-                        verifyNote = "核实后改投 $ip:$port（设备表已更新）"
+                        verifyNote = "签名核实后改投 $ip:$port（设备表已更新）"
                     }
                 }
             }
@@ -3626,32 +3731,41 @@ class MainActivity : Activity() {
                         fileSize = sendSize, status = 1,
                         filePath = localFile.absolutePath)
                     mainHandler.post { refreshMessages() }
+                    // 群聊文件与单聊共用同一条 repair 链：原地址 → 兄弟端口
+                    // (8891/18991) → 127.0.0.1 回环，每一步都要求对端用共享
+                    // 密钥通过 /rd/v1/challenge 验签、且返回的 fingerprint ==
+                    // 目标成员指纹，才写回并重试一次；旧配对无密钥则要求重新配对。
                     val targets = groupTargets(gid)
                     var delivered = 0
+                    val failures = mutableListOf<String>()
                     for ((fp, ip, port) in targets) {
-                        try {
-                            ChannelClient.postBubble(ip, port,
-                                Wire.fileBubble(fingerprint, fp, newRid, sendName, mime,
-                                    sendSize, gid))
-                            java.io.FileInputStream(localFile).use { input ->
-                                ChannelClient.uploadFile(ip, port, newRid, sendName,
-                                    sendSize, input) { sent ->
-                                    live[newRid] = JSONObject().put("rid", newRid)
-                                        .put("got", sent).put("total", sendSize)
-                                        .put("done", sent >= sendSize)
-                                    mainHandler.post { refreshMessages() }
-                                }
-                            }
+                        val outcome = deliverFileWithRepair(fp, ip, port, newRid,
+                            sendName, mime, localFile, groupId = gid) { sent ->
+                            live[newRid] = JSONObject().put("rid", newRid)
+                                .put("got", sent).put("total", sendSize)
+                                .put("done", sent >= sendSize)
+                            mainHandler.post { refreshMessages() }
+                        }
+                        if (outcome.ok) {
                             delivered++
-                        } catch (_: Exception) {
-                            // one unreachable member must not abort the rest
+                        } else {
+                            // 一位成员不可达不影响其余成员；失败原因要带回去。
+                            failures.add("${fp.take(8)}: ${outcome.detail}")
+                            android.util.Log.e("RD", "group file -> ${fp.take(8)}" +
+                                " failed: ${outcome.detail}")
                         }
                     }
                     val ok = delivered > 0
                     store.setMessageStatus(newRid, if (ok) 0 else 2)
                     mainHandler.post {
                         refreshMessages(); refreshGroups()
-                        toast(if (ok) "文件已发送给 $delivered 位成员" else "没有在线成员，文件未送达")
+                        toast(when {
+                            targets.isEmpty() -> "没有在线成员，文件未送达"
+                            !ok -> "文件未送达（${failures.first()}）"
+                            failures.isNotEmpty() -> "文件已发送给 $delivered/${targets.size}" +
+                                " 位成员；未送达：${failures.first()}"
+                            else -> "文件已发送给 $delivered 位成员"
+                        })
                     }
                     return@Thread
                 }

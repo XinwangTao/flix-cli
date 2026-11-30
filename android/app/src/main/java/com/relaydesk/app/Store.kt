@@ -8,7 +8,7 @@ import org.json.JSONObject
 
 /** Local state: devices, pairing trust, groups and chat history. */
 class Store(context: Context) :
-    SQLiteOpenHelper(context, "relaydesk.db", null, 5) {
+    SQLiteOpenHelper(context, "relaydesk.db", null, 6) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE devices(
@@ -31,6 +31,10 @@ class Store(context: Context) :
             pinned INTEGER NOT NULL DEFAULT 0)""")
         db.execSQL("""CREATE TABLE group_members(
             group_id TEXT, fingerprint TEXT, PRIMARY KEY(group_id, fingerprint))""")
+        // 配对时交换的共享密钥（协议 v1）。没有这一行的配对 = 旧设备（legacy），
+        // 继续走「配对 + 地址自愈」旧行为；有这一行的 peer 必须请求签名。
+        db.execSQL("""CREATE TABLE pair_secrets(
+            fingerprint TEXT PRIMARY KEY, secret TEXT NOT NULL, created INTEGER)""")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -54,6 +58,11 @@ class Store(context: Context) :
         if (oldVersion < 5) {
             // Conversation pinning (v2D). Additive, so a re-run is harmless.
             db.execSQL("ALTER TABLE groups ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 6) {
+            // 共享密钥身份层（协议 v1）：旧配对没有这一行，按 legacy 兼容处理。
+            db.execSQL("""CREATE TABLE IF NOT EXISTS pair_secrets(
+                fingerprint TEXT PRIMARY KEY, secret TEXT NOT NULL, created INTEGER)""")
         }
     }
 
@@ -144,6 +153,11 @@ class Store(context: Context) :
                 " SELECT ?, code, paired_at FROM pairs WHERE fingerprint=?",
                 arrayOf(newFp, oldFp))
             db.execSQL("DELETE FROM pairs WHERE fingerprint=?", arrayOf(oldFp))
+            // 共享密钥跟着指纹走：同一台机器重建身份后仍是同一台设备。
+            db.execSQL("INSERT OR REPLACE INTO pair_secrets(fingerprint, secret, created)" +
+                " SELECT ?, secret, created FROM pair_secrets WHERE fingerprint=?",
+                arrayOf(newFp, oldFp))
+            db.execSQL("DELETE FROM pair_secrets WHERE fingerprint=?", arrayOf(oldFp))
             db.execSQL("INSERT OR IGNORE INTO group_members(group_id, fingerprint)" +
                 " SELECT group_id, ? FROM group_members WHERE fingerprint=?",
                 arrayOf(newFp, oldFp))
@@ -167,6 +181,47 @@ class Store(context: Context) :
         writableDatabase.insertWithOnConflict("pairs", null, v,
             SQLiteDatabase.CONFLICT_REPLACE)
     }
+
+    // ---------- 共享密钥（协议 v1） ----------
+
+    private fun isSecretHex(s: String?): Boolean =
+        s != null && s.length == 64 &&
+            s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    /** 保存「对某个 fingerprint 的共享密钥」；同一 peer 再配对时覆盖。 */
+    fun setPairSecret(fp: String, secret: String) {
+        if (fp.isEmpty() || !isSecretHex(secret)) return
+        val v = ContentValues().apply {
+            put("fingerprint", fp)
+            put("secret", secret.lowercase(java.util.Locale.US))
+            put("created", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("pair_secrets", null, v,
+            SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /** null = 旧配对（没有密钥），调用方走 legacy 兼容路径。 */
+    fun pairSecret(fp: String): String? =
+        readableDatabase.rawQuery(
+            "SELECT secret FROM pair_secrets WHERE fingerprint=?", arrayOf(fp)).use { c ->
+            if (c.moveToFirst()) c.getString(0)?.takeIf { isSecretHex(it) } else null
+        }
+
+    fun hasPairSecret(fp: String): Boolean = pairSecret(fp) != null
+
+    /** 已有共享密钥的配对数量。 */
+    fun pairSecretCount(): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM pair_secrets", null).use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+
+    /** 仍是旧协议（配对了但没有密钥）的数量。 */
+    fun legacyPairCount(): Int =
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM pairs p WHERE NOT EXISTS" +
+            " (SELECT 1 FROM pair_secrets s WHERE s.fingerprint=p.fingerprint)",
+            null).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
     fun ownPairKey(prefs: android.content.SharedPreferences): String =
         prefs.getString("device_pair_key", null) ?: java.util.UUID.randomUUID().toString()

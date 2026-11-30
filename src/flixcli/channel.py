@@ -14,6 +14,7 @@ from typing import Any
 import aiohttp
 
 from . import DEVICE_PORT, model
+from . import secure_channel
 from .model import dumps
 
 
@@ -22,6 +23,24 @@ class PeerError(Exception):
         super().__init__(f"{kind}: {detail}")
         self.kind = kind
         self.detail = detail
+
+
+def _signed_headers(ip: str, port: int, method: str, path: str,
+                    body: bytes | str | None, base: dict | None = None,
+                    peer_fp: str = "") -> dict:
+    """合上 HMAC 签名头；该 peer 没有共享密钥时保持原样（旧路径）。
+
+    ``peer_fp`` 是收件人指纹（载荷里已知时优先）：地址漂移的现场「地址 -> 指纹」
+    缓存恰恰是错的，只按地址反查会签不出来。
+
+    签名层自己承担「查不到密钥 / 算不出来」的所有异常：一条发不出去的签名头
+    不应该让消息本身失败 —— 对端会按旧配对处理它。
+    """
+    headers = dict(base or {})
+    with_headers = secure_channel.outbound_headers(ip, port, method, path, body,
+                                                   peer_fp=peer_fp)
+    headers.update(with_headers)
+    return headers
 
 
 def _error_detail(status: int, text: str) -> str:
@@ -49,10 +68,15 @@ async def post_bubble(ip: str, bubble: dict, port: int = DEVICE_PORT,
                       timeout: float = 8.0) -> str:
     """Send a bubble; returns the response text ('received bubble')."""
     url = f"http://{ip}:{port}/bubble"
+    body = dumps(bubble)
     try:
         async with aiohttp.ClientSession() as s:
-            async with s.post(url, data=dumps(bubble),
-                              headers={"Content-Type": "application/json"},
+            async with s.post(url, data=body,
+                              headers=_signed_headers(ip, port, "POST", "/bubble",
+                                                      body,
+                                                      {"Content-Type":
+                                                       "application/json"},
+                                                      peer_fp=str(bubble.get("to") or "")),
                               timeout=aiohttp.ClientTimeout(total=timeout)) as r:
                 text = (await r.text()).strip()
                 if r.status != 200:
@@ -68,10 +92,17 @@ async def post_intent(ip: str, intent: dict, port: int = DEVICE_PORT,
                       timeout: float = 8.0) -> str:
     """Send a TransIntent; official success body is the literal `{0: success}`."""
     url = f"http://{ip}:{port}/intent"
+    body = dumps(intent)
+    extra = intent.get("extra")
+    peer_fp = str((extra or {}).get("to") or "") if isinstance(extra, dict) else ""
     try:
         async with aiohttp.ClientSession() as s:
-            async with s.post(url, data=dumps(intent),
-                              headers={"Content-Type": "application/json"},
+            async with s.post(url, data=body,
+                              headers=_signed_headers(ip, port, "POST", "/intent",
+                                                      body,
+                                                      {"Content-Type":
+                                                       "application/json"},
+                                                      peer_fp=peer_fp),
                               timeout=aiohttp.ClientTimeout(total=timeout)) as r:
                 text = await r.text()
                 if r.status != 200:
@@ -131,11 +162,22 @@ async def pair_device(ip: str, my_fp: str, peer_fp: str, peer_code: str,
 
     Official replies are Dart map toString (`{0: success}`,
     `{301: pair Device Null}`, `{302: device not match ...}`).
+
+    我们的扩展：请求里带 ``extra.rdSecret=true``，接受方在成功响应体里追加
+    ``secret: <64 hex>``（Dart map 里多一个键，旧解析器仍得 code=0）。拿到就
+    存进 ``pair_secrets``，之后这个 peer 的请求一律带 HMAC 签名。官方客户端
+    忽略未知 extra 键，响应体仍是逐字的 `{0: success}`。
     """
     url = f"http://{ip}:{port}/intent"
-    body = dumps(model.pair_intent(my_fp, peer_fp, peer_code, action=action,
-                                   auto=auto))
+    request = model.pair_intent(my_fp, peer_fp, peer_code, action=action,
+                                auto=auto)
+    extra = request.get("extra")
+    if isinstance(extra, dict):
+        extra[secure_channel.PAIR_EXTRA_WANT_SECRET] = True
+    body = dumps(request)
     try:
+        # 配对是信任的**建立**过程：此时还没有共享密钥可签，所以不带签名头。
+        # 已有密钥的 re-pair 同样走这里，签名与否都不影响握手。
         async with aiohttp.ClientSession() as s:
             async with s.post(url, data=body,
                               headers={"Content-Type": "application/json"},
@@ -143,6 +185,9 @@ async def pair_device(ip: str, my_fp: str, peer_fp: str, peer_code: str,
                 text = await r.text()
                 if r.status != 200:
                     raise PeerError("rejected", f"HTTP {r.status} {text.strip()}")
+                secret = secure_channel.extract_secret(text, r.headers)
+                if secret:
+                    secure_channel.remember_peer_secret(peer_fp, secret)
                 return model.parse_intent_reply(text)
     except asyncio.TimeoutError:
         raise PeerError("timeout", url)
@@ -150,14 +195,46 @@ async def pair_device(ip: str, my_fp: str, peer_fp: str, peer_code: str,
         raise PeerError("unreachable", f"{url}: {e}")
 
 
+async def verify_peer_signature(ip: str, peer_fp: str, port: int = DEVICE_PORT,
+                                timeout: float = 2.0) -> bool | None:
+    """HMAC challenge：``POST /rd/v1/challenge``（空 body + 签名头）。
+
+    返回 True=对端用共享密钥证明了身份；False=对端有这条路由但签名不对（冒充）；
+    None=没有该 peer 的密钥，或对端是老版本（404，没有挑战路由）——两种都只能
+    按旧配对降级，不能当作「已证明」。
+    """
+    if not secure_channel.peer_secret(peer_fp):
+        return None
+    url = f"http://{ip}:{port}/rd/v1/challenge"
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(
+                    url, data=b"",
+                    headers=_signed_headers(ip, port, "POST",
+                                            "/rd/v1/challenge", b"",
+                                            {"Content-Type": "application/json"},
+                                            peer_fp=peer_fp),
+                    timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                if r.status == 200:
+                    return True
+                if r.status == 404:
+                    return None
+                return False
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return False
+
+
 async def post_json(ip: str, path: str, payload: dict, port: int = DEVICE_PORT,
                     timeout: float = 6.0) -> dict:
     """Generic JSON POST to a device channel endpoint; returns parsed JSON."""
     url = f"http://{ip}:{port}{path}"
+    body = dumps(payload)
     try:
         async with aiohttp.ClientSession() as s:
-            async with s.post(url, data=dumps(payload),
-                              headers={"Content-Type": "application/json"},
+            async with s.post(url, data=body,
+                              headers=_signed_headers(ip, port, "POST", path, body,
+                                                      {"Content-Type":
+                                                       "application/json"}),
                               timeout=aiohttp.ClientTimeout(total=timeout)) as r:
                 text = await r.text()
                 if r.status != 200:

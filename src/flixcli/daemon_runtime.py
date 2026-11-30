@@ -111,6 +111,33 @@ async def clip_sync_loop(store, ident: dict, state: dict,
                   file=sys.stderr, flush=True)
 
 
+def start_periodic_announce(tasks: list[asyncio.Task], announce: bool,
+                            disc, ident: dict, device_port: int,
+                            interval: float = 30.0) -> bool:
+    """按开关创建周期公告任务；`--no-announce` 时什么都不建、返回 False。
+
+    隔离实例（`flix serve --no-announce`）以前只跳过启动时那几次公告，30 秒
+    循环仍无条件 create_task，于是照样往生产局域网广播、把设备行漏写进生产库。
+    把「建不建」和「建什么」放在一起，单测可以直接断言「没建任务、没广播」。
+    """
+    if not announce:
+        return False
+
+    async def announce_loop() -> None:
+        # Official clients only announce at startup; peers that come online
+        # later (fresh app installs, replugged machines) would never learn us.
+        # A short re-burst every 30s keeps discovery symmetric at zero cost.
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await asyncio.to_thread(disc.announce, ident, 2, device_port)
+        except asyncio.CancelledError:
+            pass
+
+    tasks.append(asyncio.create_task(announce_loop()))
+    return True
+
+
 async def run_daemon(store, ident, device_port: int, api_port: int,
                      announce: bool = True, clip_sync: bool = True,
                      web_port: int = 0, multicast_if: str | None = None,
@@ -474,19 +501,10 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         print("[flixd] clipboard sync enabled for paired devices",
               file=sys.stderr)
 
-    async def announce_loop() -> None:
-        # Official clients only announce at startup; peers that come online
-        # later (fresh app installs, replugged machines) would never learn us.
-        # A short re-burst every 30s keeps discovery symmetric at zero cost.
-        try:
-            while True:
-                await asyncio.sleep(30)
-                await asyncio.to_thread(disc.announce, ident, 2, device_port)
-        except asyncio.CancelledError:
-            pass
-
-    tasks.append(asyncio.create_task(announce_loop()))
-    print("[flixd] periodic announce every 30s", file=sys.stderr, flush=True)
+    # --no-announce / 隔离实例：连周期广播任务一起不建（以前只跳过了启动那几次，
+    # 30 秒循环照常广播，于是 `--no-announce` 是个空开关）。
+    if start_periodic_announce(tasks, announce, disc, ident, device_port):
+        print("[flixd] periodic announce every 30s", file=sys.stderr, flush=True)
 
     async def startup_scan() -> None:
         # 常驻扫描：官方客户端只在启动时公告一次，且不回答任何探测；只扫

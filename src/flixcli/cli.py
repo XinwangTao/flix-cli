@@ -194,7 +194,8 @@ async def cmd_shell(args) -> int:
                 print(f"[flix] {drift_note}", file=sys.stderr, flush=True)
         if getattr(args, "pty", False):
             return await _pty_client(ip, port or args.port,
-                                     ident["fingerprint"], args.shell)
+                                     ident["fingerprint"], args.shell,
+                                     peer_fp=fp)
         intent = shell_intent(ident["fingerprint"], fp, uuid.uuid4().hex,
                               command, args.timeout)
         # GUI 启动 `serve` 时优先用 8891，只有 8891 被占用才退回 18991
@@ -333,20 +334,29 @@ def _read_keys() -> bytes | None:
     return os.read(sys.stdin.fileno(), 1024)
 
 
-async def _pty_client(ip: str, port: int, my_fp: str, shell_name: str) -> int:
-    """Interactive terminal: local raw console <-> remote ConPTY over WebSocket."""
+async def _pty_client(ip: str, port: int, my_fp: str, shell_name: str,
+                      peer_fp: str = "") -> int:
+    """Interactive terminal: local raw console <-> remote ConPTY over WebSocket.
+
+    ``/shell/pty`` 是**敏感通道**：该 peer 有共享密钥时服务端只认 HMAC 签名，
+    所以升级请求必须带签名头（规范串里的 method=GET、path=/shell/pty、空 body）。
+    没有密钥的老配对不会因此被拒（服务端降级为「配对 + 来源地址一致」）。
+    """
     import aiohttp
+    from . import secure_channel
 
     cols, rows = _term_cols_rows()
     query = urllib.parse.urlencode({"from": my_fp, "sid": uuid.uuid4().hex,
                                     "cols": cols, "rows": rows,
                                     "shell": shell_name})
     url = f"http://{ip}:{port}/shell/pty?{query}"
+    headers = secure_channel.outbound_headers(ip, port, "GET", "/shell/pty",
+                                              b"", peer_fp=peer_fp)
     loop = asyncio.get_running_loop()
     with _ConsoleRaw():
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.ws_connect(url, timeout=20,
+                async with session.ws_connect(url, timeout=20, headers=headers,
                                               max_msg_size=8 * 1024 * 1024) as ws:
                     stop = asyncio.Event()
 
@@ -1626,6 +1636,16 @@ def _models_doctor(store, args) -> int:
             "如果手机突然全部 401，多半就是这个原因；旧文件留作取证")
     else:
         add("配置完整性", True, "配置文件可正常解析")
+
+    # 配对密钥（HMAC 请求签名）：新配对在成功时交换 256-bit 共享密钥，之后每个
+    # 请求带 X-Rd-* 签名头；老配对没有密钥，只能走「配对 + 来源地址一致」，敏感
+    # 通道（rdShell / PTY）在地址漂移时会被 403 unknown-peer-secret。重配对一次
+    # 就能交换密钥 —— 这一行就是「为什么手机的命令突然被拒」的答案。
+    secrets = store.pair_secret_stats()
+    add("配对密钥", True if secrets["withSecret"] else None,
+        f"本机与 {secrets['withSecret']} 个 peer 已建立密钥 / "
+        f"{secrets['legacy']} 个仍是旧配对",
+        "旧配对没有共享密钥：重配对一次即可交换（敏感通道需要签名）")
 
     # 2. 端口监听 + 谁在听
     listening = False

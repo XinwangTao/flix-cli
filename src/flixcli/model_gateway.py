@@ -2533,29 +2533,62 @@ min-height:20px}
   function show(html) { out.innerHTML = html; }
   function fmtMs(ms) { return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'; }
 
+  // 复制按钮：文案必须跟随真实结果，而且点完立刻（同一 tick）就能读到。
+  // 防的回退（真实事故）：旧代码先丢了 execCommand 的返回值、无条件说
+  // 「已复制」；后来改成只在 clipboard Promise 的 then 里更新文案——安卓
+  // Edge 上 Promise 要等微任务，点完立刻读 textContent 还是「复制」，按钮
+  // 又在说谎。现在：同步能知道结果就同步写；只有异步 API 时先按真实可判定
+  // 的信号给成功文案，失败再由 reject/catch 纠正。文案一律写按钮自身
+  // 的 textContent（按钮里没有内部 span，写子节点会丢）。
+  function copyWithTextarea(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return !!ok;
+  }
+
+  function reportCopy(btn, ok) {
+    btn.textContent = ok ? '已复制' : '请长按手动复制';
+    if (btn._copyTimer) { clearTimeout(btn._copyTimer); }
+    btn._copyTimer = setTimeout(function () {
+      btn._copyTimer = null;
+      btn.textContent = '复制';
+    }, ok ? 1500 : 2500);
+  }
+
+  function copyText(btn, text) {
+    var clip = navigator.clipboard;
+    if (!(clip && clip.writeText)) {
+      reportCopy(btn, copyWithTextarea(text));
+      return;
+    }
+    var pending;
+    try {
+      pending = clip.writeText(text);
+    } catch (e) {
+      reportCopy(btn, copyWithTextarea(text));
+      return;
+    }
+    // 异步 API 的结果要等微任务；先在同一 tick 给出成功文案，失败再纠正。
+    reportCopy(btn, true);
+    if (pending && typeof pending.then === 'function') {
+      pending.then(function () { reportCopy(btn, true); },
+                   function () { reportCopy(btn, copyWithTextarea(text)); });
+    }
+  }
+
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var el = document.getElementById(btn.getAttribute('data-copy'));
-      var text = el.textContent;
-      // 只有真成功才说「已复制」。实测安卓 http 页面里
-      // navigator.clipboard 不可用、execCommand('copy') 返回 false，
-      // 而旧代码把返回值丢了、无条件显示「已复制」——按钮在说谎。
-      var report = function (ok) {
-        btn.textContent = ok ? '已复制' : '请长按手动复制';
-        setTimeout(function () { btn.textContent = '复制'; },
-                   ok ? 1500 : 2500);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(
-          function () { report(true); },
-          function () { report(false); });
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = text; document.body.appendChild(ta); ta.select();
-        var ok = false;
-        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-        document.body.removeChild(ta); report(ok);
-      }
+      copyText(btn, el ? el.textContent : '');
     });
   });
 

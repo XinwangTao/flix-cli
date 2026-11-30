@@ -57,6 +57,11 @@ class RelayService : Service() {
         store = Store(this)
         fingerprint = Identity.fingerprint(this)
         alias = Identity.alias(this)
+        // 身份层：发给有共享密钥的 peer 的请求由 ChannelClient 自动签名。
+        ChannelClient.signing = object : ChannelClient.Signing {
+            override fun myFingerprint(): String = fingerprint
+            override fun secretFor(peerFp: String): String? = store.pairSecret(peerFp)
+        }
         createChannels()
         // Must be foreground within 5s of startForegroundService.
         startForeground(NOTIF_SERVICE, serviceNotification("正在启动…"),
@@ -199,8 +204,9 @@ class RelayService : Service() {
             val port = dev.optInt("port", 0)
             if (fp.isEmpty() || fp == fingerprint || ip.isEmpty() || port <= 0) continue
             val modal = try {
+                // 已知目标指纹：有共享密钥就签名（协议 v1；旧 peer 忽略未知头）。
                 ChannelClient.pingV2(ip, port, fingerprint, alias,
-                    Runtime.servicePort, timeoutMs = 3000)
+                    Runtime.servicePort, timeoutMs = 3000, signForFp = fp)
             } catch (_: Exception) {
                 continue // stale seenAt -> UI shows offline
             }

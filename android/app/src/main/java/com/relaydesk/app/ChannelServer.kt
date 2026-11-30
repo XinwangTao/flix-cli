@@ -76,79 +76,104 @@ class ChannelServer(
         false
     }
 
-    // ----- address drift self-heal (paired peer moved: hotspot / tunnel) -----
-
     /**
-     * At most [healMax] self-heal probes per fingerprint per [healWindowMs].
-     * Counted per attempt, not per success: every probe opens an outbound
-     * connection to an address derived from the TCP source, so an unbounded
-     * stream of drifted-looking uploads must not become a port scanner.
-     * Only paired senders reach this path, so the map cannot grow without
-     * bound beyond the number of devices paired with us.
+     * 旧配对（无共享密钥）的地址一致性闸门。
+     *
+     * 红队实测的洞：来源 IP 与记录不一致时回调来源主机 `/ping_v2`，只要对方
+     * **自报**的 fingerprint 匹配就改写地址并放行 —— fingerprint 在 announce
+     * 上公开，同网段知道它的人就能冒充已配对设备（桌面侧已实测可 RCE）。
+     * 自报身份不是鉴权。现在旧配对只有「来源地址与记录一致」这一条路；
+     * 地址一变一律 403，要求重新配对（重配对会交换密钥，升级到签名身份）。
+     *
+     * 未配对的新设备（首帧气泡/配对请求）没有可比对的记录，保持旧行为。
      */
-    private val healLock = Any()
-    private val healTimes = HashMap<String, MutableList<Long>>()
-    private val healWindowMs = 10 * 60_000L
-    private val healMax = 3
-
-    private fun takeHealSlot(fp: String): Boolean = synchronized(healLock) {
-        val now = System.currentTimeMillis()
-        val recent = healTimes.getOrPut(fp) { mutableListOf() }
-        recent.removeAll { now - it >= healWindowMs }
-        if (recent.size >= healMax) {
-            false
-        } else {
-            recent.add(now)
-            true
-        }
+    private fun addressConsistent(senderFp: String, remote: String): Boolean {
+        val expected = store.deviceIp(senderFp).orEmpty()
+        return expected.isEmpty() || remote.isEmpty() || expected == remote
     }
 
-    /** Stored peer port first, then the two channel defaults (8891/18991). */
-    private fun healPorts(fp: String): List<Int> =
-        (listOf(store.devicePort(fp)) + listOf(18991, Wire.DEVICE_PORT))
-            .filter { it in 1..65535 }.distinct()
+    private fun driftDenied(senderFp: String, remote: String, tag: String): String {
+        val expected = store.deviceIp(senderFp).orEmpty()
+        android.util.Log.e("RD", "address drift DENIED fp=$senderFp old=$expected" +
+            " new=$remote ($tag)")
+        return "address-drift-needs-repair expected=$expected remote=$remote" +
+            " detail=$tag"
+    }
+
+    private fun legacyAddressDenied(senderFp: String, remote: String): String? {
+        if (!store.isPaired(senderFp)) return null
+        if (addressConsistent(senderFp, remote)) return null
+        return driftDenied(senderFp, remote, "legacy-peer-no-secret")
+    }
 
     /**
-     * The paired device's stored IP no longer matches the TCP source (new
-     * hotspot lease, new tunnel address). The source is trusted only after it
-     * proves the fingerprint itself: a `from` field in the request body is
-     * spoofable, while a /ping_v2 reply is the same proof discovery uses.
+     * 来源信任判定（协议 v1，与桌面 `server._identify_peer` 同规则）。
      *
-     * Returns null when the upload may continue (address healed), or a short
-     * diagnostic string for the 403 body when it may not. Runs on the
-     * NanoHTTPD request thread, so the probe only blocks this one upload.
+     * 1. 该 peer **有**共享密钥：
+     *    - 验签通过 -> [Verified]（可信；来源地址变了就直接写回）；
+     *    - 完全没带签名，且这是基础通道（/bubble、/file）且来源地址与记录
+     *      一致 -> [UnsignedFastPath]（桌面 files.py 的原始上传走不了签名，
+     *      这条旧快路径必须留着，否则「电脑→手机发文件」会坏）；
+     *    - 其余签名错误/过期/重放/指纹不符 -> [Denied]，**绝不降级**。
+     * 2. 该 peer **没有**密钥（旧配对）：只认「地址一致」；漂移 ->
+     *    [Denied] `address-drift-needs-repair`，绝不写回、绝不 callback ping_v2。
+     * 3. 未配对：保持旧行为（首帧气泡/配对请求要能进来）。
      */
-    private fun healAddress(sender: String, expected: String, remote: String): String? {
-        if (!takeHealSlot(sender)) {
-            android.util.Log.e("RD",
-                "address self-heal DENIED rate-limit fp=$sender old=$expected new=$remote")
-            return "rate-limited (max $healMax/10min) old=$expected new=$remote"
-        }
-        var lastError = "no candidate port"
-        for (peerPort in healPorts(sender)) {
-            try {
-                val modal = ChannelClient.pingV2(remote, peerPort, ownFp, alias, port,
-                    timeoutMs = 1500)
-                val got = modal.optString("fingerprint")
-                if (got != sender) {
-                    lastError = "port=$peerPort answered fingerprint=$got"
-                    continue
-                }
-                if (store.updateDeviceIp(sender, remote)) {
-                    android.util.Log.i("RD", "address self-healed old=$expected" +
-                        " new=$remote fp=$sender port=$peerPort")
-                } else {
-                    android.util.Log.e("RD", "address self-healed but no device row" +
-                        " fp=$sender new=$remote")
-                }
-                return null
-            } catch (e: Exception) {
-                lastError = "port=$peerPort ${e.javaClass.simpleName}: ${e.message}"
+    private sealed class Trust {
+        /** 签名校验通过：来源可信，地址漂移可写回。 */
+        object Verified : Trust()
+
+        /** 旧快路径：无签名/旧配对，但来源地址与记录一致 —— 只放行不写回。 */
+        object UnsignedFastPath : Trust()
+
+        /** 拒绝；detail 直接进 403 响应体。 */
+        class Denied(val detail: String) : Trust()
+    }
+
+    private fun trustOf(session: IHTTPSession, senderFp: String, remote: String,
+                        path: String, bodySha256Hex: String,
+                        baseChannel: Boolean): Trust {
+        val secret = store.pairSecret(senderFp)
+        if (secret == null) {
+            // 旧配对/未配对：地址一致才放行，漂移一律拒绝且不写回。
+            return if (legacyAddressDenied(senderFp, remote) == null) {
+                Trust.UnsignedFastPath
+            } else {
+                Trust.Denied(driftDenied(senderFp, remote, "legacy-peer-no-secret"))
             }
         }
-        android.util.Log.e("RD", "address self-heal FAILED fp=$sender" +
-            " old=$expected new=$remote: $lastError")
-        return "$lastError old=$expected new=$remote"
+        val denied = Secure.verify(
+            headerValue(session, Secure.HDR_FP),
+            headerValue(session, Secure.HDR_TS),
+            headerValue(session, Secure.HDR_NONCE),
+            headerValue(session, Secure.HDR_SIG),
+            method = "POST", path = path, bodySha256Hex = bodySha256Hex,
+            senderFp = senderFp, secretHex = secret)
+        if (denied == null) return Trust.Verified
+        if (denied == "missing-signature" && baseChannel &&
+            addressConsistent(senderFp, remote)) {
+            android.util.Log.i("RD", "unsigned base-channel request accepted on" +
+                " consistent address fp=$senderFp path=$path")
+            return Trust.UnsignedFastPath
+        }
+        return Trust.Denied(
+            if (denied == "missing-signature" && !addressConsistent(senderFp, remote)) {
+                driftDenied(senderFp, remote, "signed-peer-requires-signature")
+            } else denied)
+    }
+
+    /**
+     * 验签通过 = 来源可信：地址漂移**直接写回**，不再回调 `/ping_v2` 让对端
+     * 自报指纹（自报身份可伪造，签名不可伪造）。
+     */
+    private fun writeBackSignedAddress(senderFp: String, remote: String) {
+        if (remote.isEmpty()) return
+        val expected = store.deviceIp(senderFp).orEmpty()
+        if (expected.isEmpty() || expected == remote) return
+        if (store.updateDeviceIp(senderFp, remote)) {
+            android.util.Log.i("RD",
+                "address updated by signature fp=$senderFp old=$expected new=$remote")
+        }
     }
 
     private val UUID_RE = Regex(
@@ -162,6 +187,9 @@ class ChannelServer(
                 "/bubble" -> bubble(session)
                 "/intent" -> intent(session)
                 "/file" -> file(session)
+                // 发现层的 HMAC challenge：空 body + 签名头，验签通过才认这个地址。
+                // 旧客户端没有这条路由（404），发现层按「旧设备」降级，不拒绝地址。
+                "/rd/v1/challenge" -> challenge(session)
                 else -> notFound()
             }
         } catch (_: Exception) {
@@ -171,10 +199,18 @@ class ChannelServer(
     }
 
     private fun readJson(session: IHTTPSession): JSONObject? = try {
-        // NanoHTTPD's parseBody decodes with a lossy charset; read the raw
-        // bytes ourselves (Content-Length) and decode UTF-8 explicitly.
-        val len = session.headers["content-length"]?.toLongOrNull()?.coerceAtMost(4L * 1024 * 1024)
-            ?: 0L
+        JSONObject(String(readBody(session), Charsets.UTF_8))
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 读原始请求体（Content-Length 上限 4MB）。签名覆盖的是**收到的那串字节**，
+     * 所以 JSON 必须从同一份 bytes 解析，不能中途再用 NanoHTTPD 的解析结果。
+     */
+    private fun readBody(session: IHTTPSession): ByteArray {
+        val len = session.headers["content-length"]?.toLongOrNull()
+            ?.coerceAtMost(4L * 1024 * 1024) ?: 0L
         val bytes = ByteArray(len.toInt())
         var off = 0
         while (off < len) {
@@ -182,10 +218,12 @@ class ChannelServer(
             if (n < 0) break
             off += n
         }
-        JSONObject(String(bytes, 0, off, Charsets.UTF_8))
-    } catch (_: Exception) {
-        null
+        return if (off == bytes.size) bytes else bytes.copyOf(off)
     }
+
+    /** NanoHTTPD 2.3.1 把请求头键小写化；两种写法都兜住。 */
+    private fun headerValue(session: IHTTPSession, name: String): String? =
+        session.headers[name.lowercase(java.util.Locale.US)] ?: session.headers[name]
 
     private fun text(status: Response.Status, body: String) =
         newFixedLengthResponse(status, "text/plain", body)
@@ -205,12 +243,30 @@ class ChannelServer(
     }
 
     private fun bubble(session: IHTTPSession): Response {
-        val bubble = readJson(session) ?: return text(Response.Status.BAD_REQUEST,
-            "receive bubble failed")
+        val raw = readBody(session)
+        val bubble = try {
+            JSONObject(String(raw, Charsets.UTF_8))
+        } catch (_: Exception) {
+            return text(Response.Status.BAD_REQUEST, "receive bubble failed")
+        }
         val id = bubble.optString("id")
         val from = bubble.optString("from")
         if (id.isEmpty() || from.isEmpty()) {
             return text(Response.Status.BAD_REQUEST, "receive bubble failed")
+        }
+        // 身份判定（协议 v1）：气泡的 from 是攻击者可控字段；有密钥的 peer
+        // 必须验签通过，或「无签名但来源地址与记录一致」的旧快路径（电脑端
+        // files.py 的原始上传签不了名，见 trustOf 注释）。旧配对地址漂移一律拒绝。
+        val remote = session.remoteIpAddress.orEmpty()
+        when (val trust = trustOf(session, from, remote, "/bubble",
+                Secure.sha256Hex(raw), baseChannel = true)) {
+            is Trust.Denied -> {
+                android.util.Log.e("RD", "bubble: trust denied fp=$from" +
+                    " remote=$remote detail=${trust.detail}")
+                return text(Response.Status.FORBIDDEN, trust.detail)
+            }
+            Trust.Verified -> writeBackSignedAddress(from, remote)
+            Trust.UnsignedFastPath -> Unit
         }
         val type = bubble.optInt("type")
         val groupId = bubble.optString("groupId")
@@ -251,7 +307,8 @@ class ChannelServer(
                         Thread {
                             runCatching {
                                 ChannelClient.postIntent(senderIp, senderPort,
-                                    Wire.confirmReceiveIntent(ownFp, id))
+                                    Wire.confirmReceiveIntent(ownFp, id),
+                                    peerFp = from)
                             }
                         }.start()
                     }
@@ -266,9 +323,43 @@ class ChannelServer(
     }
 
     private fun intent(session: IHTTPSession): Response {
-        val intent = readJson(session)
-            ?: return text(Response.Status.INTERNAL_ERROR, "receive intent failed")
-        return when (intent.optString("action")) {
+        val raw = readBody(session)
+        val intent = try {
+            JSONObject(String(raw, Charsets.UTF_8))
+        } catch (_: Exception) {
+            return text(Response.Status.INTERNAL_ERROR, "receive intent failed")
+        }
+        // 各 action 的真实发送方（与下面分支同一套取值规则）。
+        val trustExtra = intent.optJSONObject("extra") ?: JSONObject()
+        val trustAction = intent.optString("action")
+        val trustSender = when (trustAction) {
+            "askPairDevice" -> intent.optString("deviceId")
+            "confirmPairDevice" -> trustExtra.optString("verifyDevice")
+                .ifEmpty { intent.optString("deviceId") }
+            Wire.ACTION_GROUP_SYNC ->
+                intent.optString("deviceId").ifEmpty { trustExtra.optString("from") }
+            else -> intent.optString("deviceId")
+        }
+        // 身份判定（协议 v1，与桌面 _identify_peer 同规则）：
+        // - 配对动作是信任的「建立」过程（此时还没有共享密钥），不做验签，
+        //   与桌面 `_pair_intent` 一致；
+        // - 其余 action 属基础通道：验签通过 = 可信（地址漂移写回）；无签名但
+        //   来源地址与记录一致 = 旧快路径；地址漂移/签名错 = 403。
+        if (trustAction != "askPairDevice" && trustAction != "confirmPairDevice" &&
+            trustSender.isNotEmpty()) {
+            val remote = session.remoteIpAddress.orEmpty()
+            when (val trust = trustOf(session, trustSender, remote, "/intent",
+                    Secure.sha256Hex(raw), baseChannel = true)) {
+                is Trust.Denied -> {
+                    android.util.Log.e("RD", "intent: trust denied action=$trustAction" +
+                        " fp=$trustSender remote=$remote detail=${trust.detail}")
+                    return text(Response.Status.FORBIDDEN, trust.detail)
+                }
+                Trust.Verified -> writeBackSignedAddress(trustSender, remote)
+                Trust.UnsignedFastPath -> Unit
+            }
+        }
+        return when (trustAction) {
             "clipboard" -> {
                 val extra = intent.optJSONObject("extra")
                 val inner = extra?.optString("text")
@@ -326,10 +417,22 @@ class ChannelServer(
                     text(Response.Status.OK, "{301: pair Device Null}")
                 } else {
                     store.addPair(peer, ownKey)
+                    // 协议 v1：发起方在 ask 里带 extra.rdSecret=true 才下发密钥
+                    // （旧客户端/旧桌面不带，回执保持逐字 `{0: success}`，兼容不破）。
+                    val wantSecret = extra.opt("rdSecret") == true ||
+                        extra.optString("rdSecret").equals("true", ignoreCase = true)
+                    val secret = if (wantSecret) {
+                        Secure.newSecretHex().also { store.setPairSecret(peer, it) }
+                    } else null
                     onEvent("message", JSONObject().put("from", peer)
                         .put("kind", "pair").put("preview", "设备已配对"))
-                    confirmPeer(peer, ownKey)
-                    text(Response.Status.OK, "{0: success}")
+                    confirmPeer(peer, ownKey, secret)
+                    android.util.Log.i("RD", "pair accepted fp=$peer" +
+                        " secret=${if (secret != null) "issued" else "legacy"}")
+                    // 桌面端形状：Dart map toString 追加键，旧解析器仍得 code=0。
+                    text(Response.Status.OK,
+                        if (secret != null) "{0: success, secret: $secret}"
+                        else "{0: success}")
                 }
             }
             "confirmPairDevice" -> {
@@ -344,6 +447,9 @@ class ChannelServer(
                 else {
                     if (accept) {
                         store.addPair(who, ownKey)
+                        // 延迟接受路径：接受方把密钥补发在 confirmPairDevice 里。
+                        extra.optString("secret").takeIf { Secure.isSecret(it) }
+                            ?.let { store.setPairSecret(who, it) }
                         onEvent("message", JSONObject().put("from", who)
                             .put("kind", "pair").put("preview", "设备已配对"))
                     }
@@ -396,21 +502,20 @@ class ChannelServer(
         if (!store.isPaired(sender)) {
             return text(Response.Status.FORBIDDEN, "sender not paired")
         }
-        val expectedIp = store.deviceIp(sender)
-        val remote = session.remoteIpAddress
-        if (!expectedIp.isNullOrEmpty() && !remote.isNullOrEmpty() &&
-            expectedIp != remote) {
-            // The paired peer moved (new hotspot IP, new tunnel): give the
-            // source one chance to prove the fingerprint instead of refusing
-            // a legitimate upload on a stale address. Failure keeps the 403
-            // and says why, so the desktop shows a diagnosable cause.
-            val denied = healAddress(sender, expectedIp, remote)
-            if (denied != null) {
-                android.util.Log.e("RD",
-                    "file: address refused rid=$rid fp=$sender $denied")
-                return text(Response.Status.FORBIDDEN,
-                    "source mismatch expected=$expectedIp remote=$remote heal=$denied")
+        // 身份判定（协议 v1，同 /bubble）：流式 body 无法先算摘要，协议约定
+        // /file 的 body 摘要用空串 sha256，所以能在读文件前验完。
+        // 桌面 files.py 的原始上传签不了名 —— 「无签名 + 来源地址一致」的旧快
+        // 路径必须保留，否则电脑→手机发文件会坏；地址漂移仍一律 403。
+        val remote = session.remoteIpAddress.orEmpty()
+        when (val trust = trustOf(session, sender, remote, "/file",
+                Secure.EMPTY_BODY_SHA256, baseChannel = true)) {
+            is Trust.Denied -> {
+                android.util.Log.e("RD", "file: trust denied rid=$rid fp=$sender" +
+                    " remote=$remote detail=${trust.detail}")
+                return text(Response.Status.FORBIDDEN, trust.detail)
             }
+            Trust.Verified -> writeBackSignedAddress(sender, remote)
+            Trust.UnsignedFastPath -> Unit
         }
         if (rec.optString("path").isNotEmpty() ||
             !rec.optBoolean("waiting", true)) {
@@ -592,8 +697,42 @@ class ChannelServer(
         return false
     }
 
-    /** Official flow: the accepting side replies confirmPairDevice to the asker. */
-    private fun confirmPeer(peerFp: String, code: String) {
+    /**
+     * 发现层的 HMAC challenge：空 body + 签名头。验签通过才认「这个地址后面
+     * 确实是持有该 fingerprint 密钥的设备」；旧客户端没有这条路由（404）。
+     */
+    private fun challenge(session: IHTTPSession): Response {
+        val raw = readBody(session)
+        val fp = headerValue(session, Secure.HDR_FP).orEmpty()
+        if (fp.isEmpty()) {
+            return text(Response.Status.FORBIDDEN, "missing-signature")
+        }
+        val secret = store.pairSecret(fp)
+            ?: return text(Response.Status.FORBIDDEN, "unknown-peer-secret")
+        val denied = Secure.verify(
+            headerValue(session, Secure.HDR_FP),
+            headerValue(session, Secure.HDR_TS),
+            headerValue(session, Secure.HDR_NONCE),
+            headerValue(session, Secure.HDR_SIG),
+            method = "POST", path = "/rd/v1/challenge",
+            bodySha256Hex = Secure.sha256Hex(raw),
+            senderFp = fp, secretHex = secret)
+        if (denied != null) {
+            android.util.Log.e("RD", "challenge rejected fp=$fp" +
+                " remote=${session.remoteIpAddress} detail=$denied")
+            return text(Response.Status.FORBIDDEN, denied)
+        }
+        writeBackSignedAddress(fp, session.remoteIpAddress.orEmpty())
+        android.util.Log.i("RD", "challenge ok fp=$fp remote=${session.remoteIpAddress}")
+        return newFixedLengthResponse(Response.Status.OK, "application/json",
+            JSONObject().put("ok", true).put("fingerprint", ownFp).toString())
+    }
+
+    /**
+     * Official flow: the accepting side replies confirmPairDevice to the asker.
+     * [secret] 非空时随 extra 补发（协议 v1 的延迟接受路径）。
+     */
+    private fun confirmPeer(peerFp: String, code: String, secret: String? = null) {
         val row = store.device(peerFp) ?: return
         val ip = row.optString("ip")
         val peerPort = row.optInt("port", 0).takeIf { it > 0 } ?: Wire.DEVICE_PORT
@@ -602,7 +741,8 @@ class ChannelServer(
             runCatching {
                 ChannelClient.postIntent(ip, peerPort,
                     Wire.pairIntent(ownFp, peerFp, code,
-                        action = "confirmPairDevice", accept = true))
+                        action = "confirmPairDevice", accept = true, secret = secret),
+                    peerFp = peerFp)
             }
         }.start()
     }

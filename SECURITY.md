@@ -15,44 +15,78 @@
 ## 设计上的边界（已知且非漏洞）
 
 - `flixd` 与官方 Flix 客户端同处一个局域网时，任何能发起 announce 的设备都可被列为「已发现」；
-  **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。已配对还要求来源地址
-  与设备记录一致（`pair_devices` + `persistence_devices.ip`）；地址不一致时先按下面的
-  「地址漂移自愈」做 `ping_v2` 指纹自证，自证失败即 403。
-- **地址漂移自愈（所有入口共用）**：配对身份是 fingerprint，`persistence_devices.ip` 只是
-  缓存的位置。`/bubble`、`/intent`（剪贴板 / rdShell / rdAgent / 群同步）、`/shell/pty`、
-  `/file` 发现来源 IP 与记录不一致时，先用 `ping_v2` 回调**来源主机**（该 peer 已存的端口，
-  失败再试 8891/18991），只有对端自报的 fingerprint 与 sender 相同，才把
-  `persistence_devices.ip` 更新为新来源并继续这次请求；同一 fingerprint 每小时最多 3 次
-  尝试（计数在探测之前，进程重启清零），超出直接 403。前置条件不放宽：sender 必须已配对、
-  来源必须能自证；`/file` 仍要求 rid 对应的气泡记录存在。地址一致的快路径零网络开销，
-  不会每条消息都 ping。自证失败仍是 403，但 detail 会交代 expected/remote 与失败原因
-  （没人应答 / 应答指纹不符 / 超限），便于现场定位。
-  CLI 的目标解析同理：`ip:port` 未命中配对时先 `ping_v2` 让对端自报指纹，已配对则写回新
-  地址后继续；「真没配对」「配对了但地址漂移」「对端不可达」是三种不同的报错。
-- 上述自愈的**残余风险**：局域网内知道某设备 fingerprint、且能让某台主机在 `ping_v2` 里
-  报出该 fingerprint 的人，可以把该设备的桌面侧记录地址改到自己这边，后续上传/命令就会
-  被当成「来自已配对来源」。这与现有信任边界一致——传输无 TLS、fingerprint 在 announce
-  和 `ping_v2` 上本来就公开、配对本身也不做密钥验证——所以不额外扩大攻击面；限流把「地址
-  被反复改写」压到每小时 3 次，且改写只能指向一个真的会用该 fingerprint 应答的主机。
+  **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。
+- **身份 = 配对时交换的 256-bit 共享密钥 + HMAC 请求签名**（v2.7.0 起，见下节）。
+  `/bubble`、`/file`、`/intent`（剪贴板 / rdShell / rdAgent / 群同步 / 接收确认）、
+  `/shell/pty` 所有入口共用一套判定：
+  1. 该 peer **有**共享密钥 → 只认签名。`X-Rd-Fp` 必须等于请求体里的 sender，
+     `|now - X-Rd-Ts| <= 300s`，nonce 未用过（进程内 LRU，按 fingerprint 分桶），
+     `X-Rd-Sig` 正确 —— 全部通过才放行。**验签成功才把来源地址写回**
+     `persistence_devices.ip`（地址漂移的正确解法：鉴权通过才更新路由缓存）。
+  2. 该 peer **没有**共享密钥（老配对）→ 只认「配对 + 来源地址一致」。地址不一致
+     时一律 403 `address-drift-needs-repair`：**不写回地址、不放行、也不再回调
+     `/ping_v2` 自证**。修复动作是重新配对交换密钥，而不是让服务端去猜。
+- **为什么删掉了「ping_v2 自证」**：fingerprint 在 announce 与 `/ping_v2` 上本来就
+  是公开的，旧实现「自报 fingerprint 相同就改写地址并放行」等价于没有鉴权。红队
+  2026-11-30 用隔离实例实测：知道公开 fingerprint 就能让 `/bubble` 200、`/file`
+  落盘、`/intent rdShell` 真执行命令、`/shell/pty` 101 —— 即远程命令执行。现在同一
+  请求一律 403 且 `persistence_devices.ip` 一个字节都不动（回归用例：
+  `tests/test_secure_channel.py::RedTeamPoCTests`、
+  `tests/test_transfer_security.py::AddressDriftRefusedTests`）。
+- **残余风险（传输无 TLS）**：配对响应体里下发共享密钥走的是明文 HTTP，同网段
+  **具备中间人能力**（ARP/DHCP 欺骗、恶意热点）的攻击者可以截获密钥，之后就能签出
+  合法请求。当前的缓解是「配对要人参与 + 局域网自动配对默认只在私有网段生效」，
+  不是密码学保证。要真正消除需要给设备通道加 TLS 或做带外校验（二维码短码比对）。
 - **局域网自动配对（`autoPairLan`，默认开）是一项明确的取舍，不是更强的验证**：
   同一私有网段（RFC1918 / 链路本地）里发来的配对请求，只要对方地址上确实有机器在
   `/ping_v2` 应答，就直接配对，不再要人输四位码。
-  - 打开它意味着**同网段内任何主机都能与本机配对**。指纹是对方自报的，`/ping_v2`
+  - 打开它意味着**同网段内任何主机都能与本机配对**；配对之后才受上面的 HMAC 约束。
 - **配对码在人工流程里是必需输入**：`askPairDevice` 的 `verifyCode` 必须等于本机 4 位配对码，
   否则返回失败；CLI/MCP 在发起网络请求前就拒绝无码调用。配对成功不会因为「对方声称已配对」
   而自动追加其他设备。
-- **局域网自动配对（`autoPairLan`，默认开）是一项明确的取舍，不是更强的验证**：
+- **发现层与鉴权层解耦**：`routing.resolve_target_async` 的候选回退链是
+  `ip:port` → 同机兄弟端口（8891/18991）→ 默认网关（热点模式下手机常常就是网关）→
+  本机 `/24`（最多 16 个候选、并发 300 ms 预算）。**「找到地址」不等于「信任」**：
+  该 peer 有共享密钥时，任何候选命中后仍必须用 `POST /rd/v1/challenge`（空 body +
+  签名头）证明它真的持有密钥；挑战被拒（403）按不可达处理，老版本没有这条路由
+  （404）只按旧配对降级。
 - Web 界面 4 位 PIN 在 `GET /<pin>`、`/validate-code`、上传与 WebSocket 入口共享限流计数
   （10 次/5 分钟，按来源 IP），暴力枚举会先撞上 429/跳转，而不是无限次尝试。
 - 同一个 `APPDATA` 只允许运行一个 flixd（`DAEMON.LOCK`）；第二个实例直接退出，避免端口与
   SQLite/偏好文件竞争。
 - Desktop API（`127.0.0.1:8898`）校验 `Host`/`Origin` 与 JSON Content-Type，阻止网页通过
   DNS rebinding 或简单表单提交驱动本机 API。
-- 线日志默认不落盘；仅当显式设置 `FLIX_WIRE_LOG` 时记录，正文只存哈希，`pin=` 打码并 5 MB 轮转。
-- `scripts/fix_firewall.ps1` 需要管理员权限，只在你显式执行时放行本地端口，程序不会自动运行它。
+- 线日志默认不落盘；仅当显式设置 `FLIX_WIRE_LOG` 时记录，正文只存哈希。**URL 与请求头里
+  的凭据一律打码**：`pin`、`token`、`access_token`、`upstream_token`、`api_key`、`secret`、
+  `sig`、`x-rd-sig`、`nonce`、`password` 的值替换成 `***`，请求头 `x-api-key`、
+  `authorization`、`proxy-authorization`、`x-rd-sig`、`cookie`/`set-cookie` 同样打码，
+  并 5 MB 轮转。
 - 媒体面（`/webrtc/v1/*`）只接受已配对来源、校验来源 IP、nonce/seq 与 HMAC；不接公网中继。
 - 自动化应答（`flix agent`）只回**已配对**设备，并带前缀过滤、最小间隔与最大跳数护栏，
   不会形成无限对喷。
+
+## 共享密钥与请求签名（v2.7.0）
+
+- **配对时交换**：接受配对的一方生成 `secrets.token_hex(32)`（64 个十六进制字符），
+  存在 `pair_secrets(fingerprint, secret, created)` 表里；只有请求方在 `askPairDevice`
+  的 `extra` 里带 `rdSecret: true` 时，成功响应体才追加
+  `{0: success, secret: <64 hex>}`（Dart map toString 多一个键，旧解析器仍得 code=0）。
+  「先回 301、稍后批准」的异步流程把密钥放在 `confirmPairDevice` 的 `extra.secret` 里。
+  官方客户端不带协商位，成功响应体仍是逐字的 `{0: success}`，因此不受影响。
+- **每个请求**带四个头（两端逐字一致，改格式必须两端同改）：
+  `X-Rd-Fp`（发送方自己的 fingerprint）、`X-Rd-Ts`（unix 秒）、
+  `X-Rd-Nonce`（≥16 字节随机十六进制）、`X-Rd-Sig`。
+  规范串：`f"{ts}\n{nonce}\n{METHOD}\n{path}\n{sha256(body).hexdigest()}\n{fp}"`，
+  `sig = hex(hmac_sha256(secret, canonical))`；`secret` 是 64 个 ASCII 十六进制字符，
+  **直接当密钥字节用，不做 hex 解码**。
+  - `path` 不含 query；`/file` 是流式上传，两端一律用空 body 的摘要
+    （`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`）。
+- **拒绝码**（直接进 403 响应体，便于现场区分）：`missing-signature`、
+  `bad-signature`、`expired-timestamp`、`replayed-nonce`、`fingerprint-mismatch`、
+  `unknown-peer-secret`、`address-drift-needs-repair`。签名存在但无效时**绝不降级**到
+  旧路径（否则发个坏签名就能绕过）。
+- **`flix models doctor`** 会打印「本机与 X 个 peer 已建立密钥 / N 个仍是旧配对」。
+  旧配对的敏感通道（rdShell / PTY）在地址漂移时会被 403，重配对一次即可交换密钥。
 
 ## 模型共享网关（`flix models`，默认端口 18993）
 

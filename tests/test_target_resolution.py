@@ -17,6 +17,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from flixcli.config import Store
 from flixcli.routing import resolve_target, resolve_target_async
@@ -197,6 +198,143 @@ class DriftedAddressResolutionTests(unittest.TestCase):
         ip, port, fp, status = self._resolve(f"{self.OLD_IP}:18991", fake_ping)
         self.assertEqual(status, "paired")
         self.assertEqual((ip, port, fp), (self.OLD_IP, 18991, PAIRED_FP))
+
+
+class FallbackDiscoveryTests(unittest.TestCase):
+    """缓存地址彻底失效时的候选回退链（默认网关 / 本机 /24）。
+
+    发现层与鉴权层解耦：回退只负责「找到地址」，**找到地址不等于信任** —— 该
+    peer 有共享密钥时，命中后仍必须过 HMAC challenge 才写回路由缓存。
+    """
+
+    UNKNOWN_IP = "192.168.50.77"
+    DEAD_IP = "192.168.137.1"
+    GATEWAY_IP = "192.168.137.254"
+    SUBNET_IP = "10.0.0.9"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self._tmp.name) / "db.sqlite")
+        self.store.upsert_device(PAIRED_FP, alias="DESKTOP-K087HI9",
+                                 ip=self.DEAD_IP, port=18991)
+        self.store.add_pair(PAIRED_FP, "1234")
+        self.ident = {"fingerprint": "self", "alias": "test",
+                      "deviceModel": "Windows"}
+
+    def tearDown(self):
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _record(self, fingerprint: str = PAIRED_FP) -> dict:
+        return next(row for row in self.store.devices()
+                    if row["fingerprint"] == fingerprint)
+
+    def _resolve(self, to: str, ping, *, gateway: str = "",
+                 subnet: list[str] | None = None,
+                 challenge=None):
+        from flixcli import routing
+
+        async def run():
+            with mock.patch.object(routing, "_default_gateway",
+                                   return_value=gateway), \
+                    mock.patch.object(routing, "_subnet_candidates",
+                                      return_value=list(subnet or [])), \
+                    mock.patch("flixcli.channel.verify_peer_signature",
+                               challenge or _no_challenge):
+                return await resolve_target_async(self.store, self.ident, to,
+                                                  ping=ping, device_port=18991)
+
+        return asyncio.run(run())
+
+    def _dead_then(self, live_ip: str):
+        async def ping(ip, ident, **kwargs):
+            if ip == live_ip:
+                return {"fingerprint": PAIRED_FP, "port": kwargs.get("port")}
+            raise OSError("connection refused")
+        return ping
+
+    def test_gateway_candidate_is_probed_when_the_cached_address_dies(self):
+        """热点模式下手机常常就是默认网关：它必须进候选链。"""
+        calls: list = []
+
+        async def ping(ip, ident, **kwargs):
+            calls.append((ip, kwargs.get("port")))
+            if ip == self.GATEWAY_IP:
+                return {"fingerprint": PAIRED_FP, "port": kwargs.get("port")}
+            raise OSError("connection refused")
+
+        ip, port, fp, status = self._resolve(f"{self.UNKNOWN_IP}:18991", ping,
+                                             gateway=self.GATEWAY_IP)
+        self.assertEqual(status, "address-drift")
+        self.assertEqual((ip, fp), (self.GATEWAY_IP, PAIRED_FP))
+        self.assertEqual(self._record()["ip"], self.GATEWAY_IP)
+        self.assertIn((self.GATEWAY_IP, 18991), calls)
+
+    def test_subnet_candidates_are_probed_after_the_gateway(self):
+        ip, _port, fp, status = self._resolve(
+            f"{self.UNKNOWN_IP}:18991", self._dead_then(self.SUBNET_IP),
+            subnet=[self.SUBNET_IP])
+        self.assertEqual(status, "address-drift")
+        self.assertEqual((ip, fp), (self.SUBNET_IP, PAIRED_FP))
+
+    def test_subnet_candidate_list_is_bounded(self):
+        """/24 扫描上限 16 个候选：这是每条命令一次的兜底，不是全网扫描。"""
+        from flixcli import routing
+        from flixcli import discovery
+
+        hosts = [f"10.0.0.{index}" for index in range(1, 41)]
+        with mock.patch.object(discovery, "local_hosts", return_value=hosts):
+            candidates = routing._subnet_candidates()
+        self.assertEqual(len(candidates), routing.SUBNET_PROBE_LIMIT)
+        self.assertLessEqual(routing.SUBNET_PROBE_LIMIT, 16)
+
+    def test_spoofed_candidate_is_rejected_by_the_hmac_challenge(self):
+        """知道 fingerprint 就能让 /ping_v2 自报它 —— 但那证明不了持有密钥。"""
+        rejected: list = []
+
+        async def challenge(ip, peer_fp, **kwargs):
+            rejected.append((ip, peer_fp))
+            return False
+
+        ip, _port, _fp, status = self._resolve(
+            f"{self.UNKNOWN_IP}:18991", self._dead_then(self.GATEWAY_IP),
+            gateway=self.GATEWAY_IP, challenge=challenge)
+        self.assertEqual(status, "unreachable")
+        self.assertEqual(ip, self.GATEWAY_IP)
+        self.assertEqual(self._record()["ip"], self.DEAD_IP,
+                         "挑战失败不得写回路由缓存")
+        self.assertTrue(rejected)
+
+    def test_verified_candidate_is_written_back(self):
+        calls: list = []
+
+        async def challenge(ip, peer_fp, **kwargs):
+            calls.append((ip, peer_fp))
+            return True
+
+        ip, _port, _fp, status = self._resolve(
+            f"{self.UNKNOWN_IP}:18991", self._dead_then(self.GATEWAY_IP),
+            gateway=self.GATEWAY_IP, challenge=challenge)
+        self.assertEqual(status, "address-drift")
+        self.assertEqual(ip, self.GATEWAY_IP)
+        self.assertEqual(self._record()["ip"], self.GATEWAY_IP)
+        self.assertTrue(calls, "命中后必须做 HMAC challenge")
+
+    def test_legacy_peer_without_a_secret_skips_the_challenge(self):
+        """没有密钥可挑战（老配对）时按旧设备降级，不能因此判死地址。"""
+
+        async def challenge(ip, peer_fp, **kwargs):
+            raise AssertionError("没有共享密钥的 peer 不该被挑战")
+
+        ip, _port, _fp, status = self._resolve(
+            f"{self.UNKNOWN_IP}:18991", self._dead_then(self.GATEWAY_IP),
+            gateway=self.GATEWAY_IP, challenge=challenge)
+        self.assertEqual(status, "address-drift")
+        self.assertEqual(ip, self.GATEWAY_IP)
+
+
+async def _no_challenge(ip, peer_fp, **kwargs):
+    raise AssertionError("no challenge expected in this case")
 
 
 if __name__ == "__main__":

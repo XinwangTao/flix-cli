@@ -93,13 +93,23 @@ object Wire {
             put("time", System.currentTimeMillis()); put("groupId", groupId)
         }
 
+    /**
+     * 配对走 /intent。`requestSecret` = 本端懂协议 v1，请接受方在成功响应体里
+     * 带上 `secret`（桌面端只在看到 `extra.rdSecret=true` 时才追加，旧客户端
+     * 回执保持逐字 `{0: success}`）；`secret` = 接受方在 confirmPairDevice 里
+     * 补发密钥（延迟接受路径）。
+     */
     fun pairIntent(myFp: String, peerFp: String, code: String,
-                   action: String = "askPairDevice", accept: Boolean = true): JSONObject =
+                   action: String = "askPairDevice", accept: Boolean = true,
+                   requestSecret: Boolean = false,
+                   secret: String? = null): JSONObject =
         JSONObject().apply {
             put("deviceId", myFp); put("bubbleId", ""); put("action", action)
             put("extra", JSONObject().apply {
                 put("verifyDevice", peerFp); put("verifyCode", code)
                 if (action == "confirmPairDevice") put("accept", accept)
+                if (requestSecret) put("rdSecret", true)
+                if (!secret.isNullOrEmpty()) put("secret", secret)
             })
         }
 
