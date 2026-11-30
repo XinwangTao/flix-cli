@@ -3,6 +3,33 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
 可执行产物见 [Releases](https://github.com/XinwangTao/flix-cli/releases)。
 
+## [v2.7.1] - 2026-11-30
+
+> 安全加固版。红队实测发现 v2.7.0 的「地址漂移自愈」可被局域网内知道公开 fingerprint 的人
+> 冒充已配对设备，**实测已能远程执行命令**。本版关闭该路径。证据见 `docs/adversarial-review-v2.7.0.md`。
+
+### 安全
+
+- **配对交换 256-bit 共享密钥，请求带 HMAC-SHA256 签名**（`X-Rd-Fp/Ts/Nonce/Sig`，±300 秒
+  窗口 + nonce 防重放）：身份由密钥证明，不再由自报的 fingerprint 决定。
+- **删除「回调 `/ping_v2` 自报指纹即改写地址」**：无密钥的 peer 地址漂移一律 403
+  `address-drift-needs-repair`，路由缓存不动；有密钥且签名通过才写回。
+- **`/file`、`/intent`、`/shell`、`/pty` 有密钥时强制验签**；旧配对降级为「地址一致才放行」。
+- **硬编码令牌清理**：`scripts/rd_upg_266.ps1` 不再写死网关令牌（只读 `$env:RD_MODEL_SOURCE_TOKEN`），
+  新增 `scripts/check_secrets.py` 并接入 `verify_all`；已泄露的令牌完成轮换。
+- **wire-log 脱敏**：query/请求头里的 `token`、`secret`、`sig` 等值替换为 `***`。
+- **`serve --no-announce` 真正生效**：之前广播循环无条件运行，隔离实例会污染对端设备表。
+
+### 修复
+
+- 自检页「复制」按钮文案跟随真实结果（真机 CDP 实测：成功即显示「已复制」）。
+- `check_checkers.py` 注入点失效时不再静默通过（版本号变化导致注入空转，曾被误判成检查器失灵）。
+- 地址发现拆成独立一层：兄弟端口 → 默认网关 → 本机 `/24` 候选，命中后仍需 HMAC challenge。
+
+### 兼容
+
+- 旧配对（无密钥）继续可用基础通道；地址一变就要求重新配对，`flix doctor` 显示「已建立密钥 X / 旧配对 N」。
+
 ## [v2.7.0] - 2026-11-30
 
 ### 新增
