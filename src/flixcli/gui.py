@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import is_port_text
+from .console import ensure_std_streams, flush_quietly
 from .icons import icon, logo_icon, logo_pixmap
 from .presence import is_online
 from . import __version__ as APP_VERSION
@@ -4656,6 +4657,9 @@ def toast_hint(parent, text: str):
 
 
 def main(argv: list[str] | None = None, *, api_port: int = 8898) -> int:
+    # 无控制台启动（pythonw / PyInstaller --noconsole）时 stdout/stderr 是 None：
+    # 先补一个黑洞 sink，后面所有 print/flush 都不会再崩（2026-11-30 现场崩溃）。
+    ensure_std_streams()
     app = QApplication(argv or sys.argv)
     app.setApplicationName("RelayDesk")
     app.setWindowIcon(logo_icon())
@@ -4707,9 +4711,10 @@ def main(argv: list[str] | None = None, *, api_port: int = 8898) -> int:
             worker.wait(2000)
         except Exception:  # noqa: BLE001 - teardown must not throw
             pass
-    with contextlib.suppress(OSError):
-        sys.stdout.flush()
-        sys.stderr.flush()
+    # 无控制台启动（pythonw / --noconsole）时 sys.stdout 是 None，
+    # 这里以前只吞 OSError，于是退出时抛 AttributeError 崩在最后一帧。
+    # flush_quietly 同时容忍 None 与任意异常（退出路径绝不能再抛）。
+    flush_quietly(sys.stdout, sys.stderr)
     os._exit(int(code))
 
 

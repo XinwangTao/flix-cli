@@ -32,6 +32,7 @@ from aiohttp import web
 
 from . import DEVICE_PORT, model
 from . import secure_channel
+from .console import safe_stream
 from .config import (SECRET_ORIGIN_HTTP, SECRET_ORIGIN_QR,
                      capability_detail)
 from .media_session import SessionError
@@ -58,10 +59,11 @@ def _log_shell_failure(sid: str, sender: str, command: str, exc: BaseException) 
     who = str(sender)[:8] if sender else "?"
     row_id = str(sid)[:8] if sid else "?"
     shown = command if isinstance(command, str) else repr(command)
+    err = safe_stream(sys.stderr)
     print(f"[shell] {who} failed: {type(exc).__name__}: {exc} "
-          f"cmd={shown[:120]!r} id={row_id}", file=sys.stderr, flush=True)
-    traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-    sys.stderr.flush()
+          f"cmd={shown[:120]!r} id={row_id}", file=err, flush=True)
+    traceback.print_exception(type(exc), exc, exc.__traceback__, file=err)
+    err.flush()
 
 
 def _to_int(v, default: int = 0) -> int:
