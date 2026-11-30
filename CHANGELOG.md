@@ -3,6 +3,48 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)；版本号与 GitHub Release 标签一致。
 可执行产物见 [Releases](https://github.com/XinwangTao/flix-cli/releases)。
 
+## [v2.7.0] - 2026-11-30
+
+### 新增
+
+- **身份以指纹为准**：设备表按 `(ip, port)` 认权威身份，announce 到达时清掉同地址的旧身份，
+  界面不再出现「点了就发不出去」的同名幽灵设备。
+- **发送前核实对端身份，失败再修地址重试**：正常路径不加探测（去掉每条消息约 60 ms 的 ping），
+  只有投递失败才自愈并重发一次（`routing.deliver_with_repair`）。
+- **地址漂移自愈（桌面 + 安卓）**：来源 IP 与配对记录不一致时，先用 `ping_v2` 让对端自证指纹，
+  通过则写回新地址并继续；真机日志与限流口径见 `docs/RELEASE-v2.7.0.md`。
+- **局域网自动配对 `autoPairLan`**（默认开、可关）：来源在私有网段 + `ping_v2` 指纹一致即免
+  4 位配对码，公网地址永不自动配对；安卓侧开关 `auto_pair_lan`。
+- **CLI `shell`/`send` 按指纹判配对**：失败分 `not-paired` / `address-drift` / `unreachable`，
+  不再把「地址变了」误报成「没配对」。
+- **手机自动化入口**：`rdProbe` 支持 `devices` / `groups` / `qr` / `settings` / `sendfile`，
+  另有 `-e peer` / `-e group` 直接开单聊群聊；`tests/phone_ui_screens.py` 一条命令截全部界面。
+- **Android 界面重做**：设计令牌、会话列表、聊天页顶栏、对话框统一主题、空状态空心圆环。
+- **对端运维脚本**：只读 `peer_inventory` / `peer_state` / `peer_what_runs` / `peer_identity` /
+  `peer_shortcuts` / `desktop_api_probe`，安装辅助 `install_relaydesk` / `fix_shortcuts`。
+- **测试**：新增 `tests/test_resolve_live.py`（6 个）与 `tests/test_deliver_repair.py`（7 个），
+  覆盖地址自愈、指纹不符、不可达、限流与端口回退。
+
+### 修复
+
+- **「显示成功但对方收不到」**：发送前核实对端实际自称的指纹，对端认不出时先修地址再重试。
+- **`database is locked`**：桌面 SQLite 等锁从 2 秒提到 15 秒（`SQLITE_TIMEOUT_S`）。
+- **GUI 设备列表把 Flix 与 RealDesk 合成一条**：桌面端因此永远发不到 RealDesk，按身份区分后各自可达。
+- **失败提示说两遍、时间行状态不准**：安卓侧失败只说一遍，时间行按实际状态写。
+- **安卓 lint**：字形按钮补无障碍标签。
+
+### 文档
+
+- 新增 `docs/RELEASE-v2.7.0.md`；`docs/发版清单-v2.6.6.md` 顶部加历史归档横幅，并修正
+  `verify_all` 的项数口径与本机 exe 版本判据两处会让人跑错的硬错误。
+- `docs/autoupdate.md` 资产口径改为 6 个产物 / 12 个资产（含 `.sha256` 侧车），
+  按平台说明更新器怎么挑包。
+- README 修正：验收项数 14 → 16、`run-as` 包名改为 `com.relaydesk.app.debug`、
+  macOS 构建机改为 `macos-15`、功能矩阵补齐 `bubbles` / `devices` / `self` / `ui`，
+  并补「身份与地址漂移」「手机界面自动化」两节。
+- `scripts/check_doc_paths.py` 与 `scripts/check_markdown.py` 排除 `.claude` / `.lancer` / `.tmp`，
+  主 checkout 的「缺失路径 / 表格错列」误报清零。
+
 ## [v2.6.6] - 2026-11-26
 
 ### 新增

@@ -42,9 +42,23 @@ flixd 启动突发后还会每 30s 重发一次（2 包），让晚启动的节�
 
 设置页「自动连接」默认开启：同网段发现的未配对设备会自动发起配对，对端核验身份后直接
 写库，两端都不需要点确认；GUI 设备设置里可单独关掉某台设备（prefs `autoConnect.devices`）。
-自动配对只在"已在该 IP 发现过 + `ping_v2` 在该地址答出的指纹一致"时成立，伪造指纹不会被
-信任；核验在后台完成，ask 立即回 `301`，不占对端 HTTP 预算。Android 侧开关是
-`auto_connect`。模型共享（网关）上次开着的话，应用重启后会自己拉起。
+自动配对只在"已在该 IP 发现过 + `ping_v2` 在该地址答出的指纹一致"时成立；核验在后台完成，
+ask 立即回 `301`，不占对端 HTTP 预算。Android 侧开关是 `auto_connect`。模型共享（网关）
+上次开着的话，应用重启后会自己拉起。
+
+两个方向分开管：`autoConnect` 管「我主动去连发现的设备」，`autoPairLan` 管「别人来配对时
+自动接受」。后者默认也开：来源在私有网段、且 `ping_v2` 在该地址答出同一个指纹就写库，不用
+人输 4 位码；关掉（prefs `autoPairLan`，Android 侧 `auto_pair_lan`）就回到要配对码的人工流程。
+这是明确的取舍：指纹是对方自报的，能证明的只是「那个地址上确实有机器自称该身份」，所以
+autoPairLan 开着时，**同一私有网段里任何主机都能与本机配对**。公网地址永远不自动配对。
+
+## 身份与地址漂移
+
+身份以**指纹**为准，地址只是「上次在哪见过它」。设备换 IP（DHCP、Wi-Fi 切 USB 桥、NAT）后，
+桌面 `/file` 与 CLI `shell`/`send` 不会直接报 not-paired：先向来源地址发 `ping_v2`，对端自报
+同一个指纹就把新地址写回设备表并继续；失败才给可诊断的错误。桌面侧同一指纹每小时最多自愈
+3 次（限流防刷）。CLI 区分 `not-paired` / `address-drift` / `unreachable` 三种失败——看报错
+就知道该 `flix pair` 还是查网络。
 
 ## 设备在线判定与诊断
 
@@ -74,7 +88,7 @@ daemon 没有命令行参数，靠这一项）。对端设备通道不通时，�
 | 探测 | `flix probe <ip[:port]>` | flix_probe | ✅ 404 "Route not found" |
 | 局域网诊断（网卡/组播/防火墙/端口可达） | `flix netcheck [--json]` | — | — |
 | 手动添加（ping_v2 握手） | `flix ping <ip[:port]>` | — | ✅ 官方 UI 添加成功 |
-| 配对（askPairDevice/confirmPairDevice，`--code` 必填：对端 4 位配对码） | `flix pair <ip[:port]> --code <码>` | flix_pair | ✅ 双侧 pair_devices 落库 |
+| 配对（askPairDevice/confirmPairDevice；双方都开自动配对时免码，否则 `--code` 填对端 4 位配对码） | `flix pair <ip[:port]> [--code <码>]` | flix_pair | ✅ 双侧 pair_devices 落库 |
 | 文本气泡（type 0） | `flix send-text` | flix_send_text | ✅ |
 | 文本持久投递（离线排队 → 30s 重投 → TTL 7 天） | `flix outbox` | — | 线格式不变 |
 | 剪贴板投递（TransIntent clipboard） | `flix clipboard` | flix_send_clipboard | ✅ |
@@ -90,6 +104,10 @@ daemon 没有命令行参数，靠这一项）。对端设备通道不通时，�
 | Windows 桌面控制台 | `flix gui`（PySide6 Essentials） | — | 自有 GUI |
 | Android ADB 设备/报告 | `flix adb devices` / `flix adb report` | flix_adb_devices / flix_adb_report | 本机 USB/无线 ADB |
 | ADB 文件往返 | `flix adb push` / `flix adb pull` | flix_adb_push / flix_adb_pull | 本机授权设备 |
+| 本机身份（指纹、别名、端口） | `flix self` | flix_self / flix_status | — |
+| 已知设备列表（本地库，带配对/地址） | `flix devices` | flix_devices | — |
+| 收件：最近收到的文本/文件气泡 | `flix bubbles` | flix_bubbles | — |
+| 原生群聊窗口（轻量，`gui` 是完整控制台） | `flix ui` | — | flixcli 间 |
 
 ## AI 接入（MCP）
 
@@ -144,6 +162,12 @@ flix adb --json --serial cc75218b pull /sdcard/Download/photo.png F:\\cache\\pho
 当前设备可能同时显示 USB 序列号和无线序列号；必须显式指定 `--serial`，避免传输目标歧义。
 ADB shell 默认只返回 `approval_required`；只有本机操作者显式加 `--approve` 才会执行。
 通过 Git Bash 调用时，适配器会还原被 MSYS 转换的 `/sdcard/...` 远端路径。
+
+手机界面自动化不用点屏幕：APK 支持
+`am start -n com.relaydesk.app.debug/com.relaydesk.app.MainActivity -e rdProbe <name>`，
+`name` 为 `devices` / `groups` / `qr` / `settings` / `sendfile`，直接落到对应界面（另有
+`-e peer <指纹>` 开单聊、`-e group <gid>` 开群聊）。`python tests/phone_ui_screens.py`
+把这几屏一次截到 `.ui-shots/`。HyperOS 拒绝 adb 注入输入事件，这是唯一可靠的自动化入口。
 
 ## 桌面控制台
 
@@ -230,8 +254,8 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   对端中继不通只作提示（不算本机故障）。
   `flix models doctor --watch 600` 持续观察并给漂移结论
   （模型数变化、新增失败、active 泄漏、补全变慢）。
-  `python tests/acceptance_lan_models.py` 一条命令跑完 14 项功能验收
-  （双协议、流式、工具调用、鉴权、并发、断开清理、自检页），发布前后各跑一次。
+  `python tests/acceptance_lan_models.py` 一条命令跑完 16 项功能验收
+  （双协议、流式、工具调用、鉴权、并发、断开清理、自检页、页面与后端一致），发布前后各跑一次。
 
 ## 自动更新
 
@@ -403,7 +427,7 @@ powershell -File scripts\build_exe.ps1     # 产物：dist\flix.exe、dist\flixd
 
 ## macOS .app
 
-GitHub Actions 在 `macos-14`（Apple Silicon）和 `macos-15-intel`（Intel）上构建
+GitHub Actions 在 `macos-15`（Apple Silicon）和 `macos-15-intel`（Intel）上构建
 `RelayDesk-macos-<arch>.zip`，workflow 为 `.github/workflows/build-macos.yml`。
 本地构建：
 
@@ -446,8 +470,11 @@ APK 的 versionCode 由 `pyproject.toml` 推导（`major*10000+minor*100+patch`�
 仓库密钥；两者任一失守，手机上的更新器下载成功也会装不上，报
 `INSTALL_FAILED_VERSION_DOWNGRADE` 或 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
 已经在用的包如果来自某个已丢失的调试密钥，只能卸载重装；动手前先备份
-`adb exec-out "run-as com.relaydesk.app tar -cf - -C /data/data/com.relaydesk.app ." > backup.tar`，
+`adb exec-out "run-as com.relaydesk.app.debug tar -cf - -C /data/data/com.relaydesk.app.debug ." > backup.tar`，
 装完用 `run-as` 解回去（聊天库 `databases/relaydesk.db` 与 `shared_prefs` 都在里面）。
+`run-as` 的包名是 **debug 包的 applicationId**：`build.gradle.kts` 里是
+`com.relaydesk.app` + `applicationIdSuffix = ".debug"`，所以要写 `com.relaydesk.app.debug`；
+换成正式包时按实际 applicationId 替换。
 
 ## 仓库自动化
 

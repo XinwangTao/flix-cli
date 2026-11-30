@@ -18,9 +18,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def discover_docs() -> list[Path]:
-    """仓库里所有会被人照着做的 md（含 docs/ 与 docs/product/）。"""
+    """仓库里所有会被人照着做的 md（含 docs/ 与 docs/product/）。
+
+    `.claude/worktrees/**` 是嵌在本仓里的旧 worktree 副本，`.lancer/summaries/**`
+    则是历史会话摘要：它们引用的是**各自分支**里的文件，拿去和当前 checkout 比
+    必然全是「缺失」。`.tmp/**` 是各轮验证的一次性报告（不是交付文档）。
+    这三类都不该计入「文档引用了不存在的路径」。
+    """
     skip_dirs = {".git", "node_modules", ".venv", "build", "dist",
-                 "dist_new", ".pytest_cache", ".mypy_cache", "android"}
+                 "dist_new", ".pytest_cache", ".mypy_cache", "android",
+                 ".claude", ".lancer", ".tmp"}
     found: list[Path] = []
     for path in ROOT.rglob("*.md"):
         if any(part in skip_dirs for part in path.relative_to(ROOT).parts):

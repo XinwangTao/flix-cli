@@ -72,5 +72,5 @@ v1 装到小米平板 5 Pro 后，只有 App 在前台时才能收消息/文件�
 - 发送重试：文本消息首发 + 3 次重试（0.5s/1.5s/4s，重试超时 5s）；`status` 1=发送中、2=失败可点红气泡重发。已实测正常路径 status 0；失败/退避路径仅代码走查，未构造断网场景（关 Wi-Fi 会断 adb TCP，风险大）。
 - 边界：文件发送失败仅标红，重发=重新选文件（未做自动重传）；无离线持久队列。
 - 同机多指纹：桌面 prefs 重置会生成新 uuid（本机实测 `%APPDATA%\flixcli` 4c4ca286、嵌套 `flixcli\flixcli` 2e05614d、更早 c4330534），安卓侧已修：探活按 `/ping_v2` 实际返回的 fingerprint 落库（`RelayService.probeDevices`），列表按「alias+ip」去重（在线 > 已配对 > 最新 seenAt，`MainActivity.dedupeDevices`）。实测旧指纹行不再被刷成在线、列表只留一行。
-- 测试辅助：`com.android.adbkeyboard/.AdbIME` + `im`/`input text` 注入中文输入，事后切回讯飞；拉库用 `adb exec-out run-as com.relaydesk.app cat databases/relaydesk.db`（`run-as cp` 到 /sdcard 会被拒）。
+- 测试辅助：`com.android.adbkeyboard/.AdbIME` + `im`/`input text` 注入中文输入，事后切回讯飞；拉库用 `adb exec-out run-as com.relaydesk.app.debug cat databases/relaydesk.db`（`run-as cp` 到 /sdcard 会被拒）。
 

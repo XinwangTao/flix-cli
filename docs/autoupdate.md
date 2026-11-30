@@ -116,5 +116,9 @@ flix update --force        # 已是最新也重装一遍
 
 - 只跟 `releases/latest`（可 `--pre` 放宽），不跟随 main 分支的每次提交。
 - 不做代码签名校验：只校验发布资产的 sha256。攻击面等于 GitHub 账号本身。
-- 目前 release 只提供 Windows 资产；macOS/Linux 上 `--check` 会得到 `no-asset` 错误而不是装错包。
+- Release 提供 **6 个产物、各带 `.sha256` 侧车（共 12 个资产）**：`win64`、`win64-full`、
+  `macos-arm64`、`macos-x86_64`、`linux-x86_64`、`android`（APK）。更新器按平台挑包：
+  Windows 分 lite/full 两条通道（装过 full 的不会退化成 lite）；macOS 按 arm64/x86_64
+  区分（装错架构的包起不来，只有装后健康检查能发现）；Linux 取 `linux` 包。
+  Android 用 APK 安装，不走这个更新器。
 - 不会自动下载/替换 `dist\` 之外的开发副本，除非 `--exe` 显式指定。

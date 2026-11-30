@@ -12,8 +12,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# `.claude/worktrees/**` 是嵌在本仓里的旧 worktree 副本，`.lancer/summaries/**`
+# 是历史会话摘要，`.tmp/**` 是一次性验证报告：它们都不属于要发布的文档，
+# 扫进来只会让主 checkout 恒红（18 处全在 .claude/worktrees 里，tracked 0 处）。
 SKIP_DIRS = {".git", "node_modules", ".venv", "build", "dist", "dist_new",
-             ".pytest_cache", ".mypy_cache", "android"}
+             ".pytest_cache", ".mypy_cache", "android",
+             ".claude", ".lancer", ".tmp"}
 
 
 def walk():

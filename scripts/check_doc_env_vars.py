@@ -11,7 +11,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "node_modules", ".venv", "build", "dist", "dist_new",
-             ".pytest_cache", ".mypy_cache", "android"}
+             ".pytest_cache", ".mypy_cache", "android",
+             # 本地 worktree 副本与联调临时目录：里面的文档不是仓库内容，
+             # 会把「文档里提到的变量没人用」刷成上百条误报（2026-11-30）。
+             ".claude", ".lancer", ".tmp"}
 
 DOC_VAR = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)|\b(RD_[A-Z0-9_]+|FLIX_[A-Z0-9_]+)\b")
 # 代码里出现环境变量名的三种方式：
