@@ -84,6 +84,9 @@ class RelayService : Service() {
             startDiscovery(port)
             updateServiceNotification("设备通道 :$port · 后台接收已开启")
         }
+        // 让已经打开的界面知道「绑定时机」变了：设置页据此立刻重画，
+        // 而不是继续显示启动前的快照（冷启动时 Activity 早于服务 onCreate）。
+        Runtime.emit("service")
 
         worker = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "relaydesk-probe").apply { isDaemon = true }
@@ -132,7 +135,12 @@ class RelayService : Service() {
      * 由设置页在后台线程调用（绑定本身最多阻塞 10 秒）。
      */
     fun retryChannel(): Int? {
-        if (Runtime.channelListening && server != null) return Runtime.servicePort
+        if (server != null) {
+            // 已经有服务器对象（绑定成功过）：以它为准，别在已监听时再 bind 一次，
+            // 那会撞上自己占用的端口、或把旧 server 泄漏掉。
+            Runtime.channelListening = true
+            return Runtime.servicePort.takeIf { it > 0 }
+        }
         val port = startChannel()
         Runtime.servicePort = port ?: 0
         Runtime.channelListening = port != null
@@ -142,6 +150,7 @@ class RelayService : Service() {
         } else {
             updateServiceNotification("设备通道不可用：8891/18991 均被占用")
         }
+        Runtime.emit("service")
         return port
     }
 

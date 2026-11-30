@@ -98,7 +98,8 @@ class MainActivity : Activity() {
     private var channelReceiveView: TextView? = null
     private var channelPortView: TextView? = null
     private var channelAddressView: TextView? = null
-    private var channelProbed = false
+    /** 回环自证结论：null=还没测出（探测中），true=确认在听，false=多次都没答话。 */
+    private var channelProbeListening: Boolean? = null
     private var settingsGen = 0
     // in-conversation search (v2D)
     private lateinit var searchRow: LinearLayout
@@ -129,6 +130,9 @@ class MainActivity : Activity() {
         const val MODE_DEVICES = "devices"
         const val MODE_GROUPS = "groups"
         const val QR_SCAN_REQUEST = 42
+        /** 设置页回环自证：冷启动竞态下最多试几次、每次间隔多久。 */
+        const val CHANNEL_PROBE_TRIES = 4
+        const val CHANNEL_PROBE_DELAY_MS = 800L
         val AVATAR_COLORS = intArrayOf(
             0xFF3478F6.toInt(), 0xFF8E6BFF.toInt(), 0xFF2FB59A.toInt(),
             0xFFE0703B.toInt(), 0xFFC94F7C.toInt(), 0xFF3F9AE0.toInt())
@@ -921,6 +925,18 @@ class MainActivity : Activity() {
 
     private fun onRuntimeEvent(event: String, payload: Any?) {
         when (event) {
+            // 服务刚绑定好端口（或重启）：设置页若开着，立刻按最新状态重画，
+            // 不用等下一次轮询——冷启动时服务比设置页晚一步是常态。
+            "service" -> {
+                refreshServiceState()
+                if (::settingsScreen.isInitialized &&
+                    settingsScreen.visibility == View.VISIBLE) {
+                    renderChannelRows()
+                    if (!channelIsListening() && channelProbeListening == null) {
+                        verifyChannelState()
+                    }
+                }
+            }
             "devices" -> {
                 remapCurrentPeer()
                 refreshDevices()
@@ -2916,7 +2932,7 @@ class MainActivity : Activity() {
         // 冷启动时 Activity 先 buildUi、后 startForegroundService，服务还没 onCreate，
         // 此刻读 Runtime 一定是「未运行」——真机上「在听却写未运行」就是这么来的。
         // 所以先按快照画，再在后台核实真实监听状态回填（不信任单一标志）。
-        channelProbed = false
+        channelProbeListening = null
         refreshSettings()
         settingsScreen.visibility = View.VISIBLE
         listScreen.visibility = View.GONE
@@ -3209,17 +3225,26 @@ class MainActivity : Activity() {
     /**
      * 通道四态文案。顺序照桌面设置页的教训：先看服务在不在，再看端口在不在听，
      * 否则「已开启但端口被占」会被写成「运行中」（tests/test_gui_model_gateway.py
-     * 里同一条规则）。探测未完成且服务还没起来时写「检测中…」，不写「未开启」。
+     * 里同一条规则）。探测未完成时写「检测中…」，不写「未开启」。
+     *
+     * 判定优先级：**服务自己报的绑定状态可信**（`Runtime.channelListening` 只在
+     * `startChannel()` 成功后置 true），回环自证只用来「补真」——冷启动时 Activity
+     * 先画设置页、服务稍后才绑定，那一瞬间探测落空不代表没在听，绝不能反向把
+     * 服务报的 true 改成 false（旧实现在这里把「在听」写成了「未监听」）。
      */
+    private fun channelIsListening(): Boolean =
+        Runtime.channelListening || channelProbeListening == true
+
     private fun channelReceiveLabel(): String = when {
-        Runtime.channelListening -> "在听"
+        channelIsListening() -> "在听"
+        channelProbeListening == false && !Runtime.serviceRunning -> "未开启"
         Runtime.serviceRunning -> "已开启 · 未监听"
-        channelProbed -> "未开启"
         else -> "检测中…"
     }
 
     private fun channelPortLabel(): String = when {
-        Runtime.channelListening && Runtime.servicePort > 0 -> Runtime.servicePort.toString()
+        channelIsListening() && Runtime.servicePort > 0 -> Runtime.servicePort.toString()
+        channelIsListening() -> "在听"
         Runtime.serviceRunning -> "— · 点此重试"
         else -> "—"
     }
@@ -3228,12 +3253,12 @@ class MainActivity : Activity() {
     private fun channelAddressLabel(): String {
         val ip = localIpv4()
         if (ip.isNotEmpty()) return ip
-        return if (Runtime.channelListening) "未连 Wi-Fi · USB/adb 可收"
+        return if (channelIsListening()) "未连 Wi-Fi · USB/adb 可收"
                else "未连接 Wi-Fi"
     }
 
     private fun channelStateColor(): Int = when {
-        Runtime.channelListening -> getColor(R.color.accent)
+        channelIsListening() -> getColor(R.color.accent)
         Runtime.serviceRunning -> getColor(R.color.danger)
         else -> getColor(R.color.textMuted)
     }
@@ -3245,13 +3270,7 @@ class MainActivity : Activity() {
         channelAddressView?.text = channelAddressLabel()
     }
 
-    /**
-     * 回环 ping 自己的设备通道，返回真实监听端口；null = 没在听。
-     *
-     * 这是唯一能回答「服务真的在听吗」的证据：静态标志可能滞后（冷启动/端口被占），
-     * 而平端口号可能被同机另一个产品（Flix 的 8891）答话——所以用返回的
-     * fingerprint 是不是自己来判定，端口清单里谁是自己的就认谁。
-     */
+    /** 回环 ping 自己的设备通道，返回真实监听端口；null = 这次没答话。 */
     private fun liveChannelPort(): Int? {
         val candidates = (listOf(Runtime.servicePort) + listOf(Wire.DEVICE_PORT, 18991))
             .filter { it in 1..65535 }.distinct()
@@ -3259,46 +3278,57 @@ class MainActivity : Activity() {
             try {
                 val modal = ChannelClient.pingV2("127.0.0.1", port, fingerprint, alias,
                     Runtime.servicePort.takeIf { it > 0 } ?: port, timeoutMs = 900)
-                if (modal.optString("fingerprint") == fingerprint) return port
-            } catch (_: Exception) {
-                // 这个候选没在听（或不是我们的通道）：试下一个
+                val gotFp = modal.optString("fingerprint")
+                val gotPort = modal.optInt("port", 0)
+                if (gotFp == fingerprint) {
+                    android.util.Log.i("RD", "channel probe: 127.0.0.1:$port answered" +
+                        " fingerprint=${gotFp.take(8)} port=$gotPort -> ours, listening")
+                    return port
+                }
+                android.util.Log.i("RD", "channel probe: 127.0.0.1:$port answered" +
+                    " fingerprint=${gotFp.take(8)} -> not ours")
+            } catch (e: Exception) {
+                android.util.Log.i("RD", "channel probe: 127.0.0.1:$port" +
+                    " ${e.javaClass.simpleName}: ${e.message}")
             }
         }
         return null
     }
 
     /**
-     * 后台核实一遍真实监听状态，再回填「通道」三行；不阻塞主线程。
+     * 后台核实真实监听状态，回填「通道」三行；不阻塞主线程。
      *
-     * [retries] 是给冷启动竞态留的余量：Activity 先画设置页、服务稍后才绑定端口，
-     * 第一次探测可能落空。探测本身很便宜（回环 connect 被拒是毫秒级），失败时
-     * 只再补一两次，不会一直转。
+     * 冷启动时 Activity 先画设置页、RelayService 稍后才绑定端口，第一次探测落空
+     * 是正常竞态，所以隔 800ms 再自证（未监听时 connect 被拒是毫秒级），最多
+     * [CHANNEL_PROBE_TRIES] 次。**探测失败不清 `Runtime.channelListening`**：
+     * 那个标志由服务在绑定成功后置 true，是更权威的证据。
      */
-    private fun verifyChannelState(retries: Int = 2) {
+    private fun verifyChannelState(attempt: Int = 0) {
         val gen = settingsGen
         Thread {
             val livePort = liveChannelPort()
             mainHandler.post {
                 if (gen != settingsGen || isFinishing) return@post
                 if (livePort != null) {
-                    // 探测到自己答话 = 服务对象和监听端口都在。
                     Runtime.channelListening = true
                     Runtime.servicePort = livePort
                     Runtime.serviceRunning = true
-                } else if (Runtime.channelListening) {
-                    // 标志说在听、回环却连不上：以实测为准，别骗用户。
-                    Runtime.channelListening = false
-                    android.util.Log.e("RD",
-                        "channel probe: flag said listening but loopback refused")
+                    channelProbeListening = true
+                    renderChannelRows()
+                    refreshServiceState()
+                    return@post
                 }
-                if (livePort == null && !Runtime.serviceRunning && retries > 0) {
-                    // 还在冷启动窗口里：先别下「未开启」的结论，稍后再核实。
+                if (attempt < CHANNEL_PROBE_TRIES - 1) {
                     mainHandler.postDelayed({
-                        if (gen == settingsGen) verifyChannelState(retries - 1)
-                    }, 1200)
-                } else {
-                    channelProbed = true
+                        if (gen == settingsGen) verifyChannelState(attempt + 1)
+                    }, CHANNEL_PROBE_DELAY_MS)
+                    return@post
                 }
+                android.util.Log.e("RD", "channel probe: no answer after" +
+                    " $CHANNEL_PROBE_TRIES tries" +
+                    " (serviceRunning=${Runtime.serviceRunning}" +
+                    " flagListening=${Runtime.channelListening})")
+                channelProbeListening = false
                 renderChannelRows()
                 refreshServiceState()
             }
@@ -3307,7 +3337,7 @@ class MainActivity : Activity() {
 
     private fun onChannelRowTap() {
         when {
-            Runtime.channelListening ->
+            channelIsListening() ->
                 toast("设备通道正在监听 :${Runtime.servicePort}")
             Runtime.serviceRunning -> retryChannelNow()
             else -> {
