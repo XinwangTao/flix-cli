@@ -1,3 +1,29 @@
+## [v2.8.0] - 2026-11-30
+
+> 用户决策：不要配对密钥，局域网扫到就配上，并且必须能和官方 Flix 通信。
+
+### 变更
+
+- **配对改为零交互**：私有网段收到 `askPairDevice`（`verifyDevice` 是本机）直接配对并回
+  `{0: success}`，不再要求配对码；仍尊重 `autoPairLan` / `autoConnect` 两个开关。公网来源永不自动配对。
+- **身份回到「配对即身份」**：共享密钥降级为**可选增强**。基础通道（气泡/文件/剪贴板/群同步）
+  配对 + 私有网段即可地址自愈；**特权通道**（rdShell/PTY/WebRTC）地址漂移一律 403
+  `address-drift-needs-repair` 且不自愈；有密钥时仍验签，坏签名仍 403（不降级）。
+- **安全边界明确交给能力授权**：配对只授予 `message`，`exec`/`screen`/`control` 仍须本机显式授予
+  （`flix trust` / 桌面「设备授权」）。配对 ≠ 授权不变。
+- **端口候选加 8892**：新增 `PROBE_PORTS=(8891,18991,8892)`。官方 Android 端设备端口是 8892，
+  此前只探 8891/18991，**永远连不到官方客户端**——这是互通失败的真正原因。
+- **发现即自动配对**：发起侧带去重与指数退避（1s→2s→4s…上限 300s）。
+- **群成员指纹仍收紧**：地址漂移时只回群名与人数。
+
+### 新增
+
+- `tests/integration/official_interop.py`：官方 Flix 互通验证脚本（需真机 + `adb forward`）。
+- `tests/test_identity_v280.py`、`tests/test_auto_pair_v280.py`：新契约守卫。
+
+### 文档
+
+- `docs/RELEASE-v2.8.0.md`：官方协议实测差异、行为变化、已知取舍。
 ## [v2.7.2] - 2026-11-30
 
 > 第二轮红队审查在 v2.7.1 上攻破：持有合法共享密钥即可 `rdShell` 执行命令，而
@@ -579,4 +605,5 @@
 [v2.2.0]: https://github.com/XinwangTao/flix-cli/compare/v2.1.0...v2.2.0
 [v2.1.0]: https://github.com/XinwangTao/flix-cli/compare/v2.0.0...v2.1.0
 [v2.0.0]: https://github.com/XinwangTao/flix-cli/releases/tag/v2.0.0
+
 
