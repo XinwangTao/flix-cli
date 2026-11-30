@@ -18,29 +18,37 @@
   **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。
 - **身份 ≠ 权利：配对之后还有一道「能力授权」**（见下节「能力授权」）。配对只说明
   「我认识这台设备」，不代表允许它执行命令 / 看屏幕 / 控制桌面。
-- **身份 = 配对时交换的 256-bit 共享密钥 + HMAC 请求签名**（v2.7.0 起，见下节）。
-  `/bubble`、`/file`、`/intent`（剪贴板 / rdShell / rdAgent / 群同步 / 接收确认）、
-  `/shell/pty` 所有入口共用一套判定：
-  1. 该 peer **有**共享密钥 → 只认签名。`X-Rd-Fp` 必须等于请求体里的 sender，
-     `|now - X-Rd-Ts| <= 300s`，nonce 未用过（进程内 LRU，按 fingerprint 分桶），
-     `X-Rd-Sig` 正确 —— 全部通过才放行。**验签成功才把来源地址写回**
-     `persistence_devices.ip`（地址漂移的正确解法：鉴权通过才更新路由缓存）。
-  2. 该 peer **没有**共享密钥（老配对）→ 只认「配对 + 来源地址一致」。地址不一致
-     时一律 403 `address-drift-needs-repair`：**不写回地址、不放行、也不再回调
-     `/ping_v2` 自证**。修复动作是重新配对交换密钥，而不是让服务端去猜。
-- **为什么删掉了「ping_v2 自证」**：fingerprint 在 announce 与 `/ping_v2` 上本来就
-  是公开的，旧实现「自报 fingerprint 相同就改写地址并放行」等价于没有鉴权。红队
-  2026-11-30 用隔离实例实测：知道公开 fingerprint 就能让 `/bubble` 200、`/file`
-  落盘、`/intent rdShell` 真执行命令、`/shell/pty` 101 —— 即远程命令执行。现在同一
-  请求一律 403 且 `persistence_devices.ip` 一个字节都不动（回归用例：
+- **身份 = 配对（v2.8.0 起，与官方 Flix 对齐）**。官方客户端没有共享密钥、没有签名头，
+  配对码也不校验（实测带错码 `9999` 仍回 `{0: success}`），所以「强制密钥」等于永远连不上
+  官方。v2.8.0 把身份退回「配对 + 来源地址」，共享密钥降级为**可选增强**：
+  - **基础通道**（`/bubble`、`/file`、`/intent` 的剪贴板/rdAgent/群同步/接收确认）：
+    已配对 + 私有网段来源即可放行；来源地址与记录不一致时**写回新地址**（地址是缓存）。
+  - **特权通道**（`/intent` 的 `action=rdShell`、`/shell/pty`、`/webrtc/*`）：
+    来源地址与记录**必须严格一致**，漂移一律 403 `address-drift-needs-repair`，**不写回**。
+    这是为了避免红队那类「把记录改到攻击者地址上再执行命令」的路径。
+  - **签名仍然有效但不强制**：peer 有密钥时校验 `X-Rd-Fp/Ts/Nonce/Sig`；验签通过直接信任
+    （并写回地址）。**完全没有签名**时降级到上面的「配对即身份」；但**签名存在却是错的**
+    （坏签名 / 过期 / 重放 / fingerprint 不符）一律 403 —— 不允许「发个坏签名把请求
+    挤到弱路径上」。
+- **安全边界由能力授权承担（这是本版最重要的一句）**：因为身份可以被同网段冒充，
+  所以 `exec`（rdShell / PTY）、`screen`（屏幕共享）、`control`（远程控制）**默认全拒**，
+  必须在本机显式授予（`flix trust <fp> --allow exec,screen,control` 或桌面「设备授权」）。
+  配对只自动授予 `message`。回归用例：`tests/test_identity_v280.py`、
+  `tests/test_capability_grants.py`。
+- **已知残余风险（明确写出来，不藏着）**：同一网段里能伪造 fingerprint 的主机可以被
+  配对上（与官方行为一致），从而**能收发消息与文件**（`message` 级）。它**不能**执行命令、
+  看屏幕或控制桌面 —— 除非有人在你的机器上显式授权了它。要连这个也关掉：
+  `autoPairLan=false`，或改用带密钥的配对（QR 带外）后把该 peer 加入白名单。
+- **为什么不再用「ping_v2 自证」**：fingerprint 在 announce 与 `/ping_v2` 上本就公开。
+  红队 2026-11-30 实测过它的后果：知道公开 fingerprint 就能让 `/bubble` 200、`/file`
+  落盘、`/intent rdShell` 真执行命令、`/shell/pty` 101 —— 即远程命令执行。
+  现在特权通道的地址漂移一律 403，且 `persistence_devices.ip` 不动（回归用例：
   `tests/test_secure_channel.py::RedTeamPoCTests`、
   `tests/test_transfer_security.py::AddressDriftRefusedTests`）。
-- **残余风险（传输无 TLS）**：配对时的共享密钥不再经过响应体回显（见「共享密钥」一节），
-  但走 HTTP 交换的密钥本身仍暴露给「具备中间人能力」的同网段攻击者
-  （ARP/DHCP 欺骗、恶意热点）。所以密钥按**来源**分级：二维码带外 = 强来源；
-  明文 HTTP = 弱来源，`flix models doctor` 会分别计数并提示重新扫码配对。
-  当前的缓解是「配对要人参与 + 局域网自动配对默认只在私有网段生效」，
-  不是密码学保证。要真正消除需要给设备通道加 TLS。
+- **残余风险（传输无 TLS）**：设备通道明文 HTTP，令牌与消息可被同网段嗅探；
+  共享密钥（可选）走 HTTP 交换时仍暴露给具备中间人能力者（ARP/DHCP 欺骗、恶意热点）。
+  二维码带外是强来源，明文 HTTP 是弱来源（`flix models doctor` 分别计数）。
+  要真正消除需要给设备通道加 TLS。
 - **局域网自动配对（`autoPairLan`，默认开）是一项明确的取舍，不是更强的验证**：
   同一私有网段（RFC1918 / 链路本地）里发来的配对请求，只要对方地址上确实有机器在
   `/ping_v2` 应答，就直接配对，不再要人输四位码。
