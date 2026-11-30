@@ -76,11 +76,19 @@ def main() -> int:
     record("bubble", status == 200 and "received bubble" in body,
            f"HTTP {status} {body[:60]}")
 
+    # 官方对重复的剪贴板内容回 `{311: clipboard data is repeat}`（去重）。
+    # 这是正常语义，不是失败；所以这里用唯一内容，并同时接受 311。
+    clip_text = f"interop-probe-{uuid.uuid4().hex[:8]}"
     clip = {"deviceId": SELF_FP, "bubbleId": "", "action": "clipboard",
-            "extra": {"text": json.dumps({"text": "probe", "time": now})}}
+            "extra": {"text": json.dumps({"text": clip_text, "time": now})}}
     status, body = post(base, "/intent", clip)
+    if "311" in body:
+        status, body = post(base, "/intent", {
+            "deviceId": SELF_FP, "bubbleId": "", "action": "clipboard",
+            "extra": {"text": json.dumps({
+                "text": clip_text + "-retry", "time": now})}})
     record("intent clipboard", status == 200 and "success" in body,
-           f"HTTP {status} {body[:60]}")
+           f"HTTP {status} {body[:60]}（311=重复内容，官方去重）")
 
     ask = {"deviceId": SELF_FP, "bubbleId": "", "action": "askPairDevice",
            "extra": {"verifyDevice": peer_fp, "verifyCode": "0000"}}
