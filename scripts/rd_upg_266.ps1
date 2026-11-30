@@ -34,10 +34,18 @@ $targetDir = "C:\Users\Administrator\Downloads\RelayDesk-v2.6.5-win64"
 Say ("new exe : " + $newExe + "  exists=" + (Test-Path -LiteralPath $newExe))
 Say ("target  : " + $targetDir + "  exists=" + (Test-Path -LiteralPath $targetDir))
 
+# 令牌以前明文写在这里，已随仓库公开（2026-11-30 红队查出）。现在只从环境变量取：
+#   $env:RD_MODEL_SOURCE_TOKEN = "rd-..."   # 从桌面端「模型共享」面板复制
+$token = $env:RD_MODEL_SOURCE_TOKEN
+if (-not $token) {
+    Say "缺少 RD_MODEL_SOURCE_TOKEN 环境变量（桌面端「模型共享」面板可复制），已中止"
+    exit 4
+}
+
 try {
     & $apply -NewExe $newExe -TargetDir $targetDir `
         -ModelSource "http://192.168.237.7:18993" `
-        -ModelSourceToken "rd-REVOKED-SEE-ENV-RD_MODEL_SOURCE_TOKEN" `
+        -ModelSourceToken $token `
         -LogPath "C:\Users\Administrator\Downloads\rd-update.log"
     Say ("apply returned, exit=" + $LASTEXITCODE)
 } catch {

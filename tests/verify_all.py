@@ -71,6 +71,8 @@ def main() -> int:
     step("路径转义自检", ["scripts/check_path_escapes.py"], env_local)
     step("PowerShell 语法自检", ["scripts/check_ps1_syntax.ps1"], env_local)
     step("配置文件语法自检", ["scripts/check_config_syntax.py"], env_local)
+    # 仓库是公开的：令牌写进被跟踪文件就等于泄露（2026-11-30 红队查出过一次）
+    step("硬编码令牌自检", ["scripts/check_secrets.py"], env_local)
     # 元检查：给每个检查器注入已知错误，确认它真的会失败（恒绿的网比没有更糟）
     step("检查器有效性", ["scripts/check_checkers.py"], env_local)
     step("exe 与源码新鲜度", ["scripts/check_dist_fresh.py"], env_local)
