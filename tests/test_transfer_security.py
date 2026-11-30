@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from aiohttp import ClientSession, web
 
@@ -119,6 +121,138 @@ class TransferSecurityTests(unittest.TestCase):
             multi.write_bytes(b"d")
             self.assertEqual(server._unique_destination(str(multi)),
                              str(root / "archive.tar (1).gz"))
+
+
+class AddressDriftHealTests(unittest.TestCase):
+    """地址漂移自愈：/file 的身份证明从「来源 IP 相等」换成「ping_v2 自报指纹」。
+
+    真实现场（手机 logcat）：`file: rid=... remote=127.0.0.1`，而桌面设备表里存
+    的还是 `192.168.137.1` → 旧代码 403 `source mismatch`，命令行侧只看到
+    upload-failed，完全看不出这是地址漂移。修复后：已配对 + 气泡记录存在的前提
+    不变，只有对端在来源地址上自报同一个 fingerprint 才改写地址并继续。
+    """
+
+    SENDER = "d8c6383e-65a9-48d8-82b2-82afc57b0fde"
+    STALE_IP = "192.168.137.1"
+    STORED_PORT = 19593
+
+    def setUp(self):
+        server._address_heal_marks.clear()
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.downloads = root / "downloads"
+        self.downloads.mkdir()
+        self.store = Store(root / "db.sqlite")
+        self.store.set_pref("saveDir", str(self.downloads))
+        self.store.upsert_device(self.SENDER, alias="PHONE", ip=self.STALE_IP,
+                                 port=self.STORED_PORT)
+        self.store.add_pair(self.SENDER, "0000")
+        self.ident = {"fingerprint": "self", "alias": "test",
+                      "deviceModel": "Windows"}
+        self._runner = None
+
+    def tearDown(self):
+        server._address_heal_marks.clear()
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _arm_pending_file(self, rid: str, name: str = "photo.bin",
+                          size: int = 4) -> None:
+        """登记一条待落盘的 file 气泡（不走 /bubble：那条路由按来源 IP 拒绝）。"""
+        self.store.con.execute(
+            "INSERT INTO bubble_entities (id, from_device, to_device, type, time)"
+            " VALUES (?,?,?,?,?)", (rid, self.SENDER, "self", 3, 1))
+        self.store.con.execute(
+            "INSERT INTO file_contents (id, group_id, resource_id, name, mime_type,"
+            " name_with_suffix, size, path, state, progress, width, height,"
+            " waiting_for_accept) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rid, "", rid, name, "application/octet-stream", name, size,
+             None, 2, 0.0, 0, 0, 1))
+        self.store.con.commit()
+
+    async def _post_file(self, rid: str, body: bytes,
+                         name: str = "photo.bin"):
+        app = make_app(self.store, self.ident, lambda *_: None)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        self._runner = runner
+        port = runner.addresses[0][1]
+        async with ClientSession() as client:
+            return await client.post(
+                f"http://127.0.0.1:{port}/file",
+                params={"share_id": rid, "file_name": name}, data=body)
+
+    def _sender_ip(self) -> str:
+        row = self.store.con.execute(
+            "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
+            (self.SENDER,)).fetchone()
+        return row[0] if row else ""
+
+    def _run_case(self, fake_ping):
+        """发起一次漂移来源的上传，返回 (status, text) 并在结束后清理服务。"""
+
+        async def run():
+            rid = str(uuid.uuid4())
+            self._arm_pending_file(rid)
+            try:
+                with patch("flixcli.channel.ping_v2", fake_ping):
+                    response = await self._post_file(rid, b"data")
+                    return response.status, await response.text()
+            finally:
+                if self._runner is not None:
+                    await self._runner.cleanup()
+
+        return asyncio.run(run())
+
+    def test_proven_fingerprint_moves_the_address_and_accepts_the_upload(self):
+        calls = []
+
+        async def fake_ping(ip, ident, **kwargs):
+            calls.append((ip, kwargs.get("port")))
+            return {"fingerprint": self.SENDER, "port": kwargs.get("port")}
+
+        status, text = self._run_case(fake_ping)
+        self.assertEqual(status, 200, text)
+        self.assertEqual((self.downloads / "photo.bin").read_bytes(), b"data")
+        self.assertEqual(self._sender_ip(), "127.0.0.1")
+        self.assertTrue(calls, "heal must prove the fingerprint by ping_v2")
+
+    def test_wrong_fingerprint_keeps_403_but_explains_why(self):
+        async def fake_ping(ip, ident, **kwargs):
+            return {"fingerprint": "attacker", "port": kwargs.get("port")}
+
+        status, detail = self._run_case(fake_ping)
+        self.assertEqual(status, 403)
+        self.assertIn(f"expected={self.STALE_IP}", detail)
+        self.assertIn("remote=127.0.0.1", detail)
+        self.assertIn("fingerprint", detail)
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
+        self.assertFalse((self.downloads / "photo.bin").exists())
+
+    def test_unreachable_source_keeps_403_and_says_nobody_answered(self):
+        async def fake_ping(ip, ident, **kwargs):
+            raise OSError("unreachable")
+
+        status, detail = self._run_case(fake_ping)
+        self.assertEqual(status, 403)
+        self.assertIn("no ping_v2 answer", detail)
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
+
+    def test_heal_is_rate_limited_per_fingerprint(self):
+        calls = []
+
+        async def fake_ping(ip, ident, **kwargs):
+            calls.append(ip)
+            return {"fingerprint": self.SENDER, "port": kwargs.get("port")}
+
+        now = time.monotonic()
+        server._address_heal_marks[self.SENDER] = [now, now, now]
+        status, detail = self._run_case(fake_ping)
+        self.assertEqual(status, 403)
+        self.assertIn("limit", detail)
+        self.assertEqual(calls, [], "over the limit no probe may be sent")
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
 
 
 if __name__ == "__main__":

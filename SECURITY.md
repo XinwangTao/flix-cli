@@ -15,8 +15,23 @@
 ## 设计上的边界（已知且非漏洞）
 
 - `flixd` 与官方 Flix 客户端同处一个局域网时，任何能发起 announce 的设备都可被列为「已发现」；
-  **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。从 v2.2.1-hardened 起，
-  已配对还要来源 IP 与设备记录一致（`pair_devices` + `persistence_devices.ip`），两者缺一即 403。
+  **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。已配对还要求来源地址
+  与设备记录一致（`pair_devices` + `persistence_devices.ip`）；地址不一致时先按下面的
+  「地址漂移自愈」做 `ping_v2` 指纹自证，自证失败即 403。
+- **地址漂移自愈**：配对身份是 fingerprint，`persistence_devices.ip` 只是缓存的位置。
+  `/file` 上传发现来源 IP 与记录不一致时，先用 `ping_v2` 回调**来源主机**（该 peer 已存的
+  端口，失败再试 8891/18991），只有对端自报的 fingerprint 与 sender 相同，才把
+  `persistence_devices.ip` 更新为新来源并继续这次上传；同一 fingerprint 每小时最多 3 次
+  尝试（计数在探测之前，进程重启清零），超出直接 403。前置条件不放宽：rid 对应的气泡记录
+  必须存在、sender 必须已配对。自证失败仍是 403，但 detail 会交代 expected/remote 与失败
+  原因（没人应答 / 应答指纹不符 / 超限），便于现场定位。
+  CLI 的目标解析同理：`ip:port` 未命中配对时先 `ping_v2` 让对端自报指纹，已配对则写回新
+  地址后继续；「真没配对」「配对了但地址漂移」「对端不可达」是三种不同的报错。
+- 上述自愈的**残余风险**：局域网内知道某设备 fingerprint、且能让某台主机在 `ping_v2` 里
+  报出该 fingerprint 的人，可以把该设备的桌面侧记录地址改到自己这边，后续上传/命令就会
+  被当成「来自已配对来源」。这与现有信任边界一致——传输无 TLS、fingerprint 在 announce
+  和 `ping_v2` 上本来就公开、配对本身也不做密钥验证——所以不额外扩大攻击面；限流把「地址
+  被反复改写」压到每小时 3 次，且改写只能指向一个真的会用该 fingerprint 应答的主机。
 - **配对码是必需输入**：`askPairDevice` 的 `verifyCode` 必须等于本机 4 位配对码，否则返回失败；
   CLI/MCP 在发起网络请求前就拒绝无码调用。配对成功不会因为「对方声称已配对」而自动追加其他设备。
 - Web 界面 4 位 PIN 在 `GET /<pin>`、`/validate-code`、上传与 WebSocket 入口共享限流计数

@@ -91,6 +91,22 @@ class Store(context: Context) :
     fun deviceIp(fp: String): String? =
         device(fp)?.optString("ip")?.takeIf { it.isNotEmpty() }
 
+    /** Peer's device-channel port as last seen; 0 when unknown. */
+    fun devicePort(fp: String): Int =
+        device(fp)?.optInt("port", 0) ?: 0
+
+    /**
+     * Address drift self-heal: the peer proved its fingerprint at [ip] over
+     * /ping_v2, so move the stored address. Returns false when no device row
+     * exists (nothing to update - the caller logs it).
+     */
+    fun updateDeviceIp(fp: String, ip: String): Boolean {
+        val v = ContentValues().apply {
+            put("ip", ip); put("seen_at", System.currentTimeMillis())
+        }
+        return writableDatabase.update("devices", v, "fingerprint=?", arrayOf(fp)) > 0
+    }
+
     fun hasRecord(fp: String): Boolean =
         readableDatabase.rawQuery("SELECT 1 FROM devices WHERE fingerprint=?",
             arrayOf(fp)).use { it.moveToFirst() }

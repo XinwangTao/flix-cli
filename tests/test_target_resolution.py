@@ -4,15 +4,22 @@ Field case: `flix shell 192.168.237.200:18991` answered "not-paired" although
 the device is paired on :18991 — discovery had left a placeholder row for the
 official client's :8891 next to it, and matching on the bare address returned
 the placeholder first.
+
+Field case 2 (address drift): the device is paired but its stored address is
+stale (`192.168.137.1` while it now answers on `127.0.0.1`), so commands were
+refused with "not-paired" and asked the user to pair again. An address is a
+*location*; the fingerprint is the identity. Resolution now asks the peer at
+that address for its fingerprint over /ping_v2 before declaring it unpaired.
 """
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 
 from flixcli.config import Store
-from flixcli.routing import resolve_target
+from flixcli.routing import resolve_target, resolve_target_async
 
 IP = "192.168.237.200"
 PAIRED_FP = "d8c6383e-65a9-48d8-82b2-82afc57b0fde"
@@ -111,6 +118,85 @@ class SiblingDevicePortTests(unittest.TestCase):
     def test_unknown_port_has_no_sibling(self):
         from flixcli.cli import _sibling_device_port
         self.assertIsNone(_sibling_device_port(19999))
+
+
+class DriftedAddressResolutionTests(unittest.TestCase):
+    """地址漂移：存的是 192.168.137.1，设备其实已经在 127.0.0.1:18991 应答。"""
+
+    OLD_IP = "192.168.137.1"
+    NEW_IP = "127.0.0.1"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self._tmp.name) / "db.sqlite")
+        self.store.upsert_device(PAIRED_FP, alias="DESKTOP-K087HI9",
+                                 ip=self.OLD_IP, port=18991)
+        self.store.add_pair(PAIRED_FP, "1234")
+        self.ident = {"fingerprint": "self", "alias": "test",
+                      "deviceModel": "Windows"}
+
+    def tearDown(self):
+        self.store.close()
+        self._tmp.cleanup()
+
+    def _resolve(self, to: str, ping):
+        return asyncio.run(resolve_target_async(
+            self.store, self.ident, to, ping=ping, device_port=18991))
+
+    def _record(self, fingerprint: str) -> dict:
+        return next(row for row in self.store.devices()
+                    if row["fingerprint"] == fingerprint)
+
+    def test_drifted_address_resolves_when_ping_reports_a_paired_fingerprint(self):
+        calls = []
+
+        async def fake_ping(ip, ident, **kwargs):
+            calls.append((ip, kwargs.get("port")))
+            return {"fingerprint": PAIRED_FP, "port": kwargs.get("port")}
+
+        ip, port, fp, status = self._resolve(f"{self.NEW_IP}:18991", fake_ping)
+        self.assertEqual(status, "address-drift")
+        self.assertEqual((ip, port, fp), (self.NEW_IP, 18991, PAIRED_FP))
+        self.assertEqual(self._record(PAIRED_FP)["ip"], self.NEW_IP)
+        self.assertTrue(calls, "resolution must prove the fingerprint first")
+
+    def test_peer_that_moved_port_is_found_through_the_other_device_port(self):
+        async def fake_ping(ip, ident, **kwargs):
+            port = kwargs.get("port")
+            if port == 18991:
+                raise OSError("nothing on 18991")
+            return {"fingerprint": PAIRED_FP, "port": port}
+
+        ip, port, fp, status = self._resolve(f"{self.NEW_IP}:18991", fake_ping)
+        self.assertEqual(status, "address-drift")
+        self.assertEqual((ip, port, fp), (self.NEW_IP, 8891, PAIRED_FP))
+        self.assertEqual(self._record(PAIRED_FP)["port"], 8891)
+
+    def test_unpaired_peer_keeps_the_not_paired_answer(self):
+        async def fake_ping(ip, ident, **kwargs):
+            return {"fingerprint": OFFICIAL_FP, "port": kwargs.get("port")}
+
+        ip, port, fp, status = self._resolve(f"{self.NEW_IP}:18991", fake_ping)
+        self.assertEqual(status, "not-paired")
+        self.assertEqual((ip, port, fp), (self.NEW_IP, 18991, OFFICIAL_FP))
+        self.assertEqual(self._record(PAIRED_FP)["ip"], self.OLD_IP)
+
+    def test_unreachable_peer_is_not_reported_as_unpaired(self):
+        async def fake_ping(ip, ident, **kwargs):
+            raise OSError("connection refused")
+
+        ip, _port, _fp, status = self._resolve(f"{self.NEW_IP}:18991", fake_ping)
+        self.assertEqual(status, "unreachable")
+        self.assertEqual(ip, self.NEW_IP)
+        self.assertEqual(self._record(PAIRED_FP)["ip"], self.OLD_IP)
+
+    def test_already_paired_row_never_probes_the_network(self):
+        async def fake_ping(ip, ident, **kwargs):
+            raise AssertionError("a paired row must not be re-probed")
+
+        ip, port, fp, status = self._resolve(f"{self.OLD_IP}:18991", fake_ping)
+        self.assertEqual(status, "paired")
+        self.assertEqual((ip, port, fp), (self.OLD_IP, 18991, PAIRED_FP))
 
 
 if __name__ == "__main__":

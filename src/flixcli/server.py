@@ -124,15 +124,50 @@ def _record_peer_ip(store, fingerprint: str, ip: str) -> None:
     store.con.commit()
 
 
-async def _peer_answered_at(fingerprint: str, ip: str, ports,
-                            ident: dict, device_port: int) -> bool:
-    """Does `fingerprint` really answer /ping_v2 at `ip` on any candidate port?
+# 地址漂移自愈的限流：IP 只是缓存的位置，配对身份才是 fingerprint，但「来源变了」
+# 不能无条件改写设备表，否则任何知道某设备 fingerprint 的局域网主机都能把它的地址
+# 挪走（后续的「来源 IP 一致」校验就形同虚设）。这里按 fingerprint 计次数，且计数
+# 发生在探测**之前**——被拒的尝试也计入，避免伪造来源无限触发对局域网的 ping_v2。
+ADDRESS_HEAL_LIMIT = 3
+ADDRESS_HEAL_WINDOW_S = 3600.0
+_address_heal_marks: dict[str, list[float]] = {}
 
-    Auto-connect writes a pair without asking a human, so the pairing decision
-    must rest on proof of identity rather than on a claim in the intent body:
-    the fingerprint is public on the wire and anyone could send it.
+
+def _address_heal_allowed(fingerprint: str, now: float | None = None) -> bool:
+    """同一 fingerprint 每小时最多 ADDRESS_HEAL_LIMIT 次自愈尝试（进程内）。"""
+    now = time.monotonic() if now is None else now
+    marks = [t for t in _address_heal_marks.get(fingerprint, [])
+             if now - t < ADDRESS_HEAL_WINDOW_S]
+    if len(marks) >= ADDRESS_HEAL_LIMIT:
+        _address_heal_marks[fingerprint] = marks
+        return False
+    marks.append(now)
+    _address_heal_marks[fingerprint] = marks
+    return True
+
+
+def _heal_peer_ip(store, fingerprint: str, ip: str) -> str:
+    """地址自愈：把 ping_v2 已证实的来源地址写回设备表，返回旧地址。
+
+    与 `_record_peer_ip` 不同，这里**必须**覆盖旧值：地址漂移的语义就是旧地址
+    已经失效。调用点必须先完成 ping_v2 指纹自证。
     """
-    from .channel import ping_v2
+    row = store.con.execute(
+        "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
+        (fingerprint,)).fetchone()
+    old = row[0] if row else ""
+    if row:
+        store.con.execute(
+            "UPDATE persistence_devices SET ip=? WHERE fingerprint=?",
+            (ip, fingerprint))
+        store.con.commit()
+    else:
+        store.upsert_device(fingerprint, ip=ip, port=DEVICE_PORT)
+    return old
+
+
+def _candidate_ports(ports) -> list[int]:
+    """去重并丢掉非法端口，保持调用方给的优先级。"""
     tried: list[int] = []
     for port in ports:
         try:
@@ -141,19 +176,91 @@ async def _peer_answered_at(fingerprint: str, ip: str, ports,
             continue
         if port and 0 < port < 65536 and port not in tried:
             tried.append(port)
+    return tried
+
+
+async def _ping_peer_modals(ip: str, ports, ident: dict, device_port: int,
+                            timeout: float = 2.0) -> list[dict]:
+    """向候选端口并发 /ping_v2，返回所有正常应答的 deviceModal。"""
+    from .channel import ping_v2
+    tried = _candidate_ports(ports)
     if not tried:
-        return False
+        return []
 
-    async def probe(port: int) -> bool:
+    async def probe(port: int):
         try:
-            modal = await ping_v2(ip, ident, port=port,
-                                  device_port=device_port, timeout=2.0)
+            return await ping_v2(ip, ident, port=port,
+                                 device_port=device_port, timeout=timeout)
         except Exception:
-            return False
-        return modal.get("fingerprint") == fingerprint
+            return None
 
-    results = await asyncio.gather(*(probe(port) for port in tried))
-    return any(results)
+    modals = await asyncio.gather(*(probe(port) for port in tried))
+    return [m for m in modals if isinstance(m, dict)]
+
+
+async def _prove_peer_at(fingerprint: str, ip: str, ports, ident: dict,
+                         device_port: int, timeout: float = 2.0) -> tuple[bool, str]:
+    """让 `ip` 上的对端用 /ping_v2 自报 fingerprint，并核对是否一致。
+
+    返回 (是否通过, 诊断说明)：说明里区分「没人应答」与「应答的 fingerprint
+    不是它」，前者是网络问题，后者是身份不符，用户看到的处理方式不同。
+    """
+    modals = await _ping_peer_modals(ip, ports, ident, device_port, timeout)
+    tried = _candidate_ports(ports)
+    if not modals:
+        return False, (f"no ping_v2 answer at {ip} on port(s) "
+                       f"{','.join(str(p) for p in tried)}")
+    seen = sorted({str(m.get("fingerprint") or "") for m in modals} - {""})
+    if fingerprint in seen:
+        return True, "verified"
+    return False, (f"ping_v2 at {ip} answered fingerprint(s) {seen or ['<none>']},"
+                   f" not {fingerprint}")
+
+
+async def _peer_answered_at(fingerprint: str, ip: str, ports,
+                            ident: dict, device_port: int) -> bool:
+    """Does `fingerprint` really answer /ping_v2 at `ip` on any candidate port?
+
+    Auto-connect writes a pair without asking a human, so the pairing decision
+    must rest on proof of identity rather than on a claim in the intent body:
+    the fingerprint is public on the wire and anyone could send it.
+    """
+    ok, _why = await _prove_peer_at(fingerprint, ip, ports, ident, device_port)
+    return ok
+
+
+async def _heal_source_address(store, sender: str, remote: str, expected_ip: str,
+                               ident: dict, device_port: int) -> tuple[bool, str]:
+    """来源地址与设备表不一致时：先自证身份，再自愈；返回 (是否放行, 失败原因)。
+
+    旧行为是直接 403 `source mismatch`：DHCP 换址、手机从 Wi-Fi 切到 USB 桥或 NAT
+    之后，手机端只看到 upload-failed，桌面日志也看不出「其实是地址漂移」。
+    这里保持「rid 记录存在 + sender 已配对」两条前置不变，只把「来源 IP 相等」
+    换成「对端在 ping_v2 里自报同一个 fingerprint」——身份证明从地址变成指纹。
+    """
+    if not _address_heal_allowed(sender):
+        print(f"[file] address heal rate-limited for {str(sender)[:8]} "
+              f"(>{ADDRESS_HEAL_LIMIT}/h): expected={expected_ip} "
+              f"remote={remote}", file=sys.stderr, flush=True)
+        return False, (f"address drift self-heal limit reached "
+                       f"({ADDRESS_HEAL_LIMIT}/h); refusing to move "
+                       f"{expected_ip} -> {remote}")
+    row = store.con.execute(
+        "SELECT COALESCE(port, 0) FROM persistence_devices WHERE fingerprint=?",
+        (sender,)).fetchone()
+    stored_port = int(row[0]) if row and row[0] else DEVICE_PORT
+    # 先试该 peer 存储的端口，再试两个常规设备端口（8891 首选 / 18991 备选）。
+    ports = [stored_port, DEVICE_PORT, 18991]
+    ok, why = await _prove_peer_at(sender, remote, ports, ident, device_port)
+    if not ok:
+        print(f"[file] address heal rejected for {str(sender)[:8]}: {why} "
+              f"(expected={expected_ip} remote={remote})",
+              file=sys.stderr, flush=True)
+        return False, why
+    old = _heal_peer_ip(store, sender, remote)
+    print(f"[file] address healed for {str(sender)[:8]}: {old or '?'} -> {remote} "
+          f"(fingerprint proven by ping_v2)", file=sys.stderr, flush=True)
+    return True, ""
 
 
 def _trusted_sender(store, sender, remote) -> bool:
@@ -840,8 +947,16 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         ).fetchone()
         expected_ip = known[0] if known else ""
         if expected_ip and request.remote and expected_ip != request.remote:
-            return web.Response(status=403, text=(
-                f"source mismatch: expected={expected_ip} remote={request.remote}"))
+            # 地址漂移自愈：配对身份是 fingerprint，IP 只是上次看到它的位置。
+            # 只有对端在来源地址上自报同一个 fingerprint 才改写设备表并继续；
+            # 自证失败仍 403，但 detail 交代 expected/remote/失败原因。
+            healed, why = await _heal_source_address(
+                store, sender, request.remote, expected_ip, ident, device_port)
+            if not healed:
+                return web.Response(status=403, text=(
+                    f"source mismatch: expected={expected_ip}"
+                    f" remote={request.remote}; address drift not "
+                    f"verified: {why}"))
         if existing_path or not waiting:
             return web.Response(status=409, text="transfer already committed")
         safe = _safe_destination(store, expected_name)

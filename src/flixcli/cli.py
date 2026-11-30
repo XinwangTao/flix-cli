@@ -25,7 +25,7 @@ from .channel import PeerError, post_bubble, post_intent, post_json
 from .config import APP_DIR, Store, load_or_create_identity
 from .discovery import Discovery
 from .model import clipboard_intent, shell_intent, text_bubble
-from .routing import resolve_target
+from .routing import resolve_target_async
 
 
 def _join_remote_command(parts: list[str]) -> str:
@@ -104,7 +104,10 @@ async def cmd_discover(args) -> int:
 
 
 async def _send(store, ident, to: str, kind: str, text: str, port_arg) -> int:
-    ip, port, fp = resolve_target(store, to)
+    # 地址只是「上次看到它的位置」：未配对时由 resolve_target_async 用 ping_v2
+    # 让对端自报 fingerprint，已配对则把新地址写回设备表后继续。
+    ip, port, fp, _status = await resolve_target_async(
+        store, ident, to, device_port=port_arg or DEVICE_PORT)
     if not ip:
         emit({"error": "no-device",
               "detail": f"unknown target {to!r}; run 'flix discover' first"}, False)
@@ -162,16 +165,33 @@ async def cmd_shell(args) -> int:
               "detail": "nothing to run; use: flix shell <device> -- <command>"}, True)
         return 2
     store = Store()
+    drift_note = None
     try:
         ident = load_or_create_identity(store)
-        ip, port, fp = resolve_target(store, args.to)
-        if not ip:
+        # 目标解析按 fingerprint 判配对：地址只是位置，会因 DHCP/换网/USB 桥漂移。
+        # 未配对时先 ping_v2 让对端自报指纹，已配对则写回新地址后继续。
+        ip, port, fp, status = await resolve_target_async(
+            store, ident, args.to, device_port=args.port)
+        if status == "no-device" or not ip:
             emit({"error": "no-device", "detail": f"unknown target {args.to!r}"}, True)
             return 3
-        if not store.is_paired(fp):
+        if status == "unreachable":
+            emit({"error": "unreachable",
+                  "detail": (f"no device answered /ping_v2 at {args.to!r}; "
+                             f"the address may have moved or the peer is off"),
+                  "ip": ip}, True)
+            return 3
+        if status == "not-paired":
             emit({"error": "not-paired",
-                  "detail": f"{fp} is not paired; run 'flix pair' first"}, True)
+                  "detail": (f"peer at {ip}:{port} identified as fingerprint "
+                             f"{fp} but it is not paired; run 'flix pair' first"),
+                  "peer": fp, "ip": ip, "port": port}, True)
             return 4
+        if status == "address-drift":
+            drift_note = (f"目标地址已漂移：{args.to!r} 现在由已配对设备 "
+                          f"{fp[:8]} ({ip}:{port}) 应答，已写回设备表")
+            if not args.json:
+                print(f"[flix] {drift_note}", file=sys.stderr, flush=True)
         if getattr(args, "pty", False):
             return await _pty_client(ip, port or args.port,
                                      ident["fingerprint"], args.shell)
@@ -213,7 +233,11 @@ async def cmd_shell(args) -> int:
     finally:
         store.close()
     if args.json:
-        emit({"ok": True, "to": fp, "ip": ip, "port": used_port, **result}, True)
+        payload = {"ok": True, "to": fp, "ip": ip, "port": used_port, **result}
+        if drift_note:
+            payload["note"] = "address-updated"
+            payload["detail"] = drift_note
+        emit(payload, True)
     else:
         out = result.get("stdout") or ""
         err = result.get("stderr") or ""
@@ -483,7 +507,9 @@ async def cmd_send_files(args) -> int:
     store = Store()
     try:
         ident = load_or_create_identity(store)
-        ip, port, fp = resolve_target(store, args.to)
+        # 同 shell：先按指纹判配对，地址漂移时 ping_v2 自证后写回并继续。
+        ip, port, fp, _status = await resolve_target_async(
+            store, ident, args.to, device_port=args.port)
         if not ip:
             emit({"error": "no-device",
                   "detail": f"unknown target {args.to!r}; run 'flix discover' first"},

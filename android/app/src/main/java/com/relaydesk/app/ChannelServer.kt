@@ -42,6 +42,81 @@ class ChannelServer(
         false
     }
 
+    // ----- address drift self-heal (paired peer moved: hotspot / tunnel) -----
+
+    /**
+     * At most [healMax] self-heal probes per fingerprint per [healWindowMs].
+     * Counted per attempt, not per success: every probe opens an outbound
+     * connection to an address derived from the TCP source, so an unbounded
+     * stream of drifted-looking uploads must not become a port scanner.
+     * Only paired senders reach this path, so the map cannot grow without
+     * bound beyond the number of devices paired with us.
+     */
+    private val healLock = Any()
+    private val healTimes = HashMap<String, MutableList<Long>>()
+    private val healWindowMs = 10 * 60_000L
+    private val healMax = 3
+
+    private fun takeHealSlot(fp: String): Boolean = synchronized(healLock) {
+        val now = System.currentTimeMillis()
+        val recent = healTimes.getOrPut(fp) { mutableListOf() }
+        recent.removeAll { now - it >= healWindowMs }
+        if (recent.size >= healMax) {
+            false
+        } else {
+            recent.add(now)
+            true
+        }
+    }
+
+    /** Stored peer port first, then the two channel defaults (8891/18991). */
+    private fun healPorts(fp: String): List<Int> =
+        (listOf(store.devicePort(fp)) + listOf(18991, Wire.DEVICE_PORT))
+            .filter { it in 1..65535 }.distinct()
+
+    /**
+     * The paired device's stored IP no longer matches the TCP source (new
+     * hotspot lease, new tunnel address). The source is trusted only after it
+     * proves the fingerprint itself: a `from` field in the request body is
+     * spoofable, while a /ping_v2 reply is the same proof discovery uses.
+     *
+     * Returns null when the upload may continue (address healed), or a short
+     * diagnostic string for the 403 body when it may not. Runs on the
+     * NanoHTTPD request thread, so the probe only blocks this one upload.
+     */
+    private fun healAddress(sender: String, expected: String, remote: String): String? {
+        if (!takeHealSlot(sender)) {
+            android.util.Log.e("RD",
+                "address self-heal DENIED rate-limit fp=$sender old=$expected new=$remote")
+            return "rate-limited (max $healMax/10min) old=$expected new=$remote"
+        }
+        var lastError = "no candidate port"
+        for (peerPort in healPorts(sender)) {
+            try {
+                val modal = ChannelClient.pingV2(remote, peerPort, ownFp, alias, port,
+                    timeoutMs = 1500)
+                val got = modal.optString("fingerprint")
+                if (got != sender) {
+                    lastError = "port=$peerPort answered fingerprint=$got"
+                    continue
+                }
+                if (store.updateDeviceIp(sender, remote)) {
+                    android.util.Log.i("RD", "address self-healed old=$expected" +
+                        " new=$remote fp=$sender port=$peerPort")
+                } else {
+                    android.util.Log.e("RD", "address self-healed but no device row" +
+                        " fp=$sender new=$remote")
+                }
+                return null
+            } catch (e: Exception) {
+                lastError = "port=$peerPort ${e.javaClass.simpleName}: ${e.message}"
+            }
+        }
+        android.util.Log.e("RD", "address self-heal FAILED fp=$sender" +
+            " old=$expected new=$remote: $lastError")
+        return "$lastError old=$expected new=$remote"
+    }
+
     private val UUID_RE = Regex(
         "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -282,7 +357,17 @@ class ChannelServer(
         val remote = session.remoteIpAddress
         if (!expectedIp.isNullOrEmpty() && !remote.isNullOrEmpty() &&
             expectedIp != remote) {
-            return text(Response.Status.FORBIDDEN, "source mismatch")
+            // The paired peer moved (new hotspot IP, new tunnel): give the
+            // source one chance to prove the fingerprint instead of refusing
+            // a legitimate upload on a stale address. Failure keeps the 403
+            // and says why, so the desktop shows a diagnosable cause.
+            val denied = healAddress(sender, expectedIp, remote)
+            if (denied != null) {
+                android.util.Log.e("RD",
+                    "file: address refused rid=$rid fp=$sender $denied")
+                return text(Response.Status.FORBIDDEN,
+                    "source mismatch expected=$expectedIp remote=$remote heal=$denied")
+            }
         }
         if (rec.optString("path").isNotEmpty() ||
             !rec.optBoolean("waiting", true)) {
