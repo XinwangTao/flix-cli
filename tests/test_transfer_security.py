@@ -12,9 +12,9 @@ from unittest.mock import patch
 
 from aiohttp import ClientSession, web
 
-from flixcli import server
+from flixcli import model, server
 from flixcli.config import Store
-from flixcli.model import BUBBLE_FILE
+from flixcli.model import BUBBLE_FILE, BUBBLE_TEXT
 from flixcli.server import make_app
 
 
@@ -253,6 +253,215 @@ class AddressDriftHealTests(unittest.TestCase):
         self.assertIn("limit", detail)
         self.assertEqual(calls, [], "over the limit no probe may be sent")
         self.assertEqual(self._sender_ip(), self.STALE_IP)
+
+
+class EntryPointAddressDriftTests(unittest.TestCase):
+    """入口路由的地址漂移自愈：/bubble、/intent（剪贴板/rdShell/群同步）同一套。
+
+    真实现场：手机经 USB 回环（源 IP=127.0.0.1）向桌面发**第一帧气泡**，桌面设备
+    表里记的却是 192.168.137.1。旧代码只在 /file 阶段自愈，入口这帧先被
+    `_trusted_sender` 403，手机端直接 sendfile failed —— 文件阶段永远到不了。
+    """
+
+    SENDER = "4c4ca286-65a9-48d8-82b2-82afc57b0fde"
+    STALE_IP = "192.168.137.1"
+    STORED_PORT = 18991
+
+    def setUp(self):
+        server._address_heal_marks.clear()
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        (root / "downloads").mkdir()
+        self.store = Store(root / "db.sqlite")
+        self.store.set_pref("saveDir", str(root / "downloads"))
+        self.store.upsert_device(self.SENDER, alias="PHONE", ip=self.STALE_IP,
+                                 port=self.STORED_PORT)
+        self.store.add_pair(self.SENDER, "0000")
+        self.ident = {"fingerprint": "self", "alias": "test",
+                      "deviceModel": "Windows"}
+        self.clipboard: list[str] = []
+        self._runner = None
+
+    def tearDown(self):
+        server._address_heal_marks.clear()
+        self.store.close()
+        self._tmp.cleanup()
+
+    async def _clipboard_setter(self, text: str) -> None:
+        self.clipboard.append(text)
+
+    def _sender_ip(self) -> str:
+        row = self.store.con.execute(
+            "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
+            (self.SENDER,)).fetchone()
+        return row[0] if row else ""
+
+    def _bubble(self) -> dict:
+        return {"id": str(uuid.uuid4()), "from": self.SENDER, "to": "self",
+                "type": BUBBLE_TEXT, "time": 1, "groupId": "",
+                "content": "hello from a drifted address"}
+
+    def _run(self, scenario):
+        """起一台临时接收器，把 (client, base_url) 交给 scenario。"""
+
+        async def run():
+            app = make_app(self.store, self.ident, lambda *_: None,
+                           clipboard_setter=self._clipboard_setter)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            self._runner = runner
+            base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+            try:
+                async with ClientSession() as client:
+                    return await scenario(client, base)
+            finally:
+                await runner.cleanup()
+
+        return asyncio.run(run())
+
+    def _matching_ping(self, calls: list) -> callable:
+        async def fake_ping(ip, ident, **kwargs):
+            calls.append((ip, kwargs.get("port")))
+            return {"fingerprint": self.SENDER, "port": kwargs.get("port")}
+        return fake_ping
+
+    def test_bubble_heals_a_drifted_source_before_accepting_it(self):
+        calls = []
+
+        async def scenario(client, base):
+            with patch("flixcli.channel.ping_v2", self._matching_ping(calls)):
+                response = await client.post(f"{base}/bubble", json=self._bubble())
+                return response.status, await response.text()
+
+        status, text = self._run(scenario)
+        self.assertEqual(status, 200, text)
+        self.assertEqual(text, "received bubble")
+        self.assertEqual(self._sender_ip(), "127.0.0.1")
+        self.assertEqual(len(self.store.bubbles()), 1)
+        self.assertTrue(calls, "the entry gate must prove the fingerprint first")
+
+    def test_bubble_wrong_fingerprint_is_rejected_with_a_diagnosable_detail(self):
+        async def fake_ping(ip, ident, **kwargs):
+            return {"fingerprint": "attacker", "port": kwargs.get("port")}
+
+        async def scenario(client, base):
+            with patch("flixcli.channel.ping_v2", fake_ping):
+                response = await client.post(f"{base}/bubble", json=self._bubble())
+                return response.status, await response.text()
+
+        status, detail = self._run(scenario)
+        self.assertEqual(status, 403)
+        self.assertIn(f"expected={self.STALE_IP}", detail)
+        self.assertIn("remote=127.0.0.1", detail)
+        self.assertIn("fingerprint", detail)
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
+        self.assertEqual(self.store.bubbles(), [])
+
+    def test_bubble_unreachable_source_is_rejected(self):
+        async def fake_ping(ip, ident, **kwargs):
+            raise OSError("connection refused")
+
+        async def scenario(client, base):
+            with patch("flixcli.channel.ping_v2", fake_ping):
+                response = await client.post(f"{base}/bubble", json=self._bubble())
+                return response.status, await response.text()
+
+        status, detail = self._run(scenario)
+        self.assertEqual(status, 403)
+        self.assertIn("no ping_v2 answer", detail)
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
+        self.assertEqual(self.store.bubbles(), [])
+
+    def test_matching_address_never_pings_the_peer(self):
+        # 热路径：地址一致时零网络开销（/bubble 每条消息都走这里）。
+        self.store.con.execute(
+            "UPDATE persistence_devices SET ip='127.0.0.1' WHERE fingerprint=?",
+            (self.SENDER,))
+        self.store.con.commit()
+
+        async def forbidden_ping(ip, ident, **kwargs):
+            raise AssertionError("a matched address must not be probed")
+
+        async def scenario(client, base):
+            with patch("flixcli.channel.ping_v2", forbidden_ping):
+                response = await client.post(f"{base}/bubble", json=self._bubble())
+                return response.status
+
+        self.assertEqual(self._run(scenario), 200)
+        self.assertEqual(len(self.store.bubbles()), 1)
+
+    def test_rd_shell_intent_entry_heals_too(self):
+        calls = []
+
+        async def scenario(client, base):
+            intent = model.shell_intent(self.SENDER, "self", "sid-drift",
+                                        "echo healed", 10)
+            with patch("flixcli.channel.ping_v2", self._matching_ping(calls)):
+                response = await client.post(f"{base}/intent", json=intent)
+                return response.status, await response.json()
+
+        status, body = self._run(scenario)
+        self.assertEqual(status, 200, body)
+        self.assertIn("healed", body.get("stdout", ""))
+        self.assertEqual(self._sender_ip(), "127.0.0.1")
+        self.assertTrue(calls)
+
+    def test_clipboard_intent_entry_heals_too(self):
+        calls = []
+
+        async def scenario(client, base):
+            intent = {"action": model.ACTION_CLIPBOARD, "deviceId": self.SENDER,
+                      "extra": {"text": json.dumps({"text": "drifted clipboard"})}}
+            with patch("flixcli.channel.ping_v2", self._matching_ping(calls)):
+                response = await client.post(f"{base}/intent", json=intent)
+                return response.status, await response.text()
+
+        status, text = self._run(scenario)
+        self.assertEqual(status, 200, text)
+        self.assertEqual(self.clipboard, ["drifted clipboard"])
+        self.assertEqual(self._sender_ip(), "127.0.0.1")
+        self.assertTrue(calls)
+
+    def test_group_sync_entry_heals_too(self):
+        calls = []
+
+        async def scenario(client, base):
+            intent = model.group_sync_intent(
+                self.SENDER, "11111111-1111-4111-8111-111111111111", "研发群",
+                [self.SENDER, "self"], 1)
+            with patch("flixcli.channel.ping_v2", self._matching_ping(calls)):
+                response = await client.post(f"{base}/intent", json=intent)
+                return response.status, await response.text()
+
+        status, text = self._run(scenario)
+        self.assertEqual(status, 200, text)
+        self.assertEqual(self.store.group_rev(
+            "11111111-1111-4111-8111-111111111111"), 1)
+        self.assertEqual(self._sender_ip(), "127.0.0.1")
+        self.assertTrue(calls)
+
+    def test_entry_heal_shares_the_same_rate_limit(self):
+        calls = []
+
+        async def fake_ping(ip, ident, **kwargs):
+            calls.append(ip)
+            return {"fingerprint": self.SENDER, "port": kwargs.get("port")}
+
+        now = time.monotonic()
+        server._address_heal_marks[self.SENDER] = [now, now, now]
+
+        async def scenario(client, base):
+            with patch("flixcli.channel.ping_v2", fake_ping):
+                response = await client.post(f"{base}/bubble", json=self._bubble())
+                return response.status, await response.text()
+
+        status, detail = self._run(scenario)
+        self.assertEqual(status, 403)
+        self.assertIn("limit", detail)
+        self.assertEqual(calls, [], "over the limit no probe may be sent")
+        self.assertEqual(self._sender_ip(), self.STALE_IP)
+        self.assertEqual(self.store.bubbles(), [])
 
 
 if __name__ == "__main__":

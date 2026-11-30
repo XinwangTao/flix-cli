@@ -54,16 +54,24 @@ def pick_serial(explicit: str) -> str:
     if explicit:
         return explicit
     out = adb("", "devices").stdout or ""
+    # USB 直连的序列号既没有 `adb-` 前缀也没有冒号（如 c122c21c），以前只认无线
+    # 设备，于是插着 USB 也报「没有可用的 adb 设备」。先排除已知的冒牌设备
+    # （同网段开着 adbd 的 qcm6490 开发板），再取第一个在线设备。
+    fake = ("192.168.50.", "192.168.137.219:")
+    online = []
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "device" and parts[0].startswith("adb-"):
-            return parts[0]
-    for line in out.splitlines():
-        parts = line.split()
-        if (len(parts) >= 2 and parts[1] == "device"
-                and parts[0] not in ("List",) and ":" in parts[0]
-                and not parts[0].startswith("192.168.50.")):
-            return parts[0]
+        if len(parts) >= 2 and parts[1] == "device" and parts[0] != "List":
+            online.append(parts[0])
+    for serial in online:
+        if serial.startswith("adb-"):
+            continue
+        if any(serial.startswith(prefix) for prefix in fake):
+            continue
+        return serial
+    for serial in online:
+        if serial.startswith("adb-"):
+            return serial
     return ""
 
 

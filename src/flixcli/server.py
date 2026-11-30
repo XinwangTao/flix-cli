@@ -247,13 +247,14 @@ async def _heal_source_address(store, sender: str, remote: str, expected_ip: str
     """来源地址与设备表不一致时：先自证身份，再自愈；返回 (是否放行, 失败原因)。
 
     旧行为是直接 403 `source mismatch`：DHCP 换址、手机从 Wi-Fi 切到 USB 桥或 NAT
-    之后，手机端只看到 upload-failed，桌面日志也看不出「其实是地址漂移」。
-    这里保持「rid 记录存在 + sender 已配对」两条前置不变，只把「来源 IP 相等」
-    换成「对端在 ping_v2 里自报同一个 fingerprint」——身份证明从地址变成指纹。
+    之后，手机端只看到 upload-failed/sendfile failed，桌面日志也看不出「其实是
+    地址漂移」。这里把「来源 IP 相等」换成「对端在 ping_v2 里自报同一个
+    fingerprint」——身份证明从地址变成指纹；/bubble、/intent、/shell/pty、/file
+    所有入口共用这一套。
     """
     if not _address_heal_allowed(sender):
-        print(f"[file] address heal rate-limited for {str(sender)[:8]} "
-              f"(>{ADDRESS_HEAL_LIMIT}/h): expected={expected_ip} "
+        print(f"[trust] address heal rate-limited fp={sender} "
+              f"(>{ADDRESS_HEAL_LIMIT}/h) expected={expected_ip} "
               f"remote={remote}", file=sys.stderr, flush=True)
         return False, (f"address drift self-heal limit reached "
                        f"({ADDRESS_HEAL_LIMIT}/h); refusing to move "
@@ -266,13 +267,12 @@ async def _heal_source_address(store, sender: str, remote: str, expected_ip: str
     ports = [stored_port, DEVICE_PORT, 18991]
     ok, why = await _prove_peer_at(sender, remote, ports, ident, device_port)
     if not ok:
-        print(f"[file] address heal rejected for {str(sender)[:8]}: {why} "
-              f"(expected={expected_ip} remote={remote})",
-              file=sys.stderr, flush=True)
+        print(f"[trust] address heal rejected fp={sender} expected={expected_ip} "
+              f"remote={remote} reason={why}", file=sys.stderr, flush=True)
         return False, why
     old = _heal_peer_ip(store, sender, remote)
-    print(f"[file] address healed for {str(sender)[:8]}: {old or '?'} -> {remote} "
-          f"(fingerprint proven by ping_v2)", file=sys.stderr, flush=True)
+    print(f"[trust] address self-healed fp={sender} old={old or '?'} "
+          f"new={remote} port={device_port}", file=sys.stderr, flush=True)
     return True, ""
 
 
@@ -280,12 +280,47 @@ def _trusted_sender(store, sender, remote) -> bool:
     """Pairing alone is not identity: the fingerprint is public on the wire.
 
     Sensitive routes require the request to also come from the address we
-    learned for that paired device.
+    learned for that paired device. This is the strict, no-network fast path;
+    request entry points use `_trusted_sender_async`, which adds the address
+    drift self-heal on top of exactly this rule.
     """
     if not isinstance(sender, str) or not sender or not store.is_paired(sender):
         return False
     expected = _device_ip(store, sender)
     return bool(expected) and bool(remote) and expected == remote
+
+
+async def _trusted_sender_async(store, sender, remote, *, ident: dict,
+                                device_port: int = DEVICE_PORT
+                                ) -> tuple[bool, str]:
+    """请求入口的身份校验：已配对 + 来源地址一致，地址漂移时自证后自愈。
+
+    热路径（地址一致）零网络开销：/bubble 每来一条消息都会走这里，不能每次
+    ping。只有「已配对但来源地址与记录不一致」这一种情况才向来源主机发
+    /ping_v2，对端自报同一个 fingerprint 才把 persistence_devices.ip 写回新
+    来源并放行。未配对、无来源地址、无记录地址、自证失败、超限流一律拒绝。
+
+    返回 (是否可信, 可诊断 detail)；detail 可直接放进 403 响应体。
+    """
+    if _trusted_sender(store, sender, remote):
+        return True, ""
+    if not isinstance(sender, str) or not sender:
+        return False, "sender fingerprint missing"
+    if not store.is_paired(sender):
+        return False, f"sender {sender} is not paired"
+    expected = _device_ip(store, sender)
+    if not remote:
+        return False, f"paired sender {sender} has no source address"
+    if not expected:
+        return False, (f"paired sender {sender} has no learned address; "
+                       f"cannot verify source {remote}")
+    # 唯一放行分支：已配对 + 地址漂移 + 对端 ping_v2 自证同一个 fingerprint。
+    healed, why = await _heal_source_address(
+        store, sender, remote, expected, ident, device_port)
+    if not healed:
+        return False, (f"source mismatch: expected={expected} remote={remote}; "
+                       f"address drift not verified: {why}")
+    return True, f"address self-healed {expected} -> {remote}"
 
 
 def _offer_first_contact_pair(store, sender, remote, publish, pair_gate,
@@ -395,15 +430,19 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return web.Response(status=400, text="receive bubble failed")
         sender = bubble["from"]
         # `from` is attacker-controlled in the JSON body. Pairing plus a
-        # matching source address is the only identity this transport has.
-        if not _trusted_sender(store, sender, request.remote):
+        # matching source address is the only identity this transport has;
+        # a paired peer whose address merely drifted is accepted only after it
+        # proves its fingerprint over /ping_v2 (see `_trusted_sender_async`).
+        trusted, trust_detail = await _trusted_sender_async(
+            store, sender, request.remote, ident=ident, device_port=device_port)
+        if not trusted:
             # A discovered, unpaired peer (typically the official Flix app)
             # gets one operator-confirmable pairing prompt instead of a
             # silent drop. The bubble itself is still rejected: trust is
             # changed only by the approval, never by the message.
             _offer_first_contact_pair(store, sender, request.remote,
                                       publish, pair_gate, ident, device_port)
-            return web.Response(status=403, text="sender not paired")
+            return web.Response(status=403, text=trust_detail)
         btype = bubble.get("type")
         content = bubble.get("content")
         ts = _to_int(bubble.get("time"), int(time.time() * 1000))
@@ -482,8 +521,11 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             extra = intent.get("extra")
             clipboard_sender = intent.get("deviceId") or (
                 extra.get("from") if isinstance(extra, dict) else None)
-            if not _trusted_sender(store, clipboard_sender, request.remote):
-                return web.Response(status=403, text="sender not paired")
+            trusted, trust_detail = await _trusted_sender_async(
+                store, clipboard_sender, request.remote,
+                ident=ident, device_port=device_port)
+            if not trusted:
+                return web.Response(status=403, text=trust_detail)
             text = extra.get("text") if isinstance(extra, dict) else None
             if isinstance(text, str):
                 content = None
@@ -504,19 +546,25 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             # already armed in file_contents; nothing else to do here.
             return web.Response(text="{0: success}")
         if action == model.ACTION_GROUP_SYNC:
-            return _group_sync_intent(intent, store, request.remote)
+            return await _group_sync_intent(intent, store, request.remote,
+                                            ident=ident,
+                                            device_port=device_port)
         if action == model.ACTION_AGENT:
-            return _agent_intent(intent, store, request.remote)
+            return await _agent_intent(intent, store, request.remote,
+                                       ident=ident, device_port=device_port)
         if action == model.ACTION_SHELL:
-            return await _shell_intent(intent, store, request.remote)
+            return await _shell_intent(intent, store, request.remote,
+                                       ident=ident, device_port=device_port)
         return web.Response(status=500, text="receive intent failed")
 
-    def _agent_intent(intent: dict, store, remote=None) -> web.Response:
+    async def _agent_intent(intent: dict, store, remote=None, *,
+                            ident: dict, device_port: int = DEVICE_PORT) -> web.Response:
         """Agent-to-agent envelope (v2K).
 
         The transport only ever stores text: whatever the two AIs say to each
         other, nothing here executes it. The trust gate is the same pairing
-        check the file routes use — an unpaired sender is dropped silently.
+        check the file routes use — an unpaired sender is dropped silently and
+        a paired sender at a drifted address must prove its fingerprint first.
         """
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         sender = intent.get("deviceId") or extra.get("from")
@@ -526,8 +574,10 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         created = extra.get("created")
         if not (isinstance(mid, str) and mid and isinstance(body, str) and body):
             return web.Response(status=400, text="receive intent failed")
-        if not _trusted_sender(store, sender, remote):
-            return web.Response(status=403, text="receive intent failed")
+        trusted, trust_detail = await _trusted_sender_async(
+            store, sender, remote, ident=ident, device_port=device_port)
+        if not trusted:
+            return web.Response(status=403, text=trust_detail)
         try:
             created_ms = int(created)
         except (TypeError, ValueError):
@@ -538,13 +588,15 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         publish("agentMessage", {"id": mid, "from": sender})
         return web.Response(text="{0: success}")
 
-    async def _shell_intent(intent: dict, store, remote=None) -> web.Response:
+    async def _shell_intent(intent: dict, store, remote=None, *,
+                            ident: dict, device_port: int = DEVICE_PORT) -> web.Response:
         """Remote command execution (rdShell, phase 1 = exec only).
 
         Trust gate matches the other rd* envelopes: an unpaired sender is
-        refused before anything is spawned and nothing is recorded for it.
-        The command runs in a worker thread so a slow child cannot stall the
-        daemon's event loop.
+        refused before anything is spawned and nothing is recorded for it; a
+        paired sender whose address drifted must prove its fingerprint over
+        /ping_v2 first. The command runs in a worker thread so a slow child
+        cannot stall the daemon's event loop.
         """
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         sender = intent.get("deviceId") or extra.get("from")
@@ -552,8 +604,10 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         command = extra.get("command")
         if not (isinstance(sid, str) and sid and isinstance(command, str) and command):
             return web.Response(status=400, text="receive intent failed")
-        if not _trusted_sender(store, sender, remote):
-            return web.Response(status=403, text="receive intent failed")
+        trusted, trust_detail = await _trusted_sender_async(
+            store, sender, remote, ident=ident, device_port=device_port)
+        if not trusted:
+            return web.Response(status=403, text=trust_detail)
         try:
             timeout = float(extra.get("timeout") or DEFAULT_TIMEOUT_S)
         except (TypeError, ValueError):
@@ -588,14 +642,12 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         sender = request.query.get("from", "")
         if not sender or not store.is_paired(sender):
             return web.json_response({"error": "not-paired"}, status=403)
-        row = store.con.execute(
-            "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
-            (sender,)).fetchone()
-        expected_ip = row[0] if row else ""
-        if expected_ip and request.remote and expected_ip != request.remote:
+        # 与 exec 同一套：地址漂移的已配对设备先 ping_v2 自证，其余拒绝。
+        trusted, trust_detail = await _trusted_sender_async(
+            store, sender, request.remote, ident=ident, device_port=device_port)
+        if not trusted:
             return web.json_response(
-                {"error": "source-mismatch",
-                 "detail": f"expected={expected_ip} remote={request.remote}"},
+                {"error": "source-mismatch", "detail": trust_detail},
                 status=403)
         if not ptyshell.available():
             return web.json_response(
@@ -947,9 +999,12 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             publish("pairChanged", {"fingerprint": who, "action": "confirm"})
         return web.Response(text="{0: success}")
 
-    def _group_sync_intent(intent: dict, store, remote=None) -> web.Response:
+    async def _group_sync_intent(intent: dict, store, remote=None, *,
+                                 ident: dict,
+                                 device_port: int = DEVICE_PORT) -> web.Response:
         """Group metadata snapshot (v2C). Trust gate: the sender must be paired
-        or already a member; anything else is dropped without touching state."""
+        or already a member; anything else is dropped without touching state.
+        A paired sender at a drifted address heals like every other entry."""
         extra = intent.get("extra") if isinstance(intent.get("extra"), dict) else {}
         gid = extra.get("groupId")
         name = extra.get("name")
@@ -966,7 +1021,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             ok = False
         if not ok:
             return web.Response(status=400, text="receive intent failed")
-        if not _trusted_sender(store, sender, remote):
+        trusted, trust_detail = await _trusted_sender_async(
+            store, sender, remote, ident=ident, device_port=device_port)
+        if not trusted:
+            # 群同步的拒绝响应对端只按 400 + 这个字符串处理（既有握手契约），
+            # 诊断信息落日志即可，不改变线上 body 形状。
+            print(f"[trust] group sync rejected: {trust_detail}",
+                  file=sys.stderr, flush=True)
             return web.Response(status=400, text="receive intent failed")
         if store.merge_group_sync(gid, name.strip(), list(dict.fromkeys(members)), rev):
             publish("groupsChanged", {"groupId": gid})
@@ -983,23 +1044,13 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         if not row:
             return web.Response(status=404, text="Route not found")
         expected_name, declared, existing_path, sender, waiting = row
-        if not store.is_paired(str(sender)):
-            return web.Response(status=403, text="sender not paired")
-        known = store.con.execute(
-            "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?", (sender,)
-        ).fetchone()
-        expected_ip = known[0] if known else ""
-        if expected_ip and request.remote and expected_ip != request.remote:
-            # 地址漂移自愈：配对身份是 fingerprint，IP 只是上次看到它的位置。
-            # 只有对端在来源地址上自报同一个 fingerprint 才改写设备表并继续；
-            # 自证失败仍 403，但 detail 交代 expected/remote/失败原因。
-            healed, why = await _heal_source_address(
-                store, sender, request.remote, expected_ip, ident, device_port)
-            if not healed:
-                return web.Response(status=403, text=(
-                    f"source mismatch: expected={expected_ip}"
-                    f" remote={request.remote}; address drift not "
-                    f"verified: {why}"))
+        # 与 /bubble、/intent 用同一个入口校验：rid 记录存在（上面 404 已保证）
+        # + sender 已配对 + 来源地址一致或经 ping_v2 自证后自愈。
+        trusted, trust_detail = await _trusted_sender_async(
+            store, str(sender), request.remote,
+            ident=ident, device_port=device_port)
+        if not trusted:
+            return web.Response(status=403, text=trust_detail)
         if existing_path or not waiting:
             return web.Response(status=409, text="transfer already committed")
         safe = _safe_destination(store, expected_name)

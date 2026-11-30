@@ -18,13 +18,15 @@
   **配对**才是信任边界，未配对设备不能投递消息、文件或 `rdAgent` 信封。已配对还要求来源地址
   与设备记录一致（`pair_devices` + `persistence_devices.ip`）；地址不一致时先按下面的
   「地址漂移自愈」做 `ping_v2` 指纹自证，自证失败即 403。
-- **地址漂移自愈**：配对身份是 fingerprint，`persistence_devices.ip` 只是缓存的位置。
-  `/file` 上传发现来源 IP 与记录不一致时，先用 `ping_v2` 回调**来源主机**（该 peer 已存的
-  端口，失败再试 8891/18991），只有对端自报的 fingerprint 与 sender 相同，才把
-  `persistence_devices.ip` 更新为新来源并继续这次上传；同一 fingerprint 每小时最多 3 次
-  尝试（计数在探测之前，进程重启清零），超出直接 403。前置条件不放宽：rid 对应的气泡记录
-  必须存在、sender 必须已配对。自证失败仍是 403，但 detail 会交代 expected/remote 与失败
-  原因（没人应答 / 应答指纹不符 / 超限），便于现场定位。
+- **地址漂移自愈（所有入口共用）**：配对身份是 fingerprint，`persistence_devices.ip` 只是
+  缓存的位置。`/bubble`、`/intent`（剪贴板 / rdShell / rdAgent / 群同步）、`/shell/pty`、
+  `/file` 发现来源 IP 与记录不一致时，先用 `ping_v2` 回调**来源主机**（该 peer 已存的端口，
+  失败再试 8891/18991），只有对端自报的 fingerprint 与 sender 相同，才把
+  `persistence_devices.ip` 更新为新来源并继续这次请求；同一 fingerprint 每小时最多 3 次
+  尝试（计数在探测之前，进程重启清零），超出直接 403。前置条件不放宽：sender 必须已配对、
+  来源必须能自证；`/file` 仍要求 rid 对应的气泡记录存在。地址一致的快路径零网络开销，
+  不会每条消息都 ping。自证失败仍是 403，但 detail 会交代 expected/remote 与失败原因
+  （没人应答 / 应答指纹不符 / 超限），便于现场定位。
   CLI 的目标解析同理：`ip:port` 未命中配对时先 `ping_v2` 让对端自报指纹，已配对则写回新
   地址后继续；「真没配对」「配对了但地址漂移」「对端不可达」是三种不同的报错。
 - 上述自愈的**残余风险**：局域网内知道某设备 fingerprint、且能让某台主机在 `ping_v2` 里
