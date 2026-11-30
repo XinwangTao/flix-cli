@@ -75,6 +75,7 @@ class RelayService : Service() {
 
         val port = startChannel()
         Runtime.servicePort = port ?: 0
+        Runtime.channelListening = port != null
         Runtime.serviceRunning = true
         if (port == null) {
             updateServiceNotification("设备通道不可用：8891/18991 均被占用")
@@ -115,6 +116,7 @@ class RelayService : Service() {
         multicastLock?.takeIf { it.isHeld }?.release()
         Runtime.backgroundPairPrompter = null
         Runtime.serviceRunning = false
+        Runtime.channelListening = false
         Runtime.servicePort = 0
         Runtime.service = null
         super.onDestroy()
@@ -122,6 +124,25 @@ class RelayService : Service() {
 
     fun announceNow() {
         discovery?.announce()
+    }
+
+    /**
+     * 设置页「点此重试」：8891/18991 都被占用、通道没起来时重新绑定一次。
+     * 返回实际监听的端口；null 表示两个候选端口仍被占用。
+     * 由设置页在后台线程调用（绑定本身最多阻塞 10 秒）。
+     */
+    fun retryChannel(): Int? {
+        if (Runtime.channelListening && server != null) return Runtime.servicePort
+        val port = startChannel()
+        Runtime.servicePort = port ?: 0
+        Runtime.channelListening = port != null
+        if (port != null) {
+            if (discovery == null) startDiscovery(port)
+            updateServiceNotification("设备通道 :$port · 后台接收已开启")
+        } else {
+            updateServiceNotification("设备通道不可用：8891/18991 均被占用")
+        }
+        return port
     }
 
     // ---------- channel / discovery ----------

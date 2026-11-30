@@ -94,6 +94,12 @@ class MainActivity : Activity() {
     // settings screen (v2D)
     private lateinit var settingsScreen: LinearLayout
     private lateinit var settingsBody: LinearLayout
+    /** 「通道」三行的值视图：打开设置后在后台核实真实监听状态再回填（防冷启动误报）。 */
+    private var channelReceiveView: TextView? = null
+    private var channelPortView: TextView? = null
+    private var channelAddressView: TextView? = null
+    private var channelProbed = false
+    private var settingsGen = 0
     // in-conversation search (v2D)
     private lateinit var searchRow: LinearLayout
     private lateinit var searchEdit: EditText
@@ -980,11 +986,16 @@ class MainActivity : Activity() {
         toast("正在重新发现附近设备")
     }
 
-    private fun refreshServiceState() {        serviceState.text = if (Runtime.serviceRunning) {
-            val port = if (Runtime.servicePort > 0) " · 端口 ${Runtime.servicePort}" else ""
-            "后台接收已开启$port · 退出界面仍可收消息"
-        } else {
-            "后台服务启动中…"
+    /** 列表页状态条：同样分开说「服务在」「端口在听」。 */
+    private fun refreshServiceState() {
+        serviceState.text = when {
+            Runtime.channelListening && Runtime.servicePort > 0 ->
+                "后台接收已开启 · 端口 ${Runtime.servicePort} · 退出界面仍可收消息"
+            Runtime.channelListening ->
+                "后台接收已开启 · 退出界面仍可收消息"
+            Runtime.serviceRunning ->
+                "后台接收已开启，但端口未监听 — 进设置点「监听端口」重试"
+            else -> "后台服务启动中…"
         }
     }
 
@@ -2626,22 +2637,36 @@ class MainActivity : Activity() {
         return false
     }
 
-    /** 向地址核实真实身份与端口；命中期望指纹时把结果写回设备表。 */
-    private fun reprobePeer(ip: String, port: Int, wantFp: String): Pair<String, Int>? {
+    /**
+     * 向地址核实真实身份与端口；命中期望指纹时把结果写回设备表。
+     *
+     * 缓存里的 ip:port 连不上时，同一台对端往往在别的入口上还在：同机两个产品
+     * 互占 8891/18991（兄弟端口），以及 USB/adb 转发用的回环 127.0.0.1。所以
+     * 按「原地址优先、回环兜底」逐个 ping_v2，谁报出期望指纹就以「答话的
+     * ip:port」为准（写回 store 供下次直接命中，不再每次重试都探测）。
+     */
+    private fun reprobePeer(ip: String, port: Int, wantFp: String,
+                            alsoLoopback: Boolean = false): Pair<String, Int>? {
         val sibling = if (port == Wire.DEVICE_PORT) 18991 else Wire.DEVICE_PORT
-        for (candidate in listOf(port, sibling).distinct()) {
-            try {
-                val modal = ChannelClient.pingV2(ip, candidate, fingerprint, alias,
-                    Runtime.servicePort, timeoutMs = 2500)
-                if (modal.optString("fingerprint") != wantFp) continue
-                val livePort = modal.optInt("port", candidate)
-                    .takeIf { it > 0 } ?: candidate
-                store.upsertDevice(wantFp, modal.optString("alias"),
-                    modal.optString("deviceModel"), livePort,
-                    modal.optInt("version"), ip, modal.optString("os"))
-                return ip to livePort
-            } catch (_: Exception) {
-                // try the next candidate port
+        val ports = listOf(port, sibling).filter { it in 1..65535 }.distinct()
+        val ips = if (alsoLoopback) listOf(ip, "127.0.0.1").distinct() else listOf(ip)
+        for (candidateIp in ips) {
+            for (candidatePort in ports) {
+                try {
+                    val modal = ChannelClient.pingV2(candidateIp, candidatePort,
+                        fingerprint, alias, Runtime.servicePort, timeoutMs = 1500)
+                    if (modal.optString("fingerprint") != wantFp) continue
+                    // 以「答话的端口」为准：经 adb 转发时对端自报的端口可能
+                    // 转发不到，实际连通的入口才是这台手机能用的入口。
+                    store.upsertDevice(wantFp, modal.optString("alias"),
+                        modal.optString("deviceModel"), candidatePort,
+                        modal.optInt("version"), candidateIp, modal.optString("os"))
+                    android.util.Log.i("RD", "reprobe: $ip:$port ->" +
+                        " $candidateIp:$candidatePort fp=${wantFp.take(8)}")
+                    return candidateIp to candidatePort
+                } catch (_: Exception) {
+                    // 这个候选没答话，试下一个
+                }
             }
         }
         return null
@@ -2888,9 +2913,14 @@ class MainActivity : Activity() {
     // ---------- settings (v2D) ----------
 
     private fun openSettings() {
+        // 冷启动时 Activity 先 buildUi、后 startForegroundService，服务还没 onCreate，
+        // 此刻读 Runtime 一定是「未运行」——真机上「在听却写未运行」就是这么来的。
+        // 所以先按快照画，再在后台核实真实监听状态回填（不信任单一标志）。
+        channelProbed = false
         refreshSettings()
         settingsScreen.visibility = View.VISIBLE
         listScreen.visibility = View.GONE
+        verifyChannelState()
     }
 
     private fun closeSettings() {
@@ -2909,7 +2939,7 @@ class MainActivity : Activity() {
 
     private fun addRow(title: String, value: String, enabled: Boolean = true,
                        valueColor: Int = getColor(R.color.textMuted),
-                       onClick: (() -> Unit)? = null) {
+                       onClick: (() -> Unit)? = null): TextView {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2926,18 +2956,20 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        row.addView(TextView(this).apply {
+        val valueView = TextView(this).apply {
             text = value
             setTextColor(if (enabled) valueColor else getColor(R.color.textMuted))
             textSize = 12f; gravity = Gravity.END
             maxWidth = dp(200); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-        })
+        }
+        row.addView(valueView)
         if (onClick != null && enabled) {
             row.isClickable = true
             row.setOnClickListener { onClick() }
         }
         settingsBody.addView(row)
+        return valueView
     }
 
     /**
@@ -3127,6 +3159,7 @@ class MainActivity : Activity() {
 
     /** Rebuilt on every open so port / IME / alias are never stale. */
     private fun refreshSettings() {
+        settingsGen++
         settingsBody.removeAllViews()
 
         addSection("本机")
@@ -3139,9 +3172,12 @@ class MainActivity : Activity() {
         addRow("网关地址", gatewayBase.ifEmpty { "未配置" }) { showModelGatewayDialog() }
 
         addSection("通道")
-        addRow("后台接收", if (Runtime.serviceRunning) "运行中" else "未运行")
-        addRow("监听端口", if (Runtime.servicePort > 0) Runtime.servicePort.toString() else "—")
-        addRow("本机地址", localIpv4().ifEmpty { "未连接 Wi-Fi" })
+        // 状态以「端口真的在听吗」为准；serviceRunning 只说明服务对象在。
+        channelReceiveView = addRow("后台接收", channelReceiveLabel(),
+            valueColor = channelStateColor()) { onChannelRowTap() }
+        channelPortView = addRow("监听端口", channelPortLabel(),
+            valueColor = channelStateColor()) { onChannelRowTap() }
+        channelAddressView = addRow("本机地址", channelAddressLabel())
 
         addSection("文件")
         addRow("保存目录", "Download/RelayDesk") { copyText(fileSaveDir().absolutePath) }
@@ -3166,6 +3202,142 @@ class MainActivity : Activity() {
         addSection("关于")
         addRow("版本", versionName())
         addRow("连接方式", "局域网直连 · 无需账号")
+    }
+
+    // ---------- channel state (settings) ----------
+
+    /**
+     * 通道四态文案。顺序照桌面设置页的教训：先看服务在不在，再看端口在不在听，
+     * 否则「已开启但端口被占」会被写成「运行中」（tests/test_gui_model_gateway.py
+     * 里同一条规则）。探测未完成且服务还没起来时写「检测中…」，不写「未开启」。
+     */
+    private fun channelReceiveLabel(): String = when {
+        Runtime.channelListening -> "在听"
+        Runtime.serviceRunning -> "已开启 · 未监听"
+        channelProbed -> "未开启"
+        else -> "检测中…"
+    }
+
+    private fun channelPortLabel(): String = when {
+        Runtime.channelListening && Runtime.servicePort > 0 -> Runtime.servicePort.toString()
+        Runtime.serviceRunning -> "— · 点此重试"
+        else -> "—"
+    }
+
+    /** 没有局域网地址不等于收不到：USB/adb 转发走回环，通道照样在听。 */
+    private fun channelAddressLabel(): String {
+        val ip = localIpv4()
+        if (ip.isNotEmpty()) return ip
+        return if (Runtime.channelListening) "未连 Wi-Fi · USB/adb 可收"
+               else "未连接 Wi-Fi"
+    }
+
+    private fun channelStateColor(): Int = when {
+        Runtime.channelListening -> getColor(R.color.accent)
+        Runtime.serviceRunning -> getColor(R.color.danger)
+        else -> getColor(R.color.textMuted)
+    }
+
+    private fun renderChannelRows() {
+        val color = channelStateColor()
+        channelReceiveView?.apply { text = channelReceiveLabel(); setTextColor(color) }
+        channelPortView?.apply { text = channelPortLabel(); setTextColor(color) }
+        channelAddressView?.text = channelAddressLabel()
+    }
+
+    /**
+     * 回环 ping 自己的设备通道，返回真实监听端口；null = 没在听。
+     *
+     * 这是唯一能回答「服务真的在听吗」的证据：静态标志可能滞后（冷启动/端口被占），
+     * 而平端口号可能被同机另一个产品（Flix 的 8891）答话——所以用返回的
+     * fingerprint 是不是自己来判定，端口清单里谁是自己的就认谁。
+     */
+    private fun liveChannelPort(): Int? {
+        val candidates = (listOf(Runtime.servicePort) + listOf(Wire.DEVICE_PORT, 18991))
+            .filter { it in 1..65535 }.distinct()
+        for (port in candidates) {
+            try {
+                val modal = ChannelClient.pingV2("127.0.0.1", port, fingerprint, alias,
+                    Runtime.servicePort.takeIf { it > 0 } ?: port, timeoutMs = 900)
+                if (modal.optString("fingerprint") == fingerprint) return port
+            } catch (_: Exception) {
+                // 这个候选没在听（或不是我们的通道）：试下一个
+            }
+        }
+        return null
+    }
+
+    /**
+     * 后台核实一遍真实监听状态，再回填「通道」三行；不阻塞主线程。
+     *
+     * [retries] 是给冷启动竞态留的余量：Activity 先画设置页、服务稍后才绑定端口，
+     * 第一次探测可能落空。探测本身很便宜（回环 connect 被拒是毫秒级），失败时
+     * 只再补一两次，不会一直转。
+     */
+    private fun verifyChannelState(retries: Int = 2) {
+        val gen = settingsGen
+        Thread {
+            val livePort = liveChannelPort()
+            mainHandler.post {
+                if (gen != settingsGen || isFinishing) return@post
+                if (livePort != null) {
+                    // 探测到自己答话 = 服务对象和监听端口都在。
+                    Runtime.channelListening = true
+                    Runtime.servicePort = livePort
+                    Runtime.serviceRunning = true
+                } else if (Runtime.channelListening) {
+                    // 标志说在听、回环却连不上：以实测为准，别骗用户。
+                    Runtime.channelListening = false
+                    android.util.Log.e("RD",
+                        "channel probe: flag said listening but loopback refused")
+                }
+                if (livePort == null && !Runtime.serviceRunning && retries > 0) {
+                    // 还在冷启动窗口里：先别下「未开启」的结论，稍后再核实。
+                    mainHandler.postDelayed({
+                        if (gen == settingsGen) verifyChannelState(retries - 1)
+                    }, 1200)
+                } else {
+                    channelProbed = true
+                }
+                renderChannelRows()
+                refreshServiceState()
+            }
+        }.start()
+    }
+
+    private fun onChannelRowTap() {
+        when {
+            Runtime.channelListening ->
+                toast("设备通道正在监听 :${Runtime.servicePort}")
+            Runtime.serviceRunning -> retryChannelNow()
+            else -> {
+                RelayService.start(this)
+                toast("正在启动后台接收…")
+                mainHandler.postDelayed({ verifyChannelState() }, 1200)
+            }
+        }
+    }
+
+    /** 「已开启 · 未监听」的可操作出口：重新绑定 8891/18991。 */
+    private fun retryChannelNow() {
+        val svc = Runtime.service
+        if (svc == null) {
+            RelayService.start(this)
+            toast("正在启动后台接收…")
+            mainHandler.postDelayed({ verifyChannelState() }, 1200)
+            return
+        }
+        toast("正在重试 8891/18991…")
+        Thread {
+            val port = svc.retryChannel()
+            mainHandler.post {
+                refreshSettings()
+                refreshServiceState()
+                toast(if (port != null) "后台接收已开启 :$port"
+                      else "8891/18991 仍被占用，请关闭占用程序后重试")
+                verifyChannelState()
+            }
+        }.start()
     }
 
     private fun editAliasDialog() {
@@ -3247,42 +3419,107 @@ class MainActivity : Activity() {
      * 「手机 → 电脑」文件传输：这台机器的文件选择器没法用脚本驱动，而文件收发是
      * 用户最常报障的那条链路。
      *
-     * 注意：`onActivityResult` 里的选文件路径仍然是自己内联的一份实现（含群聊分支
-     * 与图片压缩），没有改成调用这里 —— 那条路径在本机无法回归验证，不动它。
+     * 与界面发文件共用 [deliverFileWithRepair]：失败后核实对端身份再重试一次，
+     * 不再「连不上就结束」。群聊文件发送仍在 onActivityResult 里内联（那条路径
+     * 本机无法回归验证，不动它）。
      */
     private fun sendCachedFileToPeer(file: java.io.File, sendName: String,
                                      mime: String, peer: JSONObject): Boolean {
-        val target = resolve(peer) ?: return false
         val fp = peer.optString("fingerprint")
+        val target = resolve(peer)
+        if (target == null) {
+            android.util.Log.e("RelayDeskProbe",
+                "sendfile failed: 对端 ${fp.take(8)} 没有可用地址" +
+                "（重新发现或手动添加地址后重试）")
+            return false
+        }
         val rid = Wire.newId()
-        val bubble = Wire.fileBubble(fingerprint, fp, rid, sendName, mime,
-            file.length())
         store.addMessage(rid, fingerprint, fp, Wire.TYPE_FILE,
-            bubble.optLong("time"), "", fileName = sendName, fileSize = file.length(),
+            System.currentTimeMillis(), "", fileName = sendName, fileSize = file.length(),
             filePath = file.absolutePath, status = 1)
         mainHandler.post { refreshMessages() }
-        return try {
-            ChannelClient.postBubble(target.first, target.second, bubble)
-            java.io.FileInputStream(file).use { input ->
-                ChannelClient.uploadFile(target.first, target.second, rid, sendName,
-                    file.length(), input) { sent ->
-                    live[rid] = JSONObject().put("rid", rid)
-                        .put("got", sent).put("total", file.length())
-                        .put("done", sent >= file.length())
-                    mainHandler.post { refreshMessages() }
+        val outcome = deliverFileWithRepair(fp, target.first, target.second, rid,
+            sendName, mime, file) { sent ->
+            live[rid] = JSONObject().put("rid", rid)
+                .put("got", sent).put("total", file.length())
+                .put("done", sent >= file.length())
+            mainHandler.post { refreshMessages() }
+        }
+        store.setMessageStatus(rid, if (outcome.ok) 0 else 2)
+        mainHandler.post { refreshMessages(); refreshDevices() }
+        if (outcome.ok) {
+            android.util.Log.i("RelayDeskProbe",
+                "sendfile ok -> $sendName ${file.length()}B to ${fp.take(8)}" +
+                " via ${outcome.detail}")
+        } else {
+            android.util.Log.e("RelayDeskProbe", "sendfile failed: ${outcome.detail}")
+        }
+        return outcome.ok
+    }
+
+    /** 文件投递结果：detail 成功时是落点，失败时是「试过哪些地址 + 最后错误」。 */
+    private data class FileSendOutcome(val ok: Boolean, val detail: String)
+
+    /**
+     * 文件投递（手机→对端）：先投文件气泡，再上传文件体。
+     *
+     * 与文本发送同一套策略（[postTextWithRetry]：缓存优先、失败才修，对齐桌面
+     * routing.deliver_with_repair）：第一轮用设备表里的地址；失败后向该地址、
+     * 兄弟端口和回环 127.0.0.1 做一次 /ping_v2 核实（对端自报指纹必须匹配），
+     * 命中就把真实入口写回设备表并重试一次。仍失败时把试过的入口和最后错误
+     * 一起带回，而不是只留一句「Failed to connect to …」。
+     */
+    private fun deliverFileWithRepair(peerFp: String, ip0: String, port0: Int,
+                                      rid: String, sendName: String, mime: String,
+                                      file: java.io.File,
+                                      onProgress: ((Long) -> Unit)? = null): FileSendOutcome {
+        val size = file.length()
+        var ip = ip0
+        var port = port0
+        val tried = mutableListOf("$ip0:$port0")
+        var verifyNote = ""
+        var lastError = "未知错误"
+        var attempt = 0
+        while (attempt < 2) {
+            attempt++
+            try {
+                ChannelClient.postBubble(ip, port,
+                    Wire.fileBubble(fingerprint, peerFp, rid, sendName, mime, size),
+                    timeoutMs = if (attempt == 1) 8000 else 5000)
+                java.io.FileInputStream(file).use { input ->
+                    ChannelClient.uploadFile(ip, port, rid, sendName, size, input,
+                        onProgress = onProgress)
+                }
+                android.util.Log.i("RD", "file delivered $rid -> $ip:$port" +
+                    " (attempt=$attempt)")
+                return FileSendOutcome(true, "$ip:$port")
+            } catch (e: Exception) {
+                lastError = "${e.javaClass.simpleName}: ${e.message}"
+                android.util.Log.e("RD", "file send attempt=$attempt" +
+                    " to $ip:$port failed: $lastError")
+                if (attempt == 1 && peerFp.isNotEmpty()) {
+                    // 只修一次：核实到对端才值得再试；核实未命中就带着原因失败。
+                    val live = reprobePeer(ip, port, peerFp, alsoLoopback = true)
+                    if (live == null) {
+                        verifyNote = "ping_v2 核实未命中（原地址/兄弟端口/回环都没答出该指纹），不再盲试"
+                        break
+                    } else if (live.first == ip && live.second == port) {
+                        verifyNote = "核实命中但入口未变（可能是瞬时故障）"
+                    } else {
+                        ip = live.first
+                        port = live.second
+                        tried.add("$ip:$port")
+                        verifyNote = "核实后改投 $ip:$port（设备表已更新）"
+                    }
                 }
             }
-            store.setMessageStatus(rid, 0)
-            android.util.Log.i("RelayDeskProbe",
-                "sendfile ok -> $sendName ${file.length()}B to ${fp.take(8)}")
-            mainHandler.post { refreshMessages() }
-            true
-        } catch (e: Exception) {
-            android.util.Log.e("RelayDeskProbe", "sendfile failed: ${e.message}")
-            store.setMessageStatus(rid, 2)
-            mainHandler.post { refreshMessages() }
-            false
         }
+        val detail = buildString {
+            append("试过 ").append(tried.joinToString("、"))
+            if (verifyNote.isNotEmpty()) append("；").append(verifyNote)
+            append("；最后错误：").append(lastError)
+        }
+        return FileSendOutcome(false, detail)
     }
 
     private fun attachFile() {
@@ -3390,21 +3627,19 @@ class MainActivity : Activity() {
                 }
                 val target = resolve(peer!!) ?: throw IllegalStateException("对端无地址")
                 val fp = peer.optString("fingerprint")
-                val bubble = Wire.fileBubble(fingerprint, fp, newRid, sendName, mime, sendSize)
                 store.addMessage(newRid, fingerprint, fp, Wire.TYPE_FILE,
-                    bubble.optLong("time"), "", fileName = sendName, fileSize = sendSize,
-                    filePath = localFile.absolutePath, status = 1)
+                    System.currentTimeMillis(), "", fileName = sendName,
+                    fileSize = sendSize, filePath = localFile.absolutePath, status = 1)
                 mainHandler.post { refreshMessages() }
-                ChannelClient.postBubble(target.first, target.second, bubble)
-                java.io.FileInputStream(localFile).use { input ->
-                    ChannelClient.uploadFile(target.first, target.second, newRid, sendName,
-                        sendSize, input) { sent ->
-                        live[newRid] = JSONObject().put("rid", newRid)
-                            .put("got", sent).put("total", sendSize)
-                            .put("done", sent >= sendSize)
-                        mainHandler.post { refreshMessages() }
-                    }
+                // 与 rdProbe sendfile 同一条投递路径：失败后核实身份再重试一次。
+                val outcome = deliverFileWithRepair(fp, target.first, target.second,
+                    newRid, sendName, mime, localFile) { sent ->
+                    live[newRid] = JSONObject().put("rid", newRid)
+                        .put("got", sent).put("total", sendSize)
+                        .put("done", sent >= sendSize)
+                    mainHandler.post { refreshMessages() }
                 }
+                if (!outcome.ok) throw IllegalStateException(outcome.detail)
                 store.setMessageStatus(newRid, 0)
                 mainHandler.post {
                     refreshMessages(); refreshDevices(); toast("文件已发送")

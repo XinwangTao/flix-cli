@@ -15,6 +15,12 @@ object Runtime {
     @Volatile var service: RelayService? = null
     @Volatile var servicePort: Int = 0
     @Volatile var serviceRunning: Boolean = false
+
+    /**
+     * 设备通道是否真的绑上了端口。`serviceRunning` 只表示服务对象已创建；
+     * 端口被占用时服务活着但没人监听，设置页必须把这两件事分开说。
+     */
+    @Volatile var channelListening: Boolean = false
     @Volatile var foregroundPeer: String? = null
     @Volatile var foregroundGroup: String? = null
 
