@@ -38,6 +38,8 @@ import json
 import secrets
 import subprocess
 import sys
+
+from . import procutil
 import time
 from urllib.parse import quote, urlsplit
 
@@ -812,31 +814,44 @@ def _short_iface_name(name: str) -> str:
 
 
 _IPCONFIG_CACHE: dict[str, object] = {"at": 0.0, "text": ""}
+# 采集失败（超时 / 起不来）后的冷却时间。设置页每切一次就要问一次 IPv4 列表，
+# 没有负缓存的话「一次卡住」会变成「每次都卡住」。
+_IPCONFIG_FAILED_AT = 0.0
+_IPCONFIG_FAIL_TTL = 60.0
 
 
 def _ipconfig_text() -> str:
     """`ipconfig` output decoded with the console codepage (Chinese Windows
-    writes OEM cp936, not UTF-8; utf-8 turned adapter names into mojibake)."""
+    writes OEM cp936, not UTF-8; utf-8 turned adapter names into mojibake).
+
+    采集走 ``procutil.capture_bytes``：stdout 落临时文件，不走管道。
+    历史写法 ``subprocess.run(..., capture_output=True, timeout=5)`` 在 Windows
+    上超时之后仍会**无超时**地清空管道，管道被占用时调用线程被永久卡死
+    （2026-12-10 实测：GUI 启动链卡在 `ipconfig` 上 25 分钟）。
+    """
     if not sys.platform.startswith("win"):
         return ""
     now = time.monotonic()
     if _IPCONFIG_CACHE["text"] and now - float(
             _IPCONFIG_CACHE["at"] or 0) < _URL_TTL:
         return str(_IPCONFIG_CACHE["text"])
+    global _IPCONFIG_FAILED_AT
+    if _IPCONFIG_FAILED_AT and now - _IPCONFIG_FAILED_AT < _IPCONFIG_FAIL_TTL:
+        return ""
     import locale
-    encodings = ("mbcs", locale.getpreferredencoding(False), "utf-8")
-    for encoding in dict.fromkeys(encodings):
-        try:
-            out = subprocess.run(
-                ["ipconfig"], capture_output=True, text=True,
-                encoding=encoding, errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=5).stdout
-        except (LookupError, OSError, subprocess.SubprocessError):
-            continue
-        _IPCONFIG_CACHE["at"], _IPCONFIG_CACHE["text"] = now, out
-        return out
-    return ""
+
+    from . import procutil
+
+    out = procutil.capture_text_with_encodings(
+        ["ipconfig"], ("mbcs", locale.getpreferredencoding(False), "utf-8"),
+        timeout=5.0)
+    if not out:
+        _IPCONFIG_FAILED_AT = now
+        _IPCONFIG_CACHE["at"], _IPCONFIG_CACHE["text"] = now, ""
+        return ""
+    _IPCONFIG_FAILED_AT = 0.0
+    _IPCONFIG_CACHE["at"], _IPCONFIG_CACHE["text"] = now, out
+    return out
 
 
 def _adapter_ipv4s() -> list[str]:
@@ -3009,13 +3024,10 @@ def _listening_pids(port: int) -> list[int]:
     import re
     pids: list[int] = []
     if sys.platform.startswith("win"):
-        try:
-            out = subprocess.run(["netstat", "-ano"], capture_output=True,
-                                 text=True, encoding="utf-8", errors="ignore",
-                                 creationflags=getattr(subprocess,
-                                                       "CREATE_NO_WINDOW", 0),
-                                 timeout=10).stdout
-        except (OSError, subprocess.SubprocessError):
+        # 走 procutil：netstat 也可能被卡住，而 subprocess.run 的超时在 Windows
+        # 上救不了「超时后无条件清管道」这一步。
+        out = procutil.capture_text(["netstat", "-ano"], timeout=10.0)
+        if not out:
             return pids
         needle = f":{port}"
         for line in out.splitlines():
@@ -3028,12 +3040,9 @@ def _listening_pids(port: int) -> list[int]:
             if tail.isdigit():
                 pids.append(int(tail))
     else:
-        try:
-            out = subprocess.run(["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            pids = [int(x) for x in re.findall(r"\d+", out)]
-        except (OSError, subprocess.SubprocessError):
-            pass
+        out = procutil.capture_text(["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                                    timeout=10.0)
+        pids = [int(x) for x in re.findall(r"\d+", out)]
     return sorted(set(pids))
 
 
@@ -3042,13 +3051,11 @@ def _pid_command_line(pid: int) -> str:
     if not sys.platform.startswith("win"):
         return ""
     with contextlib.suppress(Exception):
-        out = subprocess.run(
+        out = procutil.capture_text(
             ["powershell", "-NoProfile", "-Command",
              f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}')"
              ".CommandLine"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=15).stdout
+            timeout=15.0)
         return (out or "").strip()
     return ""
 
@@ -3068,14 +3075,10 @@ def stop_gateway(port: int) -> dict:
     for pid in pids:
         image = ""
         if sys.platform.startswith("win"):
-            with contextlib.suppress(Exception):
-                out = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True, encoding="utf-8",
-                    errors="ignore",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    timeout=10).stdout
-                image = (out.split(",")[0].strip('"') if out else "").lower()
+            out = procutil.capture_text(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                timeout=10.0)
+            image = (out.split(",")[0].strip('"') if out else "").lower()
         if image and not (image.startswith("relaydesk") or
                           image.startswith("python")):
             refused.append({"pid": pid, "image": image})
@@ -3087,11 +3090,8 @@ def stop_gateway(port: int) -> dict:
             continue
         try:
             if sys.platform.startswith("win"):
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                               capture_output=True,
-                               creationflags=getattr(subprocess,
-                                                     "CREATE_NO_WINDOW", 0),
-                               timeout=15)
+                procutil.capture_text(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"], timeout=15.0)
             else:
                 import os
                 import signal

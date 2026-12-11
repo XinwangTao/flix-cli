@@ -127,12 +127,105 @@ def _drain(pipe, cap: int) -> bytes:
     return bytes(buf)
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+def _taskkill_quietly(pid: int) -> None:
+    """Legacy helper: tree kill via `taskkill`, but **never** on a timeout path.
+
+    rdShell 的超时已改走 Job Object（见 `_kill_tree`）。这个函数只在人工运维
+    场景里用来清残留进程，正常命令执行不应调用它。
+    """
+    from . import procutil
+
+    procutil.capture_text(["taskkill", "/F", "/T", "/PID", str(pid)], timeout=10.0)
+
+
+# --- Windows Job Object：杀进程树**不创建新进程** ---------------------------
+#
+# Windows 上没有轻量的「杀一棵进程树」API。`taskkill /T` 要另起一个进程，而这个
+# 外部进程带来的代价是实测出来的：
+#   * taskkill 自己被杀软钩住时要 ~60 秒；
+#   * 它跑的这段时间里，**后续 CreateProcess 全被拖慢** —— 同一台机器上
+#     `echo hi` 从 0.09 秒变成 44 秒（rdShell 的超时用例因此连续失败）。
+# Job Object 是内核对象：把子进程塞进 job，超时直接 TerminateJobObject，
+# 整棵子树立刻结束，全程不创建任何进程。
+_JOB_API = None  # (kernel32, ) 惰性构建；None = 这套 API 不可用
+
+
+def _job_api():
+    """Build (once) the tiny ctypes surface we need; ``None`` when unavailable."""
+    global _JOB_API
+    if _JOB_API is not None:
+        return _JOB_API or None
+    if os.name != "nt":
+        _JOB_API = False
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE,
+                                                      wintypes.HANDLE]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _JOB_API = (kernel32,)
+    except Exception:  # noqa: BLE001 - 没 ctypes/非 Windows：走 taskkill 兜底
+        _JOB_API = False
+        return None
+    return _JOB_API
+
+
+def _job_create() -> int:
+    api = _job_api()
+    if not api:
+        return 0
+    handle = api[0].CreateJobObjectW(None, None)
+    return int(handle or 0)
+
+
+def _job_assign(job: int, proc: subprocess.Popen) -> bool:
+    api = _job_api()
+    if not job or not api or proc.pid is None:
+        return False
+    try:
+        return bool(api[0].AssignProcessToJobObject(job, int(proc._handle)))  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _job_terminate(job: int) -> None:
+    api = _job_api()
+    if not job or not api:
+        return
+    with contextlib.suppress(Exception):
+        api[0].TerminateJobObject(job, 1)
+
+
+def _job_close(job: int) -> None:
+    api = _job_api()
+    if not job or not api:
+        return
+    with contextlib.suppress(Exception):
+        api[0].CloseHandle(job)
+
+
+def _kill_tree(proc: subprocess.Popen, job: int = 0) -> None:
+    """End ``proc`` (and, when possible, its whole tree) **promptly**.
+
+    不创建任何外部进程：杀软环境下 `taskkill` 既慢（实测 ~60 s）又会在它运行
+    期间拖慢后续所有 CreateProcess（实测 `echo hi` 从 0.09 s 变 44 s）。
+    Job Object 不可用时只结束主进程 —— 宁可少杀几个孙进程，也不能让 rdShell 的
+    `timeout` 变成空话。
+    """
     if os.name == "nt":
-        with subprocess.Popen(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              creationflags=_NO_WINDOW):
-            pass
+        if job:
+            _job_terminate(job)       # 内核直接结束整棵子树
+        with contextlib.suppress(Exception):
+            proc.kill()               # 兜底：job 没分配上也要结束主进程
         return
     try:
         os.killpg(os.getpgid(proc.pid), 9)
@@ -156,6 +249,7 @@ def run_command(command: str, timeout: float = DEFAULT_TIMEOUT_S) -> dict:
                 "durationMs": int((time.monotonic() - started) * 1000)}
     try:
         kwargs: dict = {}
+        job = 0
         if os.name == "nt":
             kwargs["creationflags"] = _NO_WINDOW
         else:
@@ -179,6 +273,12 @@ def run_command(command: str, timeout: float = DEFAULT_TIMEOUT_S) -> dict:
                 "timeout": False,
                 "durationMs": int((time.monotonic() - started) * 1000),
             }
+        # Put the child in a Job Object so a timeout can end the whole tree from
+        # the kernel instead of shelling out to `taskkill` (see _kill_tree).
+        job = _job_create()
+        if job and not _job_assign(job, proc):
+            _job_close(job)
+            job = 0
         chunks: dict[str, bytes] = {}
         readers = []
         for key, pipe in (("out", proc.stdout), ("err", proc.stderr)):
@@ -191,13 +291,16 @@ def run_command(command: str, timeout: float = DEFAULT_TIMEOUT_S) -> dict:
             proc.wait(timeout=limit)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _kill_tree(proc)
+            _kill_tree(proc, job)
             # The old code called communicate() with no timeout here: a
             # grandchild that kept the pipe open hung the worker forever.
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=5)
+        # 子进程已经结束（或被 job 终止），管道里剩的都是已写出的字节：
+        # 2 秒足够读完，多等只会把「超时路径」拖成假超时（实测 5+5 秒让一条
+        # 2 秒超时的调用变成 11 秒）。
         for t in readers:
-            t.join(timeout=5)
+            t.join(timeout=2)
         stdout, cut_out = _clip(chunks.get("out", b""))
         stderr, cut_err = _clip(chunks.get("err", b""))
         return {
@@ -209,4 +312,6 @@ def run_command(command: str, timeout: float = DEFAULT_TIMEOUT_S) -> dict:
             "durationMs": int((time.monotonic() - started) * 1000),
         }
     finally:
+        if job:
+            _job_close(job)
         _SLOTS.release()
