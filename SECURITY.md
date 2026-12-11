@@ -73,8 +73,8 @@
   `/validate-code`、`/ws` 也返回 429（兼容路径 `GET /<pin>` 一律 302 回登录页）。
   `/upload` 整包上限 **512 MiB**（`MAX_UPLOAD_BYTES`），超限 413。
   细节与红队复现见 `docs/web-pin-threat-model.md`。
-- 同一个 `APPDATA` 只允许运行一个 flixd（`DAEMON.LOCK`）；第二个实例直接退出，避免端口与
-  SQLite/偏好文件竞争。
+- 同一个 `APPDATA` 只允许运行一个 flixd（锁文件 `daemon.lock`，见 `daemon._acquire_singleton`）；
+  第二个实例直接退出，避免端口与 SQLite/偏好文件竞争。
 - Desktop API（`127.0.0.1:8898`）校验 `Host`/`Origin` 与 JSON Content-Type，阻止网页通过
   DNS rebinding 或简单表单提交驱动本机 API。
 - 线日志默认不落盘；仅当显式设置 `FLIX_WIRE_LOG` 时记录，正文只存哈希。**URL 与请求头里
@@ -144,7 +144,8 @@
   `CREATE TABLE IF NOT EXISTS` 原地升级，**升级不隐式授予任何特权能力**。
 - **授予入口**：`flix trust <fp|ip[:port]> --allow exec,screen,control`；
   `--revoke`（默认撤销全部特权能力，立刻生效）；`--list` 查看矩阵。
-  GUI 侧入口本轮未做界面（TODO），CLI 是权威入口。
+  桌面控制台同样有入口：设备页的「设备授权…」按钮和设备右键菜单（`gui.device_trust_dialog`
+  → `gui.DeviceTrustDialog`），与 CLI 走同一个 `Store.grant/revoke_grant`，没有第二条授权通道。
 - **服务端强制**：rdShell / PTY 在 `_identify_peer` 通过后再查 `has_grant(fp,'exec')`；
   `/webrtc/v1/session` 的 `request` 按能力映射查 `screen`/`control`，
   `decision` 与 media 会话层、远程控制事件都会复核。缺能力统一 403

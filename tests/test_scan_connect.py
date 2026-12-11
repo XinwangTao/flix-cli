@@ -1,5 +1,6 @@
 """Scan-to-connect: one QR for pairing plus model-gateway config, and the
 wireless-ADB discovery parsers."""
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -219,6 +220,10 @@ class WirelessConnectTests(unittest.TestCase):
 
 
 class PrefsPermissionTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.name == "posix",
+        "POSIX 0600 权限位在 Windows 上不存在：文件权限由 Win32 安全描述符承载，"
+        "os.stat 恒报 0o666（mode & 0o077 = 0o066），这条断言只能在 POSIX 上验证")
     def test_prefs_file_holding_the_token_is_owner_only(self):
         import os
         import stat
@@ -299,6 +304,11 @@ class AdbConnectApiTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayLifecycleTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.name == "posix",
+        "用例用 POSIX 的 `sleep` 造一个「陌生进程」，Windows 没有该命令"
+        "（Popen 直接 WinError 2 / FileNotFoundError）；且 stop_relay 靠 `ps -p` 读命令行"
+        "判断「是不是我启动的中继」，Windows 上该分支不可达，这条不变式本机无法验证")
     def test_stop_relay_never_kills_a_stranger_and_keeps_the_pid_file(self):
         import subprocess
         from flixcli import adb_wireless

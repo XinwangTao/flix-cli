@@ -9,12 +9,15 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
 def discover_docs() -> list[Path]:
     skip_dirs = {".git", "node_modules", ".venv", "build", "dist",
                  "dist_new", ".pytest_cache", ".mypy_cache", "android"}
@@ -38,9 +41,19 @@ PYTESTISH = re.compile(r"python\s+(tests/(?:test_[A-Za-z0-9_]+\.py|[a-z][a-z0-9_
 
 
 def known_models_subcommands() -> set[str]:
+    """真去问 CLI 要 `models` 的子命令表。
+
+    必须把 ``src`` 放进 PYTHONPATH：仓库是 src-layout，未 ``pip install -e .``
+    的环境里 ``python -m flixcli.cli`` 直接 ModuleNotFoundError，于是这里拿到空
+    集合、检查器"跳过"返回 0 —— 2026-12-10 就是这么静默放行了一整轮
+    （scripts/check_checkers.py 的注入用例抓到的）。
+    """
+    env = {**os.environ,
+           "PYTHONPATH": os.pathsep.join([str(ROOT / "src"),
+                                          os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
     out = subprocess.run([sys.executable, "-m", "flixcli.cli", "models",
-                          "--help"], capture_output=True, text=True,
-                         encoding="utf-8", errors="replace")
+                          "--help"], cwd=ROOT, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", env=env)
     text = (out.stdout or "") + (out.stderr or "")
     found: set[str] = set()
     # argparse 的 choices 会以 {a,b,c} 形式出现
@@ -54,8 +67,11 @@ def known_models_subcommands() -> set[str]:
 def main() -> int:
     known = known_models_subcommands()
     if not known:
-        print("拿不到 models 子命令列表，跳过")
-        return 0
+        # 拿不到子命令表 = 这条防线今天不存在。绝不能返回 0 假装绿。
+        print("拿不到 models 子命令列表：文档命令检查器无法工作", file=sys.stderr)
+        print("  复现：PYTHONPATH=src python -m flixcli.cli models --help",
+              file=sys.stderr)
+        return 1
     print(f"models 子命令: {', '.join(sorted(known))}")
 
     problems: list[tuple[str, str]] = []

@@ -17,12 +17,19 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "build", "dist", "dist_new",
              ".claude", ".lancer", ".tmp"}
 
 DOC_VAR = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)|\b(RD_[A-Z0-9_]+|FLIX_[A-Z0-9_]+)\b")
-# 代码里出现环境变量名的三种方式：
+# 代码里出现环境变量名的几种方式：
 #   1) os.environ.get("X") / getenv("X") / environ["X"]   <- 读取
 #   2) {"X": ...} 作为 env 传子进程                              <- 注入（如 FLIX_SELF_*）
 #   3) 其它字符串常量里的全大写名（如日志里提到）
 # 第三种一并算「代码认识这个名字」，否则像 FLIX_SELF_ALIAS 这种注入型的会被误报。
 CODE_VAR = re.compile(r"""["']([A-Z][A-Z0-9_]{3,})["']""")
+# 4) PowerShell 的 $env:X / 批处理的 %X%
+#    只看 .py 会漏掉运维脚本：RD_MODEL_SOURCE_TOKEN 只由 scripts/rd_upg_266.ps1 读取
+#    （v2.7.1 起的令牌约定），漏扫就会把它误报成「文档提到但代码不读」。
+CODE_PS = re.compile(r"\$env:([A-Za-z_][A-Za-z0-9_]*)")
+CODE_BATCH = re.compile(r"%([A-Z][A-Z0-9_]{3,})%")
+# 代码文件的后缀：Python 之外还有 PowerShell / 批处理 / shell 运维脚本。
+CODE_SUFFIXES = (".py", ".ps1", ".psm1", ".cmd", ".bat", ".sh")
 
 
 def walk(suffixes: tuple[str, ...]):
@@ -36,13 +43,17 @@ def walk(suffixes: tuple[str, ...]):
 
 def main() -> int:
     code: set[str] = set()
-    for path in walk((".py",)):
+    for path in walk(CODE_SUFFIXES):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         for match in CODE_VAR.finditer(text):
             code.add(match.group(1))
+        for match in CODE_PS.finditer(text):
+            code.add(match.group(1).upper())
+        for match in CODE_BATCH.finditer(text):
+            code.add(match.group(1).upper())
 
     doc_refs: dict[str, set[str]] = {}
     for path in walk((".md",)):

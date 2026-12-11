@@ -5,11 +5,17 @@ single-exe layout and skip everywhere else.
 """
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from unittest import mock
 import zipfile
 from pathlib import Path
+
+# 本文件里有 4 条用例验证的是 macOS 专属语义（POSIX 可执行位 / zip 符号链接 /
+# Mach-O 载荷 / sh shebang）。在非 darwin 上它们不可能成立，失败得还很「像 bug」：
+# 断言取的是 0o111 与 posixpath 分隔符。按平台 skip（理由逐条写在装饰器里）而不是
+# 删断言；其余纯逻辑用例（digest/缓存/资产模式）照常在每个平台跑。
 
 from flixcli import autoupdate as au
 
@@ -131,6 +137,10 @@ class StateRecordTests(unittest.TestCase):
 
 
 class HealthGateTests(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "健康门跑的是 /bin/sh 脚本（shebang + 0o755）：Windows 上没有该解释器语义，"
+        "CreateProcess 会直接拒绝执行无扩展名的 Mach-O/脚本，本机无法验证")
     def test_health_is_the_binary_running_not_a_new_window(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / au.APP_NAME
@@ -172,6 +182,10 @@ class AssetPatternTests(unittest.TestCase):
 
 
 class BundlePayloadTests(unittest.TestCase):
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "validate_payload 在 win32 上按 PE(MZ) magic 校验载荷（autoupdate.validate_payload），"
+        "Mach-O 的 .app 会被判 bad-payload；这条用例验证的是 macOS 分支")
     def test_zip_with_app_is_recognised_as_a_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -191,6 +205,10 @@ class BundlePayloadTests(unittest.TestCase):
             with self.assertRaises(au.UpdateError):
                 au.extract_payload(archive, root / "staging")
 
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "解包后的 0o111 可执行位只存在于 POSIX 文件系统：Windows 的 chmod/stat 不承载"
+        "执行位（恒得 0o666），zipfile 也不保留 mode，本机无法验证这条断言")
     def test_extracted_bundle_keeps_the_executable_bit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -203,6 +221,10 @@ class BundlePayloadTests(unittest.TestCase):
                             "解包后丢了可执行位，装完的应用无法启动")
             au.validate_payload(payload)
 
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "zip 符号链接恢复是 POSIX 语义：Windows 建链接需要开发者模式/管理员特权，"
+        "且 readlink 返回 '..\\MacOS\\RelayDesk'（反斜杠分隔），断言 a/b 两条都过不去")
     def test_zip_symlinks_are_restored_as_links(self):
         import stat as stat_mod
         with tempfile.TemporaryDirectory() as tmp:

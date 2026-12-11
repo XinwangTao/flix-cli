@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -15,6 +16,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
+
+# Windows 控制台是 GBK：检查器回传的输出里只要有一个码位（例如解码失败留下的
+# U+FFFD）就 UnicodeEncodeError，元检查自己先崩掉——2026-12-10 实测如此。
+# 保持控制台编码不变，只把编码失败的字转义，别让"验证验证器"的人卡在编码上。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="backslashreplace")
+    except (AttributeError, ValueError):   # 非 TextIOWrapper（被重定向成管道等）
+        pass
 
 results: list[tuple[str, bool, str]] = []
 
@@ -25,9 +35,13 @@ def record(name: str, ok: bool, detail: str = "") -> None:
 
 
 def run(script: str) -> tuple[int, str]:
+    # 子进程统一按 UTF-8 说话：默认它继承控制台的 GBK，父进程按 utf-8 解码就会
+    # 得到一堆 U+FFFD，报错信息全变乱码。
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
     proc = subprocess.run([PY, str(ROOT / "scripts" / script)],
                           cwd=ROOT, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=180)
+                          encoding="utf-8", errors="replace", timeout=180,
+                          env=env)
     out = ((proc.stdout or "") + (proc.stderr or "")).strip()
     return proc.returncode, out
 

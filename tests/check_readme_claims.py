@@ -1,21 +1,69 @@
 """抽查 README 里对 OpenAI 兼容层的具体声明，是否真的实现了。
 
-README 写得很细，比如「system/developer -> 顶层 system」「max_completion_tokens」
+README 写得很详细，比如「system/developer -> 顶层 system」「max_completion_tokens」
 「stream_options.include_usage」「thinking 放在 reasoning_content」。这些如果没实现，
 用户照着接会踩坑。这里逐条打真网关验证。
+
+令牌/端点从哪来：
+  1. 环境变量 RD_GATEWAY_TOKEN / RD_GATEWAY_URL（CI、临时实例用）；
+  2. 都没有时读本机 prefs 的 modelGateway 段——就是桌面端「模型共享」面板里
+     可复制的那一对 token/port（%APPDATA%/flixcli/shared_preferences.json）。
+
+红线：只打回环地址。端点在局域网/公网时一律拒绝执行（这是只读验收，不许把
+请求发到对端或生产网关）。没有令牌、或端点不是回环 → 打印 ``[SKIP]`` 返回 0；
+带 ``--strict``（CI 用）时 SKIP 也算失败，避免「没测」被当成「测过了」。
 """
 from __future__ import annotations
 
 import json
 import os
+import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+from pathlib import Path
 
-BASE = os.environ.get("RD_GATEWAY_URL", "http://127.0.0.1:18993")
-TOKEN = os.environ.get("RD_GATEWAY_TOKEN", "")
+ROOT = Path(__file__).resolve().parent.parent
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+STRICT = "--strict" in sys.argv[1:]
+
+
+def _prefs_gateway() -> dict:
+    """本机 prefs 里的 modelGateway 段；读不到就返回空字典。"""
+    try:
+        sys.path.insert(0, str(ROOT / "src"))
+        from flixcli.config import PREFS_PATH
+    except Exception:  # noqa: BLE001 - 未安装/未建 src 时退回默认端点
+        return {}
+    try:
+        return (json.loads(PREFS_PATH.read_text(encoding="utf-8"))
+                .get("modelGateway") or {})
+    except (OSError, ValueError):
+        return {}
+
+
+PREFS = _prefs_gateway()
+TOKEN = (os.environ.get("RD_GATEWAY_TOKEN") or PREFS.get("token") or "").strip()
+_DEFAULT_PORT = int(PREFS.get("port") or 18993)
+BASE = (os.environ.get("RD_GATEWAY_URL")
+        or f"http://127.0.0.1:{_DEFAULT_PORT}").rstrip("/")
 MODEL = os.environ.get("RD_MODEL", "glm-5.3-flash")
+
+
+def _skip(reason: str) -> int:
+    print(f"[SKIP] {reason}")
+    if STRICT:
+        print("[FAIL] --strict：验收项没有真跑，不能算通过")
+        return 1
+    print("       复跑方法：设置 RD_GATEWAY_TOKEN（桌面端「模型共享」可复制）后重跑本脚本")
+    return 0
+
+
+_host = (urllib.parse.urlsplit(BASE).hostname or "").lower()
+if _host not in LOOPBACK:
+    raise SystemExit(_skip(f"端点 {BASE} 不是回环地址，拒绝把验收请求发出去"))
 if not TOKEN:
-    raise SystemExit("请设置环境变量 RD_GATEWAY_TOKEN（桌面端「模型共享」面板可复制）")
+    raise SystemExit(_skip("没有网关令牌：RD_GATEWAY_TOKEN 未设置，本机 prefs 也没有"))
 
 results: list[tuple[str, bool, str]] = []
 

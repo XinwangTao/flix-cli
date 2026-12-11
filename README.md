@@ -54,11 +54,19 @@ autoPairLan 开着时，**同一私有网段里任何主机都能与本机配对
 
 ## 身份与地址漂移
 
-身份以**指纹**为准，地址只是「上次在哪见过它」。设备换 IP（DHCP、Wi-Fi 切 USB 桥、NAT）后，
-桌面 `/file` 与 CLI `shell`/`send` 不会直接报 not-paired：先向来源地址发 `ping_v2`，对端自报
-同一个指纹就把新地址写回设备表并继续；失败才给可诊断的错误。桌面侧同一指纹每小时最多自愈
-3 次（限流防刷）。CLI 区分 `not-paired` / `address-drift` / `unreachable` 三种失败——看报错
-就知道该 `flix pair` 还是查网络。
+身份以**指纹**为准，地址只是「上次在哪见过它」。设备换 IP（DHCP、Wi-Fi 切 USB 桥、NAT）后
+按通道分两类（v2.8.0 起，判定在 `server._identify_peer`）：
+
+- **基础通道**（`/bubble`、`/file`、`/intent` 的剪贴板/rdAgent/群同步/接收确认）：已配对且
+  来源在私有网段就**写回新地址并继续**，不会直接报 not-paired（官方客户端没有共享密钥，不自愈
+  就永远连不上）。公网来源永不写回。
+- **特权通道**（`/intent action=rdShell`、`/shell/pty`、`/webrtc/*`）：来源地址必须与记录
+  **严格一致**，漂移一律 403 `address-drift-needs-repair` 且**不写回**，要重新配对——否则
+  「先把记录改到攻击者地址、再让本机执行命令」这条路就打开了。特权能力本身还要另有
+  `exec`/`screen`/`control` 授权（见 [SECURITY.md](SECURITY.md)「能力授权」）。
+
+CLI 区分 `not-paired` / `address-drift` / `unreachable` 三种失败——看报错就知道该 `flix pair`
+还是查网络。
 
 ## 设备在线判定与诊断
 
@@ -352,10 +360,17 @@ flix shell --pty --shell powershell 4c4ca286
 
 ## 安全边界（2026-11 加固）
 
-- **配对是信任边界**：`/bubble`、`/intent`（剪贴板、rdShell、rdAgent、群快照）只接受
-  `pair_devices` 里已配对的发送方，且数据报来源 IP 必须与该设备记录一致；未配对或来源不符一律 403。
-- **配对需要验证码**：`askPairDevice` 的 `verifyCode` 必须等于本机 4 位配对码（常量时间比较），
-  无码请求在联网前就被拒绝（`pair-code-required`）。旧版官方客户端不看这个字段，但 flixcli 两端都校验。
+- **配对是信任边界**：`/bubble`、`/file`、`/intent`（剪贴板、rdShell、rdAgent、群快照）只接受
+  `pair_devices` 里已配对的发送方，未配对一律 403。来源地址与记录不一致时按通道区分（见
+  「身份与地址漂移」）：基础通道在私有网段内写回新地址，特权通道 403
+  `address-drift-needs-repair` 且不写回。
+- **配对 ≠ 授权（v2.7.1 起分级）**：`exec`（rdShell / PTY）、`screen`（看屏幕）、`control`
+  （远程控制）**默认全拒**，必须在本机显式授予（`flix trust <fp> --allow exec,screen,control`，
+  或桌面「设备 → 授权」）；配对只自动授予 `message`。详见 [SECURITY.md](SECURITY.md)。
+- **配对码在人工流程里必需，局域网自动配对是明确取舍**：`askPairDevice` 的 `verifyCode` 必须
+  等于本机 4 位配对码（常量时间比较），无码请求在 CLI/MCP 侧联网前就被拒绝
+  （`pair-code-required`）。但 `autoPairLan` 默认开时，**私有网段来源**可以在对端 `ping_v2`
+  反证指纹一致后免码配对（与官方行为对齐，见「自动连接」）；公网来源永远要码。
 - **Web 连接码（PIN）**：6 位（`PIN_LENGTH`，10^6 种）；新流程只在 `POST /validate-code`
   提交连接码，成功后只发 `HttpOnly` + `SameSite=Lax` 会话 cookie（12 小时），连接码不进
   URL/页面（迁移窗口内的旧 4 位链接只作一次性入口：`GET /<4 位码>` → `302 /?legacy=1`）。

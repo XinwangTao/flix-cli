@@ -127,6 +127,12 @@ class NoConsoleSubprocessTests(unittest.TestCase):
     """真跑一个子进程：把 stdout/stderr 置 None，确认不会崩。"""
 
     def test_gui_exit_path_flush_in_a_console_less_process(self):
+        # 标记文件落在 /.tmp（.gitignore 里的运行时目录）。干净检出里它不存在，
+        # 子进程里的 open() 会 FileNotFoundError；而 stderr 已被置 None，崩得
+        # 只剩一个 returncode=1 和空 stderr —— 断言信息全丢。先建目录再跑。
+        marker = ROOT / ".tmp" / "noconsole-subproc.txt"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.unlink(missing_ok=True)
         code = (
             "import sys; sys.stdout=None; sys.stderr=None\n"
             "sys.path.insert(0, r'%s')\n"
@@ -134,12 +140,11 @@ class NoConsoleSubprocessTests(unittest.TestCase):
             "ensure_std_streams()\n"
             "flush_quietly(sys.stdout, sys.stderr)\n"
             "open(r'%s','w').write('ok')\n"
-        ) % (str(ROOT / "src"), str(ROOT / ".tmp" / "noconsole-subproc.txt"))
+        ) % (str(ROOT / "src"), str(marker))
         proc = subprocess.run([sys.executable, "-c", code],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0,
                          f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
-        marker = ROOT / ".tmp" / "noconsole-subproc.txt"
         self.assertTrue(marker.exists())
         self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
 
