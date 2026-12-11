@@ -1,3 +1,69 @@
+## [v2.9.0] - 2026-12-10
+
+> 这一版只做两件事：**和官方 Flix 桌面端真正双向通**，以及**远程会话出问题时能看懂、能收干净**。
+> 证据：`docs/interop-v2.9.md`、`docs/media-v2.9.md`、`docs/audit-v2.9.md`。
+
+### 新增
+
+- **官方桌面端互通收口**（本机实测 Flix 2.4.0+127，22 项全 PASS）：
+  - `/file` 收端改为按 `bubble.id` **或** `resourceId` 匹配。官方这版的 `meta.resourceId`
+    和 `bubble.id` 不再同值，旧实现必然 404；现在文件能真实落盘（sha256 逐字节核对）。
+  - `/group/v1/command` 的 resolve 应答改为官方逐字信封：恒 200、顶层 `{"groups":[…]}`，
+    未命中 `{"groups":[]}`（旧实现回 404，官方的「加入群组」流程据此解析失败）。
+  - 新增 `POST /heartbeat`（官方逐字 `I'm living`）、`POST /dir_manifest`
+    （**部分实现**：缺参数与官方逐字一致，已知 `share_id` 的返回未验证，不宣称支持）、
+    `cancelReceive` 分支（气泡存在→`{0: success}`；不存在/未配对→500，与官方同形）。
+  - Desktop API 只做加法：`/api/devices` 补 `id/deviceType/online/paired`，
+    `send-text`/`send-files` 兼容官方的 `deviceId` 键，`OPTIONS` 回 204 + 回环 CORS（守卫先执行）。
+  - `flix ping` 默认用本机真实设备端口自报（旧实现恒写 8891，官方会把消息发回它自己）；
+    `serve --alias` 现在会持久化。
+- **远程会话可观测**：会话对象新增 `frames_sent/frames_received/bytes_sent/bytes_received/
+  last_error/started_at/ended_at`（含 camelCase 镜像），新增 `GET /api/media/sessions`
+  与 `/api/media/sessions/<callId>`；桌面端远程会话视图显示实时指标，`last_error`
+  翻成人话。`bytes_*` 口径是解码帧负载，**不是 RTP 线上字节**，别当流量计用。
+
+### 安全
+
+- **`--no-announce` 收紧成真正的隔离**：旧语义只跳过「主动发 announce」，监听 UDP 8891、
+  自动配对、每 60 s 扫 /24 全都还在。实测后果：一个只想做隔离实验的实例收到真实局域网
+  announce、自动配对、并把本机剪贴板外发一次（详见 `docs/interop-v2.9.md` §2.1）。
+  现在 `--no-announce` = 不发 / 不收 / 不自动配对 / 不扫网段；需要「不发但收」用新增的
+  `--listen-announce`。默认行为（`autoPairLan`/`autoConnect` 仍为 True）一个字没改。
+- **未配对首触文本不再静默丢弃**（官方桌面端没有「接受配对」入口，回 403 会让用户消息
+  凭空消失）：仅当发送方**已在同一来源地址登记过**且**完全没带签名头**时，落库并标记
+  `unverified`、回 200、仍发配对提示；每来源 20 条/60 s 预算，超出 429。
+  **带签名但验不过（坏签名/过期/重放）一律保持 403** —— 读侧降级绝不绕过签名层。
+  文件、剪贴板、rdShell/PTY/WebRTC 仍需配对 + 能力授权，粒度未变。
+- 未验证来源的文本在桌面端带可见徽标「未验证设备 · 这条消息的来源尚未配对」，
+  配对后同一行历史消息的徽标自动消失（`trust` 是读侧派生，不是入库事实）。
+
+### 修复
+
+- **GUI 启动可能整条卡死**：设置页要列本机可访问地址，会调 `ipconfig`；旧实现用
+  `subprocess.run(..., capture_output=True, timeout=5)`，而 Windows 上超时后 CPython
+  仍会**不带超时**地把管道读干净，管道被别的进程占着时调用线程被永久卡住
+  （本机实测卡 25 分钟，pytest 的 `test_gui_adaptive` 直接挂死）。
+  新增 `flixcli.procutil`：stdout 落临时文件（不走管道）+ 硬超时 + kill 后短回收，
+  `ipconfig`/`netstat`/`lsof`/`tasklist`/`taskkill`/`Get-CimInstance` 采集统一改走它；
+  `_ipconfig_text` 采集失败进入 60 s 冷却，避免设置页每切一次就再卡一次。
+- 远程会话四条异常路径（对端 hangup / 无帧超时 15 s 可配 / 能力中途撤销 / daemon 退出）
+  现在都有明确的资源归还点：出活动注册表、取消看门狗与辅助任务、关闭传输层句柄，
+  并有测试断言无 pending-task 泄漏。
+- 7 个环境型测试红按平台正确 skip（macOS 路径与 Mach-O 载荷 ×4、POSIX 0600 ×2），
+  第 7 个（`test_console_sink` 无控制台子进程）查实是真缺陷：标记文件写到 gitignore 的
+  `.tmp/`，干净检出里不存在 → 子进程 `FileNotFoundError`。已修根因，断言全留。
+- 3 个自检脚本原本是「假绿」或直接崩溃，已修根因：`check_doc_commands` 枚举不到
+  `models` 子命令却返回 0、`check_doc_env_vars` 只扫 `.py` 把 ps1 里的环境变量误报成孤儿、
+  `check_checkers` 自身 GBK 编码崩溃。
+
+### 文档
+
+- 新增 `docs/interop-v2.9-baseline.md`（官方客户端差距表与双向实测）、
+  `docs/interop-v2.9.md`（修复前后证据 + 明确不做项）、`docs/media-v2.9.md`（会话字段与清理矩阵）、
+  `docs/audit-v2.9.md`（门禁与 issue #3/#4 结论）。
+- README 三处、SECURITY 两处漂移已修（地址漂移按通道拆分、配对≠授权、锁文件名、
+  GUI 授权入口已实现）。
+
 ## [v2.8.1] - 2026-11-30
 
 ### 修复
