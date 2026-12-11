@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 
 from . import DEVICE_PORT, is_port_text, local_ipv4s
+from . import presence
 
 def _default_app_dir() -> Path:
     """Per-user state dir: APPDATA on Windows, Application Support on macOS."""
@@ -607,6 +608,13 @@ class Store:
         for (bid, frm, to, typ, ts, gid, text, fname, fsize, fstate, fprog,
              fpath, forigin) in cur.fetchall():
             item = {"id": bid, "from": frm, "to": to, "type": typ, "time": ts, "groupId": gid}
+            # 来源可信级（v2.9.0 P0-2）：**读侧派生**，不是入库事实。
+            #
+            # `unverified` 表示「这条消息来自一台我们知道地址、但没有配对的设备」
+            # ——官方桌面端没有配对入口，403 只会让消息在用户眼前消失，所以收下
+            # 并打标。派生而非落库的好处：设备后来配对了，历史消息的 trust 会
+            # 随之升级为 `paired`，不会留下永久错误的旧标记（也就不用 schema 迁移）。
+            item["trust"] = presence.trust_level(self, str(frm or ""))
             if text is not None:
                 item["content"] = text
             elif fname is not None:

@@ -13,11 +13,13 @@ resolve_live 在解析之后再 ping_v2 一次：拿对端真实自称的指纹�
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from flixcli import routing
 from flixcli.config import Store
 from flixcli.routing import resolve_live, resolve_target
 
@@ -125,6 +127,147 @@ class CacheShapeTests(unittest.TestCase):
         self.store.add_pair("fp-1", "0000")
         ip, port, fp = resolve_target(self.store, "10.0.0.9:18991")
         self.assertEqual((ip, port, fp), ("10.0.0.9", 18991, "fp-1"))
+
+
+class AdvertisedPortTests(unittest.TestCase):
+    """v2.9.0 G4：自报身份必须用**真实设备端口**，不能写死 8891。
+
+    现场证据（docs/interop-v2.9-baseline.md §4.4，12:36:33）：`flix ping` 用
+    8891 自报，官方桌面端就把我们那条设备记录改成 `port=8891`，随后把消息发到
+    `127.0.0.1:8891`（它自己）—— 我们永远收不到，官方 UI 却显示已发送。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self._tmp.name) / "db.sqlite")
+        self._cached = routing._local_port_cache
+        routing._local_port_cache = (0.0, 0)
+
+    def tearDown(self):
+        routing._local_port_cache = self._cached
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_env_var_wins(self):
+        with mock.patch.dict(os.environ, {"FLIX_DEVICE_PORT": "28991"}):
+            self.assertEqual(routing.local_advertised_port(), 28991)
+
+    def test_running_daemon_port_is_used(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLIX_DEVICE_PORT", None)
+            with mock.patch.object(routing, "_local_api_device_port",
+                                   side_effect=lambda port, timeout=0.25:
+                                   28991 if port == 18998 else 0):
+                self.assertEqual(routing.local_advertised_port(), 28991)
+
+    def test_falls_back_to_the_default_port(self):
+        os.environ.pop("FLIX_DEVICE_PORT", None)
+        with mock.patch.object(routing, "_local_api_device_port",
+                               return_value=0):
+            self.assertEqual(routing.local_advertised_port(),
+                             routing.DEVICE_PORT)
+
+    def test_official_desktop_api_is_not_mistaken_for_ours(self):
+        """官方 8898 也答 `/api/self`（且报的是它自己的 API 端口），不能信。
+
+        所以探测只认 `/api/overview`（flix-cli 扩展，官方 404）。这里把 urlopen
+        换成假的，钉住请求的 URL。
+        """
+        urls: list[str] = []
+
+        class _Reply:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'{"self": {"port": 28991}}'
+
+        def fake_urlopen(url, timeout=None):
+            urls.append(url)
+            return _Reply()
+
+        with mock.patch.object(routing.urllib.request, "urlopen", fake_urlopen):
+            self.assertEqual(routing._local_api_device_port(18998), 28991)
+        self.assertTrue(urls and urls[0].endswith("/api/overview"),
+                        f"探测必须打 /api/overview，不能打 /api/self: {urls}")
+
+    def test_resolve_live_reports_the_real_port_to_the_peer(self):
+        self.store.upsert_device(OLD_FP, alias="peer", port=8891,
+                                 ip="10.0.0.9")
+        self.store.add_pair(OLD_FP, "0000")
+        seen: list[int] = []
+
+        async def ping(ip, ident, port=8891, device_port=8891, timeout=6.0,
+                       from_="manual"):
+            seen.append(int(device_port))
+            return {"fingerprint": OLD_FP, "alias": "peer", "version": 1}
+
+        with mock.patch.dict(os.environ, {"FLIX_DEVICE_PORT": "28991"}), \
+                mock.patch("flixcli.channel.ping_v2", ping):
+            asyncio.run(resolve_live(self.store, IDENT, "10.0.0.9:8891"))
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {28991},
+                         f"ping_v2 自报的必须是真实设备端口: {seen}")
+
+    def test_resolve_live_accepts_an_explicit_device_port(self):
+        self.store.upsert_device(OLD_FP, alias="peer", port=8891,
+                                 ip="10.0.0.9")
+        self.store.add_pair(OLD_FP, "0000")
+        seen: list[int] = []
+
+        async def ping(ip, ident, port=8891, device_port=8891, timeout=6.0,
+                       from_="manual"):
+            seen.append(int(device_port))
+            return {"fingerprint": OLD_FP, "alias": "peer", "version": 1}
+
+        with mock.patch("flixcli.channel.ping_v2", ping):
+            asyncio.run(resolve_live(self.store, IDENT, "10.0.0.9:8891",
+                                     device_port=28992))
+        self.assertEqual(set(seen), {28992})
+
+    def test_cli_ping_defaults_to_the_real_port(self):
+        from flixcli import cli as cli_mod
+
+        captured: dict = {}
+
+        async def fake_ping(ip, ident, port=8891, device_port=8891,
+                            timeout=6.0, from_="manual"):
+            captured["device_port"] = device_port
+            return {"fingerprint": NEW_FP}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"APPDATA": tmp,
+                                             "FLIX_DEVICE_PORT": "28991"}), \
+                mock.patch("flixcli.channel.ping_v2", fake_ping):
+            args = mock.Mock(to="127.0.0.1:8891", device_port=None,
+                             timeout=6.0, json=False)
+            code = asyncio.run(cli_mod.cmd_ping(args))
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["device_port"], 28991,
+                         "flix ping 的自报端口必须是本机真实设备端口")
+
+    def test_cli_ping_still_honours_an_explicit_flag(self):
+        from flixcli import cli as cli_mod
+
+        captured: dict = {}
+
+        async def fake_ping(ip, ident, port=8891, device_port=8891,
+                            timeout=6.0, from_="manual"):
+            captured["device_port"] = device_port
+            return {"fingerprint": NEW_FP}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"APPDATA": tmp,
+                                             "FLIX_DEVICE_PORT": "28991"}), \
+                mock.patch("flixcli.channel.ping_v2", fake_ping):
+            args = mock.Mock(to="127.0.0.1:8891", device_port=28993,
+                             timeout=6.0, json=False)
+            asyncio.run(cli_mod.cmd_ping(args))
+        self.assertEqual(captured["device_port"], 28993,
+                         "显式 --device-port 仍然优先")
 
 
 if __name__ == "__main__":

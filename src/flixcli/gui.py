@@ -99,6 +99,53 @@ def notification_text(bubble: dict, devices: list[dict]) -> tuple[str, str]:
 TOAST_W, TOAST_H, TOAST_MARGIN, TOAST_GAP = 340, 86, 18, 10
 
 
+# ---------- 远程会话指标（v2.9）----------
+# 机器码翻译成人话：运维不该背 last_error 的枚举值。
+MEDIA_ERROR_TEXT = {
+    "frame-timeout": "超过设定时间没有收到画面（无帧超时），已自动断开",
+    "capability-revoked": "本机已撤销这项能力授权，会话被立即掐断",
+    "peer-hangup": "对端挂断了会话",
+    "request-failed": "请求没能送到对端（网络或端口不通）",
+    "daemon-shutdown": "本机服务退出，会话已关闭",
+    "denied": "请求被拒绝",
+    "expired": "会话超过有效期",
+    "media-failed": "媒体链路失败（网络或对端中断）",
+    "media-closed": "媒体链路已关闭",
+    "media-disconnected": "媒体链路断开",
+}
+
+
+def size_text(size) -> str:
+    """字节数的人话写法（B/KB/MB/GB）。"""
+    try:
+        value = float(size or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.0f} B"
+
+
+def media_error_text(last_error) -> str:
+    """把 last_error 机器码翻成人话；未知码原样露出，方便排障。"""
+    code = str(last_error or "").strip()
+    if not code:
+        return "无异常"
+    return MEDIA_ERROR_TEXT.get(code, f"未知错误（{code}）")
+
+
+def media_metrics_text(session: dict) -> str:
+    """一行 live 指标：收发帧数与字节数。"""
+    session = session or {}
+    return (f"已发送 {int(session.get('frames_sent') or 0)} 帧 / "
+            f"{size_text(session.get('bytes_sent'))}"
+            f" · 已接收 {int(session.get('frames_received') or 0)} 帧 / "
+            f"{size_text(session.get('bytes_received'))}")
+
+
+
 def toast_position(area: tuple[int, int, int, int], index: int, *,
                    w: int = TOAST_W, h: int = TOAST_H,
                    margin: int = TOAST_MARGIN, gap: int = TOAST_GAP) -> tuple[int, int]:
@@ -1777,11 +1824,13 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _pid_on_port(port: int) -> int | None:
         """PID listening on a TCP port, for daemons too old to report `pid`."""
-        import subprocess
+        from .procutil import capture_text
+
         try:
             if sys.platform == "win32":
-                out = subprocess.run(["netstat", "-ano"], capture_output=True,
-                                     text=True, timeout=3).stdout
+                # procutil：netstat 若被卡住，subprocess.run 的超时救不了
+                # 「超时后无条件清管道」这一步，GUI 线程会一起挂掉。
+                out = capture_text(["netstat", "-ano"], timeout=3.0)
                 for line in out.splitlines():
                     parts = line.split()
                     if (len(parts) >= 5 and parts[0] == "TCP"
@@ -1789,13 +1838,12 @@ class MainWindow(QMainWindow):
                             and parts[3] == "LISTENING"):
                         return int(parts[4])
             else:
-                out = subprocess.run(
-                    ["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
-                    capture_output=True, text=True, timeout=3).stdout
+                out = capture_text(
+                    ["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], timeout=3.0)
                 pids = [int(x) for x in out.split() if x.isdigit()]
                 if pids:
                     return pids[0]
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError):
             return None
         return None
 
@@ -3277,7 +3325,7 @@ class MainWindow(QMainWindow):
             f"控制台端口：http://127.0.0.1:{self.api_port}\n"
             f"设备通道端口：{(payload.get('self') or {}).get('port', '未设置')}\n"
             f"下载目录：{(payload.get('settings') or {}).get('saveDir') or '系统 Downloads'}\n"
-            f"活动媒体会话：{len((payload.get('media') or {}).get('sessions', []))}")
+            f"活动媒体会话：{sum(1 for s in (payload.get('media') or {}).get('sessions', []) if s.get('live', True))}")
         if (payload.get("self") or {}).get("port") not in (None, 8891):
             self.settings_text.setText(
                 self.settings_text.text() + "\n⚠ 未占用 8891，官方 Flix 互通不可用")
@@ -3580,6 +3628,9 @@ class MainWindow(QMainWindow):
             signature = (bubble.get("id"), bubble.get("status"),
                          bubble.get("time"), self._search_text(bubble),
                          repr(content) if isinstance(content, dict) else content,
+                         # trust 是读侧派生值：设备后来配对了，历史行的徽标要
+                         # 跟着消失，所以它必须进签名，否则行不会被重建。
+                         bubble.get("trust"),
                          first)
             items.append(("msg:" + str(bubble.get("id")), "msg",
                           {"bubble": bubble, "first": first},
@@ -3649,7 +3700,8 @@ class MainWindow(QMainWindow):
             elif isinstance(raw, dict):
                 inner = self._file_bubble(raw, outgoing, ts)
             else:
-                inner = self._bubble(str(raw), outgoing, ts)
+                inner = self._bubble(str(raw), outgoing, ts,
+                                     str(bubble.get("trust") or ""))
             if outgoing:
                 line.addStretch()
             line.addWidget(inner)
@@ -3983,7 +4035,8 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.statusBar().showMessage(f"打不开：{exc}", 4000)
 
-    def _bubble(self, content: str, outgoing: bool, ts: datetime) -> QFrame:
+    def _bubble(self, content: str, outgoing: bool, ts: datetime,
+                trust: str = "") -> QFrame:
         frame = QFrame()
         frame.setObjectName("bubbleOut" if outgoing else "bubbleIn")
         box = QVBoxLayout(frame)
@@ -3999,6 +4052,14 @@ class MainWindow(QMainWindow):
             lambda _pos, label=text: self._bubble_menu(label, label))
         text.setObjectName("bubbleText")
         box.addWidget(text)
+        # v2.9.0：未配对来源的文本会被收下并标记 unverified（官方桌面端没有
+        # 配对入口，拒收等于让用户的消息凭空消失）。**必须让人看得出来**：
+        # 这条消息的来源不在配对表里，别把它当可信设备发的。
+        if trust == "unverified" and not outgoing:
+            badge = QLabel("未验证设备 · 这条消息的来源尚未配对")
+            badge.setObjectName("bubbleTrust")
+            badge.setWordWrap(True)
+            box.addWidget(badge)
         stamp = QLabel(ts.strftime("%H:%M"))
         stamp.setObjectName("bubbleMeta")
         stamp.setAlignment(Qt.AlignRight)
@@ -4448,7 +4509,9 @@ class MainWindow(QMainWindow):
             peer = session.get("receiver") if session.get("initiator") == self.self_id else session.get("initiator")
             item = QListWidgetItem(
                 f"{session.get('state')} · {str(peer)[:12]} · "
-                f"{', '.join(session.get('approved') or session.get('requested', []))}")
+                f"{', '.join(session.get('approved') or session.get('requested', []))}\n"
+                f"    {media_metrics_text(session)} · "
+                f"{media_error_text(session.get('last_error'))}")
             item.setData(Qt.UserRole, session.get("callId"))
             self.remote_sessions.addItem(item)
             if item.data(Qt.UserRole) == selected:
@@ -4510,7 +4573,9 @@ class MainWindow(QMainWindow):
         if session:
             self.remote_status.setText(
                 f"{session.get('state')} · 请求 {', '.join(session.get('requested', []))} · "
-                f"批准 {', '.join(session.get('approved', [])) or '无'}")
+                f"批准 {', '.join(session.get('approved', [])) or '无'}\n"
+                f"{media_metrics_text(session)} · "
+                f"{media_error_text(session.get('last_error'))}")
             if active:
                 self.load_snapshot(session["callId"])
 

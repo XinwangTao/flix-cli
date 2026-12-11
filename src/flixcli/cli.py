@@ -584,16 +584,21 @@ async def cmd_probe(args) -> int:
 async def cmd_ping(args) -> int:
     """Manual-add handshake: POST /ping_v2, report the peer's deviceModal."""
     from .channel import PeerError, ping_v2
+    from .routing import local_advertised_port
     to = args.to
     if not is_port_text(to.rpartition(":")[2]):
         to = f"{to}:{DEVICE_PORT}"
     ip, _, ps = to.rpartition(":")
+    # v2.9.0 G4：自报身份用**真实设备端口**。写死 8891 时，官方桌面端把我们
+    # 记成 port=8891 之后会把消息发回它自己的 8891，消息永远到不了我们
+    # （baseline §4.4 的 12:36:33 自环）。
+    advertised = args.device_port or local_advertised_port()
     store = Store()
     try:
         ident = load_or_create_identity(store)
         try:
             modal = await ping_v2(ip, ident, port=int(ps) if ps else DEVICE_PORT,
-                                  device_port=args.device_port,
+                                  device_port=advertised,
                                   timeout=args.timeout)
         except PeerError as e:
             emit({"error": e.kind, "detail": e.detail, "ip": to}, args.json)
@@ -1081,6 +1086,7 @@ async def cmd_pair(args) -> int:
     先扫一遍局域网挑候选。
     """
     from .channel import PeerError, pair_device, ping_v2
+    from .routing import local_advertised_port
     auto = bool(getattr(args, "auto", False))
     target = (getattr(args, "to", "") or "").strip()
     if not args.code and not auto:
@@ -1111,7 +1117,8 @@ async def cmd_pair(args) -> int:
         port = int(ps) if ps else DEVICE_PORT
         try:
             modal = await ping_v2(ip, ident, port=port,
-                                  device_port=args.device_port)
+                                  device_port=(args.device_port
+                                               or local_advertised_port()))
         except PeerError as e:
             emit({"error": e.kind, "detail": e.detail, "ip": to}, args.json)
             return 3
@@ -1401,19 +1408,49 @@ def cmd_mcp(args) -> int:
     return mcp_main()
 
 
+def _persist_alias(store, alias: str) -> dict:
+    """Write ``--alias`` into the stored identity and return the fresh dict.
+
+    v2.9.0 G5: the flag used to be an in-memory override of the daemon process
+    only, so every *other* process on the same machine (``flix ping``,
+    ``flix send-text``, the GUI's own calls) self-reported the stored hostname.
+    On a box running two instances the official device table then filled with
+    identical ``DESKTOP-XXXX`` rows nobody could tell apart (baseline §1.2).
+    Persisting keeps one name for one machine. The fingerprint is untouched.
+    """
+    clean = str(alias or "").strip()
+    if not clean:
+        return load_or_create_identity(store)
+
+    def ensure(prefs: dict) -> dict:
+        ident = prefs.get("identity")
+        if not isinstance(ident, dict) or not ident.get("fingerprint"):
+            return prefs
+        if ident.get("alias") != clean:
+            prefs["identity"] = {**ident, "alias": clean}
+        return prefs
+
+    return store.update_prefs(ensure).get("identity") \
+        or load_or_create_identity(store)
+
+
 async def cmd_serve(args) -> int:
     from .daemon_runtime import run_daemon
     store = Store()
     try:
         ident = load_or_create_identity(store)
         if args.alias:
-            ident = {**ident, "alias": args.alias}  # in-memory override only
+            ident = _persist_alias(store, args.alias)
+            emit({"info": "alias persisted", "alias": ident.get("alias"),
+                  "fingerprint": ident.get("fingerprint")}, bool(args.json))
         return await run_daemon(store, ident, args.device_port, args.api_port,
                                 announce=not args.no_announce,
                                 clip_sync=not args.no_clip_sync,
                                 web_port=args.web_port,
                                 multicast_if=args.multicast_if,
-                                model_port=args.model_port)
+                                model_port=args.model_port,
+                                listen_announce=bool(
+                                    getattr(args, "listen_announce", False)))
     except OSError as e:
         emit({"error": "env", "detail": f"{e}", "hint": "port in use? choose "
                                                         "--device-port/--api-port"}, False)
@@ -2210,8 +2247,9 @@ def main(argv: list[str] | None = None) -> int:
     p = add("ping", "manual-add handshake: POST /ping_v2 and report the "
                     "peer's identity", cmd_ping)
     p.add_argument("to", help="ip[:port] (default port 8891)")
-    p.add_argument("--device-port", type=int, default=DEVICE_PORT,
-                   help="port advertised in our deviceModal")
+    p.add_argument("--device-port", type=int, default=None,
+                   help="port advertised in our deviceModal (default: the port "
+                        "this machine's daemon actually serves)")
     p.add_argument("--timeout", type=float, default=6.0)
 
     p = add("netcheck", "read-only LAN diagnosis: interface, multicast join, "
@@ -2257,8 +2295,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="pair without a code: same-private-LAN peers accept "
                         "askPairDevice directly (matches official Flix). With "
                         "no target, scan the LAN for candidates first")
-    p.add_argument("--device-port", type=int, default=DEVICE_PORT,
-                   help="port advertised in our deviceModal")
+    p.add_argument("--device-port", type=int, default=None,
+                   help="port advertised in our deviceModal (default: the port "
+                        "this machine's daemon actually serves)")
     p.add_argument("--timeout", type=float, default=6.0)
 
     gp = sub.add_parser("group", help="LAN group chat (bubble + groupId, per-member)")
@@ -2382,7 +2421,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--device-port", type=int, default=DEVICE_PORT)
     p.add_argument("--api-port", type=int, default=8898)
     p.add_argument("--alias", default=None)
-    p.add_argument("--no-announce", action="store_true")
+    p.add_argument("--no-announce", action="store_true",
+                   help="isolation mode: do not multicast our announce, do not "
+                        "listen to announces, do not auto-pair and do not sweep "
+                        "the LAN (inbound service stays reachable)")
+    p.add_argument("--listen-announce", action="store_true",
+                   help="with --no-announce: still receive announces (record "
+                        "devices) but never send, auto-pair or sweep")
     p.add_argument("--no-clip-sync", action="store_true",
                    help="disable auto clipboard sync to paired devices")
     p.add_argument("--web-port", type=int, default=0,

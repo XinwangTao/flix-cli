@@ -75,11 +75,18 @@ class GroupResolveLeakTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(MEMBER_A, raw)
         self.assertNotIn(MEMBER_B, raw)
 
-    async def test_unknown_code_keeps_official_404_shape(self):
+    async def test_unknown_code_keeps_official_envelope(self):
+        """v2.9.0 G3：群号不存在时**不再**回 404，而是官方逐字信封 200/{"groups":[]}。
+
+        官方 2.4.0+127 实测（docs/interop-v2.9-baseline.md §2.1 #10）：群号不存在
+        回 `200 {"groups":[]}`。旧实现回 `404 {"error":"找不到群组"}`，官方的
+        「加入群组」流程把它当成「对方没有这个群」以外的状态，解析直接失败。
+        成员指纹的收紧**不变**：命中时未验签调用依旧拿不到 members。
+        """
         resp = await self.client.post("/group/v1/command",
                                       json={"code": "0000"})
-        self.assertEqual(resp.status, 404)
-        self.assertEqual((await resp.json())["error"], "找不到群组")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(await resp.json(), {"groups": []})
 
     async def test_signed_member_still_gets_full_roster(self):
         payload = json.dumps({"code": GROUP_CODE}).encode()

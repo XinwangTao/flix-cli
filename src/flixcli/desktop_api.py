@@ -7,6 +7,8 @@ Shapes captured live from the official client (protocol.md §5):
 - GET /api/events  -> SSE, "retry: 2000", events {"type":...,"payload":...}
 - POST /api/send-text, /api/send-files, /api/pair, /api/respond-pair,
   /api/accept-transfer, /api/cancel-transfer, /api/webrtc/*
+- GET  /api/media/sessions            -> 活动会话 + 最近结束的会话（含指标）
+- GET  /api/media/sessions/{callId}   -> 单个会话的契约字段（docs/media-v2.9.md）
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from .channel import PeerError, post_intent, post_json
 from .media_session import SessionError, SessionManager
 from .model import clipboard_intent
 from .routing import resolve_live
+from . import presence
 
 
 def _record_sent_file(store, ident: dict, result: dict, path: str) -> None:
@@ -73,7 +76,29 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
         })
 
     async def devices_get(request: web.Request) -> web.Response:
-        return web.json_response(store.visible_devices())
+        """Device rows in the **official** shape, with our old keys kept.
+
+        Official 2.4.0+127 `/api/devices` rows are
+        ``{"id","alias","deviceModel","deviceType","ip","port","online","paired"}``
+        (baseline §2.2 #20). We used to emit only
+        ``{"fingerprint","alias","deviceModel","port","version","ip","os","seenAt"}``,
+        so anything written against the official contract (our own web page,
+        a user's automation) read ``undefined.name``/``undefined.online``.
+
+        v2.9.0 adds the official keys and **keeps** the old ones — this is
+        additive: no consumer of the old shape loses a field.
+        """
+        rows = []
+        for row in store.visible_devices():
+            fp = str(row.get("fingerprint") or "")
+            item = dict(row)
+            item["id"] = fp
+            item.setdefault("deviceType", "desktop" if row.get("os") in
+                            (None, "", "windows", "macos", "linux") else "phone")
+            item["online"] = bool(presence.is_online(row))
+            item["paired"] = bool(store.is_paired(fp)) if fp else False
+            rows.append(item)
+        return web.json_response(rows)
 
     async def settings_get(request: web.Request) -> web.Response:
         p = store.prefs()
@@ -244,14 +269,32 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             pass
         return resp
 
+    def _target_of(body) -> str:
+        """Device id from an official-shaped body, or from our legacy key.
+
+        Official 2.4.0+127 takes ``{"deviceId":…}`` on /api/send-text and
+        /api/send-files (baseline §2.2 #24/#25); v2.8.1 only accepted ``to``,
+        so anything written against the official contract got
+        ``400 {"error":"bad params"}``. Both names are accepted now — the old
+        name keeps working, which is what our GUI and scripts use.
+        """
+        if not isinstance(body, dict):
+            return ""
+        for key in ("to", "deviceId"):
+            value = body.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
     async def send_text_post(request: web.Request) -> web.Response:
         try:
             body = await request.json()
         except Exception:
             body = None
-        if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("text"), str):
+        target = _target_of(body)
+        if not target or not isinstance(body.get("text"), str):
             return web.json_response({"error": "bad params"}, status=400)
-        result = await send_text_fn(body["to"], body["text"])
+        result = await send_text_fn(target, body["text"])
         return web.json_response(result)
 
     async def send_files_post(request: web.Request) -> web.Response:
@@ -259,7 +302,8 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             body = await request.json()
         except Exception:
             body = None
-        if not isinstance(body, dict) or not body.get("to") or not isinstance(body.get("paths"), list):
+        target = _target_of(body)
+        if not target or not isinstance(body.get("paths"), list):
             return web.json_response({"ok": False, "error": "bad-params"}, status=400)
         # 桌面 GUI 的发送入口。设备表是缓存，会漂（端口换人、指纹重生成），但
         # 正常情况它是对的：热路径只发一次，只有失败到「缓存显然不对」时才多花
@@ -276,7 +320,7 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
                                        to_fp=fp, port=port_num)
 
             result, repaired = await deliver_with_repair(
-                store, ident, str(body["to"]), deliver)
+                store, ident, target, deliver)
             if result.get("ok"):
                 # Without a local row the sender's own timeline never shows the
                 # file it just sent.
@@ -477,8 +521,21 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
     async def media_sessions_get(request: web.Request) -> web.Response:
         if media_manager is None:
             return web.json_response({"ok": False, "error": "media-disabled"}, status=503)
+        # 活动会话 + 最近结束的终态历史（含 last_error），字段契约见
+        # docs/media-v2.9.md「桌面 API」。
         return web.json_response({"ok": True, "sessions": media_manager.list(),
                                   "audit": media_manager.audit[-50:]})
+
+    async def media_session_get(request: web.Request) -> web.Response:
+        """单个会话的完整契约字段；刚结束的会话仍可查到，便于排障。"""
+        if media_manager is None:
+            return web.json_response({"ok": False, "error": "media-disabled"},
+                                     status=503)
+        try:
+            session = media_manager.describe(request.match_info["call_id"])
+        except SessionError as error:
+            return media_error(error)
+        return web.json_response({"ok": True, "session": session})
 
     async def media_request_post(request: web.Request) -> web.Response:
         if media_manager is None:
@@ -644,6 +701,34 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
         return web.json_response({"error": "not implemented in flix-cli yet",
                                   "route": request.path}, status=501)
 
+    # Loopback origins that may call this API from a browser. Kept explicit:
+    # the official client answers `access-control-allow-origin: *` (baseline
+    # §2.2 #27), but our API accepts mutations, so a wildcard would let **any**
+    # page in the user's browser drive it. We echo only a loopback origin.
+    _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+    def _cors_headers(origin: str | None) -> dict:
+        """CORS headers for an allowed loopback origin (empty otherwise).
+
+        No ``*``, and no ``allow-credentials``: the API has no cookie auth, and
+        a wildcard origin on a localhost mutation endpoint is exactly the
+        DNS-rebinding hole `_localhost_guard` exists to close.
+        """
+        from urllib.parse import urlsplit
+        if not origin or origin == "null":
+            return {}
+        try:
+            host = (urlsplit(origin).hostname or "").lower()
+        except ValueError:
+            return {}
+        if host not in _LOOPBACK_HOSTS:
+            return {}
+        return {"Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type",
+                "Access-Control-Max-Age": "600",
+                "Vary": "Origin"}
+
     @web.middleware
     async def _localhost_guard(request: web.Request, handler):
         """DNS-rebinding / CSRF guard for an unauthenticated loopback API.
@@ -652,25 +737,38 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
         POST a "simple request" (text/plain) to localhost, and DNS rebinding
         makes Host look local. Require a loopback Host, reject foreign Origin,
         and force JSON for mutations (which triggers CORS preflight).
+
+        v2.9.0 adds the preflight answer the official API has (204 + CORS,
+        baseline §2.2 #27). The **checks stay identical and run first**: a
+        foreign Origin still gets 403, and only a loopback Origin is echoed
+        back — so nothing about the guard is relaxed, a browser page on this
+        machine simply stops getting "405 / blocked".
         """
         from urllib.parse import urlsplit
         host = (request.headers.get("Host") or "").strip()
         hostname = host.rsplit(":", 1)[0].strip("[]").lower()
-        if hostname not in {"127.0.0.1", "localhost", "::1"}:
+        if hostname not in _LOOPBACK_HOSTS:
             return web.json_response({"error": "forbidden host"}, status=403)
         origin = request.headers.get("Origin")
         if origin and origin != "null":
-            if (urlsplit(origin).hostname or "").lower() not in {
-                    "127.0.0.1", "localhost", "::1"}:
+            if (urlsplit(origin).hostname or "").lower() not in _LOOPBACK_HOSTS:
                 return web.json_response({"error": "forbidden origin"},
                                          status=403)
+        cors = _cors_headers(origin)
+        if request.method == "OPTIONS":
+            # Preflight: no handler runs, no state is touched.
+            return web.Response(status=204, headers=cors or {})
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             ctype = (request.headers.get("Content-Type") or "")
             if ctype.split(";")[0].strip().lower() != "application/json":
                 return web.json_response(
                     {"error": "content-type must be application/json"},
                     status=415)
-        return await handler(request)
+        response = await handler(request)
+        if cors and isinstance(response, web.Response):
+            for key, value in cors.items():
+                response.headers.setdefault(key, value)
+        return response
 
     app = web.Application(middlewares=[_localhost_guard])
     app.on_shutdown.append(on_shutdown)
@@ -694,6 +792,7 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
     app.router.add_post("/api/send-files", send_files_post)
     app.router.add_post("/api/send-clipboard", send_clipboard_post)
     app.router.add_get("/api/media/sessions", media_sessions_get)
+    app.router.add_get("/api/media/sessions/{call_id}", media_session_get)
     app.router.add_post("/api/media/request", media_request_post)
     app.router.add_post("/api/media/decision", media_decision_post)
     app.router.add_post("/api/media/revoke", media_revoke_post)

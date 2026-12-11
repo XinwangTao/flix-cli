@@ -12,6 +12,9 @@
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import inspect
 import os
 import tempfile
@@ -304,6 +307,171 @@ class AutoPairFlowTests(_SandboxMixin, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delays[-1], expected)
         self.assertEqual(sent, 4, "每次退避窗口到期只发一次")
         self.assertFalse(self.store.is_paired(PEER_FP))
+
+
+class _FakeDiscovery:
+    """替代真实 Discovery：记录是否开监听、发了什么、有没有被关掉。
+
+    现场事故（docs/interop-v2.9-baseline.md §6.1）里，`--no-announce` 只跳过了
+    「发 announce」，`Discovery.start()` 照样打开 UDP 8891 —— 真实局域网的
+    announce 于是进了 on_device，自动配对 + 剪贴板外发跟着发生。所以这里钉的就是
+    「监听有没有被打开」以及「回调被调用时会不会改变状态」。
+    """
+
+    instances: list["_FakeDiscovery"] = []
+
+    def __init__(self, on_device, multicast_if=None):
+        self.on_device = on_device
+        self.multicast_if = multicast_if
+        self.iface = None
+        self.started = False
+        self.closed = False
+        self.announces: list[tuple] = []
+        _FakeDiscovery.instances.append(self)
+
+    async def start(self) -> bool:
+        self.started = True
+        return True
+
+    def announce(self, ident, times=1, port=None):
+        self.announces.append(("multicast", times, port))
+
+    def announce_unicast(self, ident, hosts):
+        self.announces.append(("unicast", tuple(hosts)))
+
+    async def close(self):
+        self.closed = True
+
+
+class NoAnnounceIsolationTests(_SandboxMixin, unittest.IsolatedAsyncioTestCase):
+    """v2.9.0 P0-3：`--no-announce` = 不发 / 不收 / 不自动配对 / 不扫网段。
+
+    入站服务不受影响（这里用假 serve_channel 表示它照常起来）。
+    """
+
+    async def asyncSetUp(self):
+        self._open_sandbox()
+        _FakeDiscovery.instances = []
+        self.auto_pair_calls: list[str] = []
+        self.channel_started = False
+        self.scan_fn = "unset"
+
+        async def fake_channel(store, ident, device_port, **kwargs):
+            self.channel_started = True
+            return object(), (lambda *a, **k: None)
+
+        async def fake_api(store, ident, send_text, port, **kwargs):
+            self.scan_fn = kwargs.get("scan_fn", "missing")
+            return object(), (lambda *a, **k: None)
+
+        async def fake_auto_pair_once(store, ident, dev, **kwargs):
+            self.auto_pair_calls.append(dev.get("fingerprint", ""))
+            return "paired"
+
+        self._patches = [
+            mock.patch.object(daemon_runtime, "Discovery", _FakeDiscovery),
+            mock.patch.object(daemon_runtime, "serve_channel", fake_channel),
+            mock.patch.object(daemon_runtime, "serve_desktop_api", fake_api),
+            mock.patch.object(daemon_runtime, "auto_pair_once",
+                              fake_auto_pair_once),
+        ]
+        for patch_ in self._patches:
+            patch_.start()
+        self.ident = {"fingerprint": "me-fp", "alias": "me"}
+
+    async def asyncTearDown(self):
+        for patch_ in self._patches:
+            patch_.stop()
+        self._close_sandbox()
+
+    async def _run_daemon(self, **kwargs):
+        self.stderr = io.StringIO()
+        with contextlib.redirect_stderr(self.stderr):
+            task = asyncio.ensure_future(
+                daemon_runtime.run_daemon(self.store, self.ident, 28991, 28998,
+                                          **kwargs))
+            # announce 模式下 run_daemon 会 sleep 0.5s 再发第二轮公告，所以这里
+            # 要等过那一段才能看到全部启动日志。
+            await asyncio.sleep(0.9)
+        return task
+
+    def _presence_probe_enabled(self) -> bool:
+        """stderr 里有没有那行「presence probe every 60s」（可观测事实）。"""
+        return "presence probe every 60s" in self.stderr.getvalue()
+
+    async def _stop(self, task):
+        task.cancel()
+        # run_daemon 会吞掉 CancelledError 再走清理（它自己 cancel 子任务），
+        # 所以这里既接受「被取消」也接受「正常收尾」。
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+
+    def _dev(self) -> dict:
+        return {"fingerprint": "4c4ca286-1111-4222-8333-444455556666",
+                "alias": "THEWANG", "ip": "192.168.237.7", "port": 8891,
+                "deviceModel": "Windows", "os": "windows"}
+
+    async def test_default_mode_still_does_everything_it_did(self):
+        task = await self._run_daemon(announce=True, clip_sync=False)
+        try:
+            disc = _FakeDiscovery.instances[-1]
+            self.assertTrue(disc.started, "默认模式必须开监听（旧行为不变）")
+            self.assertTrue(disc.announces, "默认模式必须发 announce")
+            self.assertIsNotNone(self.scan_fn, "默认模式要有主动扫网段入口")
+            disc.on_device(self._dev())
+            await asyncio.sleep(0.1)
+            self.assertTrue(self.channel_started)
+            self.assertEqual(self.auto_pair_calls,
+                             [self._dev()["fingerprint"]],
+                             "默认模式下发现即配对（旧行为不变）")
+            self.assertTrue(self._presence_probe_enabled(),
+                            "默认模式保留 presence 探测")
+        finally:
+            await self._stop(task)
+
+    async def test_no_announce_never_listens_or_sends(self):
+        task = await self._run_daemon(announce=False, clip_sync=False)
+        try:
+            disc = _FakeDiscovery.instances[-1]
+            self.assertFalse(disc.started,
+                             "--no-announce 不得打开监听 socket（§6.1 的入口）")
+            self.assertEqual(disc.announces, [], "--no-announce 不得发任何公告")
+            self.assertIsNone(self.scan_fn,
+                              "--no-announce 不得保留主动扫网段入口")
+            # 即使有人把 announce 硬塞进回调（伪造 announcer / 未来新来源），
+            # 也不许改变本地状态。
+            disc.on_device(self._dev())
+            await asyncio.sleep(0.1)
+            self.assertEqual(self.auto_pair_calls, [],
+                             "--no-announce 不得自动配对")
+            self.assertFalse(self.store.is_paired(self._dev()["fingerprint"]))
+            self.assertEqual(self.store.devices(), [],
+                             "--no-announce 不得把收到的 announce 写进设备表")
+            self.assertFalse(self._presence_probe_enabled(),
+                             "--no-announce 不得对已知设备发 ping_v2"
+                             "（那是对端设备表的一次写操作）")
+        finally:
+            await self._stop(task)
+
+    async def test_listen_announce_receives_but_never_initiates(self):
+        task = await self._run_daemon(announce=False, clip_sync=False,
+                                      listen_announce=True)
+        try:
+            disc = _FakeDiscovery.instances[-1]
+            self.assertTrue(disc.started, "--listen-announce 要能收")
+            self.assertEqual(disc.announces, [], "--listen-announce 仍然不发")
+            self.assertIsNone(self.scan_fn, "--listen-announce 不扫网段")
+            disc.on_device(self._dev())
+            await asyncio.sleep(0.1)
+            self.assertEqual(self.auto_pair_calls, [],
+                             "--listen-announce 只记设备，不自动配对")
+            self.assertFalse(self.store.is_paired(self._dev()["fingerprint"]))
+            self.assertIn(self._dev()["fingerprint"],
+                          [row["fingerprint"] for row in self.store.devices()],
+                          "--listen-announce 应把收到的设备记下来")
+        finally:
+            await self._stop(task)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from typing import Callable
 
 from aiohttp import web
 
-from . import DEVICE_PORT, model
+from . import DEVICE_PORT, model, presence
 from . import secure_channel
 from .console import safe_stream
 from .config import (SECRET_ORIGIN_HTTP, SECRET_ORIGIN_QR,
@@ -47,6 +47,11 @@ _SHELL_POOL = ThreadPoolExecutor(
     max_workers=max(1, int(os.environ.get("FLIX_RD_SHELL_MAX", "16")
                            or 16)),
     thread_name_prefix="rd-shell")
+
+# Official 2.4.0+127 TransAction name sent by `cancelSend` when the file queue
+# gives up (baseline §4.5: `cancelSend 5` → `sendCancelMessage`). Kept here
+# instead of model.py so the wire vocabulary of this task stays in one place.
+_ACTION_CANCEL_RECEIVE = "cancelReceive"
 
 
 def _log_shell_failure(sid: str, sender: str, command: str, exc: BaseException) -> None:
@@ -390,15 +395,23 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
 
 async def _group_resolve(store, request: web.Request, code, *, ident: dict,
                          device_port: int = DEVICE_PORT) -> web.Response:
-    """`/group/v1/command` 的 resolve 分支：按调用方是否验签决定回多少。
+    """`/group/v1/command` 的 resolve 分支：官方应答信封 + 分级可见性。
 
-    未验签 → 只回 ``groupName`` + ``memberCount``（4 位群号可枚举，成员指纹是
-    身份锚点，不能白给）；群成员带合法签名 → 完整 ``members`` + ``you``。
+    信封（v2.9.0 G3，官方 2.4.0+127 逐字取证）：**无论命中与否都回 200**，体是
+    顶层 `groups` 数组 —— 群号不存在时逐字为 ``{"groups":[]}``（见
+    docs/interop-v2.9-baseline.md §2.1 #10）。旧实现回 ``404 {"error":"找不到群组"}``
+    并把命中信息放在 ``{"action","code","data"}`` 里，官方的「加入群组」流程因此
+    永远解析不到群信息。
+
+    安全（2026-11-30 红队 H，**不变**）：这个入口没有验签，而 4 位群号只有 10^4
+    种，枚举一遍就知道哪些群存在。所以未验签的调用只拿到 ``groupName`` 与
+    ``memberCount``，**不吐成员 fingerprint**（指纹是身份锚点，拿到它就能在别处
+    冒充）；只有群成员本人在记录地址上（或带有效签名）才拿到完整 ``members``。
+    顶层为了向后兼容仍带旧的 ``action``/``code``/``data`` 三件套。
     """
     g = store.group_by_code(str(code)) if code is not None else None
     if not g:
-        return web.Response(status=404,
-                            text='{"error":"找不到群组"}',
+        return web.Response(text=json.dumps({"groups": []}),
                             content_type="application/json")
     members = [str(fp) for fp in g["members"]]
     data: dict = {
@@ -418,8 +431,12 @@ async def _group_resolve(store, request: web.Request, code, *, ident: dict,
             data["you"] = candidate
             break
     return web.Response(
-        text=json.dumps({"action": "resolve", "code": str(code),
-                         "data": data}),
+        text=json.dumps({
+            # 官方信封：调用方（官方桌面端/Android）只认这个数组。
+            "groups": [dict(data)],
+            # 向后兼容：v2.8.x 的调用方读的是这三个键。
+            "action": "resolve", "code": str(code), "data": data,
+        }),
         content_type="application/json")
 
 
@@ -496,6 +513,60 @@ def _offer_first_contact_pair(store, sender, remote, publish, pair_gate,
         asyncio.get_running_loop().create_task(verify_then_ask())
 
 
+def _carries_signature(request: web.Request) -> bool:
+    """请求里是否带了任一条签名头（X-Rd-Fp/Ts/Nonce/Sig）。
+
+    用来把「完全没签名」和「签了但验不过」分开：只有前者允许走 v2.9.0 的
+    unverified 文本降级。带了签名却验不过的请求必须继续 403 —— 否则发一个烂
+    签名就能把自己挤到弱路径上，签名层形同不存在。
+    """
+    for name in (secure_channel.HEADER_FP, secure_channel.HEADER_TS,
+                 secure_channel.HEADER_NONCE, secure_channel.HEADER_SIG):
+        if secure_channel.header_value(request.headers, name):
+            return True
+    return False
+
+
+def _discovered_peer_at(store, sender, remote) -> bool:
+    """Is ``sender`` a device we already put in the table **at this address**?
+
+    This is the read-side fact used by the v2.9.0 unpaired-text path: the
+    fingerprint is not enough (it is public on the wire), the recorded address
+    has to match the source address of the request.
+    """
+    known_ip = _device_ip(store, sender)
+    return bool(known_ip and remote and known_ip == remote)
+
+
+# --- unverified-sender text budget (P0-2 rate limit) ------------------------
+# Keeping an unpaired sender's text is a read-side downgrade, but it must not
+# become unbounded storage: a host that is in our device table (it announced)
+# could otherwise fill the transcript at line rate. 20 bubbles / 60 s per
+# fingerprint is far above human chat and far below a flood.
+_UNVERIFIED_BUDGET = 20
+_UNVERIFIED_WINDOW_MS = 60_000
+_unverified_seen: dict[str, list[int]] = {}
+
+
+def _unverified_allowed(sender: str, now_ms: int | None = None) -> bool:
+    """Sliding-window budget for unverified text; False = refuse (403)."""
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    window = _unverified_seen.setdefault(str(sender), [])
+    cutoff = now - _UNVERIFIED_WINDOW_MS
+    kept = [ts for ts in window if ts > cutoff]
+    if len(kept) >= _UNVERIFIED_BUDGET:
+        _unverified_seen[sender] = kept
+        return False
+    kept.append(now)
+    _unverified_seen[sender] = kept
+    # Bound the dict itself: drop senders whose window has fully expired.
+    if len(_unverified_seen) > 256:
+        for key in [k for k, v in _unverified_seen.items()
+                    if not v or v[-1] <= cutoff]:
+            _unverified_seen.pop(key, None)
+    return True
+
+
 def _unique_destination(path: str) -> str:
     """Pick a free sibling name instead of refusing a collision.
 
@@ -569,18 +640,53 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         # without a secret (旧配对) still rides the address fast path, and a
         # drifted legacy source may self-heal over /ping_v2 (see
         # `_identify_peer`).
+        btype = bubble.get("type")
+        content = bubble.get("content")
         trusted, trust_detail = await _identify_peer(
             store, request, sender, ident=ident, device_port=device_port)
         if not trusted:
             # A discovered, unpaired peer (typically the official Flix app)
             # gets one operator-confirmable pairing prompt instead of a
-            # silent drop. The bubble itself is still rejected: trust is
-            # changed only by the approval, never by the message.
+            # silent drop. The prompt does not change trust: only the approval
+            # does.
             _offer_first_contact_pair(store, sender, request.remote,
                                       publish, pair_gate, ident, device_port)
+            # v2.9.0 P0-2 (read-side downgrade, never a capability upgrade):
+            # the official desktop client has **no** "accept pairing" entry, so
+            # answering 403 makes the user's message vanish while the official
+            # UI still shows "sent" (docs/interop-v2.9-baseline.md §4.4). Keep
+            # a *text* bubble from a sender we already recorded at exactly this
+            # source address, flag it `unverified`, and say 200 — the sender is
+            # still not paired, still cannot send files/intents, and rdShell /
+            # rdAgent / clipboard keep answering 403 below.
+            #
+            # **绝不吞掉「带了签名但验不过」的请求**：坏签名 / 过期 / 重放必须
+            # 保持 403（`_identify_peer` 的既有铁律）。否则攻击者随手加一个烂
+            # 签名就能把自己挤到这条弱路径上，等于把签名层整个绕过。所以这条
+            # 降级只对**完全没带签名头**的请求生效。
+            if (btype == model.BUBBLE_TEXT and isinstance(content, str)
+                    and not _carries_signature(request)
+                    and _discovered_peer_at(store, sender, request.remote)):
+                if not _unverified_allowed(sender):
+                    print(f"[trust] unverified text budget exhausted for "
+                          f"fp={str(sender)[:8]} — refusing further bubbles",
+                          file=sys.stderr, flush=True)
+                    return web.Response(status=429,
+                                        text="unverified sender rate limited")
+                ts = _to_int(bubble.get("time"), int(time.time() * 1000))
+                gid = (bubble.get("groupId")
+                       if isinstance(bubble.get("groupId"), str) else "")
+                store.add_text_bubble(bubble["id"], bubble["from"],
+                                      str(bubble.get("to") or ""), content, ts, gid)
+                publish("bubbleChanged", {"bubbleId": bubble["id"],
+                                          "type": "text", "groupId": gid,
+                                          "trust": presence.TRUST_UNVERIFIED})
+                print(f"[trust] kept unverified text bubble fp="
+                      f"{str(sender)[:8]} bubble={bubble['id'][:8]} "
+                      f"(source is a recorded device, sender is not paired; "
+                      f"no capability granted)", file=sys.stderr, flush=True)
+                return web.Response(text="received bubble")
             return web.Response(status=403, text=trust_detail)
-        btype = bubble.get("type")
-        content = bubble.get("content")
         ts = _to_int(bubble.get("time"), int(time.time() * 1000))
         gid = bubble.get("groupId") if isinstance(bubble.get("groupId"), str) else ""
         if btype == model.BUBBLE_TEXT and isinstance(content, str):
@@ -681,6 +787,8 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             # Receiver -> sender "accepted, upload now" ack. The bubble is
             # already armed in file_contents; nothing else to do here.
             return web.Response(text="{0: success}")
+        if action == _ACTION_CANCEL_RECEIVE:
+            return await _cancel_receive(intent, store)
         if action == model.ACTION_GROUP_SYNC:
             return await _group_sync_intent(intent, store, request,
                                             ident=ident,
@@ -692,6 +800,41 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
             return await _shell_intent(intent, store, request,
                                        ident=ident, device_port=device_port)
         return web.Response(status=500, text="receive intent failed")
+
+    async def _cancel_receive(intent: dict, store) -> web.Response:
+        """Sender aborted the byte phase (`cancelSend` → ``cancelReceive``).
+
+        Official 2.4.0+127 semantics (verbatim, baseline §2.1/§4.5): bubble
+        exists → ``200 {0: success}``; bubble missing → ``500 receive intent
+        failed``. v2.8.1 had no branch at all, so **every** abort answered 500
+        and the official log filled with `sendCancelMessage发送失败: status code:
+        500`.
+
+        Security: this is a state change driven by an unauthenticated body, so
+        the referenced bubble has to belong to a **paired** sender. Anything
+        else keeps the old 500 answer — an unpaired or forged caller cannot
+        disarm a transfer we are waiting for.
+        """
+        bid = intent.get("bubbleId")
+        if not isinstance(bid, str) or not bid:
+            return web.Response(status=500, text="receive intent failed")
+        row = store.con.execute(
+            "SELECT f.id, COALESCE(b.from_device, '') FROM file_contents f"
+            " LEFT JOIN bubble_entities b ON b.id=f.id"
+            " WHERE f.id=? OR f.resource_id=?", (bid, bid)).fetchone()
+        if not row:
+            return web.Response(status=500, text="receive intent failed")
+        file_id, owner = row
+        if not isinstance(owner, str) or not owner or not store.is_paired(owner):
+            return web.Response(status=500, text="receive intent failed")
+        # Disarm the pending upload without pretending it landed: `path` stays
+        # NULL, so the UI keeps showing an unfilled file bubble instead of a
+        # phantom download.
+        store.con.execute(
+            "UPDATE file_contents SET waiting_for_accept=0 WHERE id=?", (file_id,))
+        store.con.commit()
+        publish("fileCancelled", {"bubbleId": str(file_id), "reason": "peer-cancel"})
+        return web.Response(text="{0: success}")
 
     async def _agent_intent(intent: dict, store, request: web.Request, *,
                             ident: dict, device_port: int = DEVICE_PORT) -> web.Response:
@@ -1234,14 +1377,28 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
     async def file_post(request: web.Request) -> web.Response:
         rid = request.query.get("share_id", "")
         supplied_name = request.query.get("file_name", "") or ""
+        # v2.9.0 G1: match on `resource_id` **or** the bubble id.
+        #
+        # Official 2.4.0+127 broke the old invariant "meta.resourceId ==
+        # bubble.id" (reverse/protocol.md §9): the /bubble it sends carries
+        # bubble.id=57d3… and meta.resourceId=faec…, and `/file` puts **the
+        # bubble id** in share_id. Looking the row up by resource_id alone made
+        # every official → flix-cli transfer answer 404 "Route not found", which
+        # the official queue reports as "send failed" (measured 3/3 in
+        # docs/interop-v2.9-baseline.md §4.5). Both columns are receiver-side
+        # facts from a bubble we already stored, so widening the lookup cannot
+        # introduce a row that did not exist.
         row = store.con.execute(
-            "SELECT f.name, f.size, f.path, b.from_device, f.waiting_for_accept "
-            "FROM file_contents f JOIN bubble_entities b ON b.id=f.id "
-            "WHERE f.resource_id=?",
-            (rid,)).fetchone()
+            "SELECT f.id, f.name, f.size, f.path, b.from_device,"
+            " f.waiting_for_accept, f.resource_id"
+            " FROM file_contents f JOIN bubble_entities b ON b.id=f.id "
+            "WHERE f.resource_id=? OR f.id=?"
+            " ORDER BY (f.resource_id=?) DESC LIMIT 1",
+            (rid, rid, rid)).fetchone()
         if not row:
             return web.Response(status=404, text="Route not found")
-        expected_name, declared, existing_path, sender, waiting = row
+        file_id, expected_name, declared, existing_path, sender, waiting, \
+            stored_rid = row
         # 与 /bubble、/intent 用同一个入口校验：rid 记录存在（上面 404 已保证）
         # + sender 已配对 + 签名有效（新配对）或来源地址一致/自愈（老配对）。
         # 注意 /file 是流式上传，签名用空 body 摘要（见 `_body_digest_for`）。
@@ -1291,8 +1448,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
                 os.unlink(dest_tmp)
             return web.Response(status=400, text=str(error))
         store.con.execute(
-            "UPDATE file_contents SET path=?, progress=1.0, waiting_for_accept=0 WHERE resource_id=?",
-            (dest, rid))
+            "UPDATE file_contents SET path=?, progress=1.0, waiting_for_accept=0"
+            " WHERE id=?",
+            (dest, file_id))
         store.con.commit()
         publish("fileReceived", {"resourceId": rid, "name": expected_name,
                                  "size": declared, "received": got, "path": dest})
@@ -1464,6 +1622,48 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
         return web.json_response({"ok": True,
                                   "fingerprint": ident.get("fingerprint", "")})
 
+    async def heartbeat_post(request: web.Request) -> web.Response:
+        """Official liveness probe (v2.4.0+127): `200 I'm living` (verbatim).
+
+        Baseline §2.1 #13: the official client/tools POST /heartbeat and read
+        the body. v2.8.1 answered `404 Route not found`, i.e. "this peer is
+        offline" to anything that asks. No identity is claimed here: a liveness
+        ping must not require pairing, and it stores nothing.
+        """
+        return web.Response(text="I'm living")
+
+    async def dir_manifest_post(request: web.Request) -> web.Response:
+        """Directory-level transfer manifest (official 2.4.0+127).
+
+        Only one wire fact is captured verbatim (baseline §2.1 #12): without a
+        share_id the official answers ``400 share_id required``. The response
+        shape for a **valid** share_id was never captured — folder transfer is
+        a new official capability and we have no sample — so this route is
+        deliberately best-effort and documented as unverified in
+        docs/interop-v2.9.md: it never claims protocol support, it only lets a
+        caller discover that we understand the missing-parameter contract
+        instead of a 404. Unknown ids keep the plain 404 shape.
+        """
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        share_id = ""
+        if isinstance(payload, dict):
+            share_id = str(payload.get("share_id") or payload.get("shareId")
+                           or "")
+        share_id = share_id or str(request.query.get("share_id", "") or "")
+        if not share_id:
+            return web.Response(status=400, text="share_id required")
+        row = store.con.execute(
+            "SELECT f.name, f.size, f.path FROM file_contents f"
+            " WHERE f.resource_id=? OR f.id=?", (share_id, share_id)).fetchone()
+        if not row:
+            return web.Response(status=404, text="Route not found")
+        name, size, path = row
+        return web.json_response({"share_id": share_id, "files": [
+            {"name": name, "size": _to_int(size), "received": bool(path)}]})
+
     async def not_found(request: web.Request) -> web.Response:
         return web.Response(status=404, text="Route not found")
 
@@ -1536,6 +1736,9 @@ def make_app(store, ident: dict, publish: Callable[[str, dict], None],
     app.router.add_post("/group/v1/command", group_command_post)
     app.router.add_post("/bubble", bubble_post)
     app.router.add_post("/intent", intent_post)
+    # v2.9.0：官方 2.4.0+127 的两条新路由（baseline §2.1 #12/#13）。
+    app.router.add_post("/heartbeat", heartbeat_post)
+    app.router.add_post("/dir_manifest", dir_manifest_post)
     app.router.add_get("/shell/pty", shell_pty)
     app.router.add_post("/file", file_post)
     app.router.add_route("*", "/{tail:.*}", not_found)

@@ -3,15 +3,81 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 from . import DEVICE_PORT, PROBE_PORTS, is_port_text
 
 # RelayDesk 的两个常规设备端口：8891（首选）与 18991（8891 被占用时）。
 _SIBLING_PORTS = {8891: 18991, 18991: 8891}
+
+# 本机 Desktop API 的候选端口（与 GUI 的 LocalApi.CANDIDATE_PORTS 同序，
+# 但这里不 import gui —— 那是 Qt 世界，CLI 不能依赖它）。
+LOCAL_API_PORTS = (18998, 8898, 19098, 19598, 18997, 18996)
+
+_local_port_cache: tuple[float, int] = (0.0, 0)
+_LOCAL_PORT_TTL_S = 10.0
+
+
+def _local_api_device_port(port: int, timeout: float = 0.25) -> int:
+    """Ask a loopback Desktop API which device port it serves.
+
+    Uses ``/api/overview`` on purpose: the **official** desktop app answers
+    ``/api/self`` too (and reports its *API* port there), so probing
+    ``/api/self`` would make us advertise the official client's 8898 as our
+    device port. ``/api/overview`` is a flix-cli extension the official
+    returns 404 for (baseline §2.2 #28), which makes it a reliable
+    "this is one of ours" marker.
+    """
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/overview",
+                                   timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return 0
+    me = (data or {}).get("self") if isinstance(data, dict) else None
+    try:
+        return int((me or {}).get("port") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def local_advertised_port() -> int:
+    """The device port **this machine actually serves**, for self-reporting.
+
+    v2.9.0 G4: our ``deviceModal`` used to advertise a hardcoded
+    ``DEVICE_PORT`` (8891) no matter which port the instance really listened on.
+    The official client believes the announcement — it recorded our
+    fingerprint with ``port=8891`` and then sent our messages to *its own*
+    8891, so they never arrived (baseline §4.4, the 12:36:33 self-loop).
+
+    Resolution order, cheapest and most explicit first:
+
+    1. ``FLIX_DEVICE_PORT`` (set by tests/launcher scripts);
+    2. a loopback Desktop API that answers ``/api/self`` — its ``port`` field
+       *is* the device port of the running daemon (cached for 10 s);
+    3. :data:`DEVICE_PORT` (8891) — the same answer the old code always gave.
+    """
+    global _local_port_cache
+    env = os.environ.get("FLIX_DEVICE_PORT", "").strip()
+    if env.isdigit():
+        return int(env)
+    cached_at, cached = _local_port_cache
+    if cached and time.monotonic() - cached_at < _LOCAL_PORT_TTL_S:
+        return cached
+    for candidate in LOCAL_API_PORTS:
+        found = _local_api_device_port(candidate)
+        if found and 0 < found < 65536:
+            _local_port_cache = (time.monotonic(), found)
+            return found
+    return DEVICE_PORT
+
 
 # 设备通道的备用候选端口：从统一常量 PROBE_PORTS（8891 → 18991 → 8892）里
 # 去掉首选 DEVICE_PORT。8892 是官方 Android Flix 2.0.7 的真实端口，放最后。
@@ -88,7 +154,8 @@ def resolve_target(store, to: str) -> tuple[str | None, int | None, str]:
 
 async def resolve_live(store, ident: dict, to: str,
                        port_arg: int | None = None,
-                       *, pair_if_needed: bool = True
+                       *, pair_if_needed: bool = True,
+                       device_port: int | None = None
                        ) -> tuple[str | None, int | None, str]:
     """Resolve a target and then **ask the peer who it actually is**.
 
@@ -133,10 +200,14 @@ async def resolve_live(store, ident: dict, to: str,
     # meant. First hunt for the fingerprint we resolved; only if it is gone
     # from every candidate port do we accept that the peer changed identity.
     answers: list[tuple[int, dict]] = []
+    # 自报身份用**真实设备端口**（v2.9.0 G4）。写死 8891 会让对端把我们的地址
+    # 记成它自己的端口：官方桌面端随后把消息发回 127.0.0.1:8891（它自己），
+    # 我们永远收不到（baseline §4.4）。
+    advertised = int(device_port or local_advertised_port() or DEVICE_PORT)
     for candidate in candidates:
         try:
             modal = await ping_v2(ip, ident, port=candidate,
-                                  device_port=DEVICE_PORT, timeout=3.0)
+                                  device_port=advertised, timeout=3.0)
         except Exception:  # noqa: BLE001 - try the next port
             continue
         if modal.get("fingerprint"):

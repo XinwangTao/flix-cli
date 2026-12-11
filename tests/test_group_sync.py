@@ -141,5 +141,56 @@ class GroupSyncHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, text), (500, "receive intent failed"))
 
 
+class GroupResolveEnvelopeTests(unittest.IsolatedAsyncioTestCase):
+    """v2.9.0 G3：`/group/v1/command` resolve 的应答信封对齐官方。
+
+    官方 2.4.0+127 逐字取证（docs/interop-v2.9-baseline.md §2.1 #10）：群号不存在
+    → `200 {"groups":[]}`。命中时同一个顶层 `groups` 数组里放群信息；成员的可见性
+    仍按「是否验签」分级（这是 v2.8.0 红队 H 的红线，不许因为换信封松掉）。
+    """
+
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self._tmp.name) / "relaydesk.db")
+        self.store.create_group("g-1", "研发群")
+        self.store.set_group_code("g-1", "4321")
+        self.store.add_group_member("g-1", "fp-me")
+        self.store.add_group_member("g-1", "fp-peer")
+        self.store.con.commit()
+        app = server.make_app(self.store, {"fingerprint": "fp-me", "alias": "me"},
+                              lambda *_: None)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.store.close()
+        self._tmp.cleanup()
+
+    async def _resolve(self, code: str):
+        resp = await self.client.post("/group/v1/command",
+                                      json={"action": "resolve", "code": code})
+        return resp.status, await resp.json(), await resp.text()
+
+    async def test_missing_group_is_the_official_empty_envelope(self):
+        status, body, raw = await self._resolve("9999")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"groups": []})
+        self.assertEqual(raw, '{"groups": []}')
+
+    async def test_found_group_is_announced_in_the_groups_array(self):
+        status, body, _raw = await self._resolve("4321")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["groups"]), 1)
+        group = body["groups"][0]
+        self.assertEqual(group["groupId"], "g-1")
+        self.assertEqual(group["groupName"], "研发群")
+        self.assertEqual(group["memberCount"], 2)
+        # 未验签的调用**不得**拿到成员指纹（红队 H 的红线）
+        self.assertNotIn("members", group)
+        # 向后兼容：v2.8.x 的调用方读的是 data
+        self.assertEqual(body["data"]["groupId"], "g-1")
+
+
 if __name__ == "__main__":
     unittest.main()

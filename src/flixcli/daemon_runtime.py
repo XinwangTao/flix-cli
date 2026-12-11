@@ -263,7 +263,23 @@ def start_periodic_announce(tasks: list[asyncio.Task], announce: bool,
 async def run_daemon(store, ident, device_port: int, api_port: int,
                      announce: bool = True, clip_sync: bool = True,
                      web_port: int = 0, multicast_if: str | None = None,
-                     model_port: int = 0) -> int:
+                     model_port: int = 0,
+                     listen_announce: bool = False) -> int:
+    # --- v2.9.0 P0-3：`--no-announce` 必须真的是「不参与发现」 -------------
+    # v2.8.1 的 `--no-announce` 只跳过了「启动时发 3 次 announce」和周期广播，
+    # 监听 UDP 8891、自动配对、剪贴板外发、每 60 秒主动扫 /24 全都还在。现场后果
+    # 见 docs/interop-v2.9-baseline.md §6.1：一个只想做隔离实验的实例收到了真实
+    # 局域网 announce、自动配对 THEWANG(192.168.237.7) 并把本机剪贴板发了一次。
+    #
+    # 现在的语义矩阵（也写在 docs/interop-v2.9.md）：
+    #   * 默认（announce=True）           ：发 + 收 + 自动配对 + 主动扫网段（旧行为，不变）
+    #   * --no-announce                   ：不发 + 不收 + 不自动配对 + 不扫网段
+    #   * --no-announce --listen-announce ：不发 + 收（只记设备表）+ 不自动配对 + 不扫网段
+    # 入站服务（/bubble、/intent、/file、Desktop API）在任何模式下都照常可达，
+    # 手动 `flix pair` / `flix ping` 也照常可用 —— 被关掉的只有「主动参与发现」。
+    listen = bool(announce or listen_announce)
+    auto_pair_enabled = bool(announce)
+    scan_enabled = bool(announce)
     devices: dict[str, dict] = {}
     verify_pending: set[str] = set()
 
@@ -329,6 +345,11 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
     def on_device(dev: dict) -> None:
         fp = dev.get("fingerprint")
         if not fp or fp == ident["fingerprint"]:
+            return
+        if not listen:
+            # `--no-announce` 的硬边界：**收到的 announce 一律不处理**。正常
+            # 情况下这个回调根本不会被调用（监听 socket 都没开），这里再挡一层
+            # 是为了防止将来有人把 on_device 接到别的来源（扫描、GUI 刷新）上。
             return
 
         def _key(row: dict) -> tuple:
@@ -408,6 +429,10 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
 
     def _maybe_auto_connect(dev: dict) -> None:
         fp = dev.get("fingerprint") or ""
+        if not auto_pair_enabled:
+            # --no-announce：自动配对是「写对端设备表 + 建立信任」的动作，
+            # 隔离模式下必须完全不发生（§6.1 的起点就是这一行）。
+            return
         if not fp or not dev.get("ip") or store.is_paired(fp):
             return
         if not store.auto_pair_lan_enabled() or not store.auto_connect_enabled(fp):
@@ -516,7 +541,9 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
                                                       adb_client=adb_client,
                                                       media_manager=media_manager,
                                                       media_runtime=media_runtime,
-                                                      scan_fn=scan_now)
+                                                      scan_fn=(scan_now
+                                                               if scan_enabled
+                                                               else None))
 
     web_runner = None
     if web_port:
@@ -584,10 +611,20 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
                   flush=True)
             model_runner = None
     disc = Discovery(on_device, multicast_if)
-    bound = await disc.start()
-    if bound:
-        print(f"[flixd] discovery multicast via {disc.iface or 'default interface'}",
-              file=sys.stderr, flush=True)
+    bound = False
+    if listen:
+        bound = await disc.start()
+        if bound:
+            print(f"[flixd] discovery multicast via "
+                  f"{disc.iface or 'default interface'}",
+                  file=sys.stderr, flush=True)
+    else:
+        # v2.9.0 P0-3：`--no-announce` 不再打开监听 socket。这一条就是 §6.1
+        # 事故的入口 —— 只要 socket 开着，真实局域网的 announce 就会进
+        # `on_device`，接下来就该自动配对 + 剪贴板外发了。
+        print("[flixd] discovery disabled (--no-announce): not sending, not "
+              "listening, not auto-pairing, not scanning", file=sys.stderr,
+              flush=True)
     if announce:
         # Sending has its own socket and must not depend on the listen bind:
         # when another process owns UDP 8891 we can still be discovered by
@@ -605,6 +642,15 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         tasks.append(asyncio.create_task(clip_sync_loop(store, ident, clip_state)))
         print("[flixd] clipboard sync enabled for paired devices",
               file=sys.stderr)
+        if not listen:
+            # 隔离实验最常见的踩坑点：只加 --no-announce 就以为「什么都不会
+            # 发出去」，但剪贴板仍会推给 store 里已有的已配对设备（本轮
+            # §6.1 就是这条路径把剪贴板推给了 192.168.237.7）。不改变行为，
+            # 但把风险说到脸上。
+            print("[flixd] WARNING --no-announce does not disable clipboard "
+                  "sync: already-paired devices still receive your clipboard. "
+                  "Add --no-clip-sync for an isolated experiment.",
+                  file=sys.stderr, flush=True)
 
     # --no-announce / 隔离实例：连周期广播任务一起不建（以前只跳过了启动那几次，
     # 30 秒循环照常广播，于是 `--no-announce` 是个空开关）。
@@ -634,7 +680,7 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
             except Exception as exc:
                 print(f"[scan] {exc}", file=sys.stderr, flush=True)
 
-    if announce:
+    if scan_enabled:
         # 主动扫描常驻：每 60 秒一次，配合 /api/discover/scan 手动触发。
         tasks.append(asyncio.create_task(startup_scan()))
         print("[flixd] active LAN scan every 60s; on-demand via /api/discover/scan",
@@ -731,8 +777,15 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         except asyncio.CancelledError:
             pass
 
-    tasks.append(asyncio.create_task(presence_probe_loop()))
-    print("[flixd] presence probe every 60s", file=sys.stderr, flush=True)
+    if scan_enabled:
+        # presence 探测每 60 秒对**设备表里的每一条**发一次 /ping_v2。它在隔离
+        # 模式下必须一起停：ping_v2 的官方语义是「把请求体里的 deviceModal 写进
+        # 对端设备表」，也就是一条**出站写操作**（G4 的现场就是这么暴露的）。
+        tasks.append(asyncio.create_task(presence_probe_loop()))
+        print("[flixd] presence probe every 60s", file=sys.stderr, flush=True)
+    else:
+        print("[flixd] presence probe disabled (isolation mode): no outbound "
+              "ping_v2 to known devices", file=sys.stderr, flush=True)
 
     print(f"[flixd] identity {ident['fingerprint']} alias {ident['alias']} "
           f"ip {local_ip()}", file=sys.stderr)
@@ -753,6 +806,14 @@ async def run_daemon(store, ident, device_port: int, api_port: int,
         if model_runner:
             with contextlib.suppress(Exception):
                 await model_runner.cleanup()
+        # 退出前把远程会话收拾干净：结束每个活动会话（last_error=
+        # daemon-shutdown）、取消看门狗/接收任务、关掉 PeerConnection。
+        # 少了这一步，daemon 停下时 asyncio 会打一片 "Task was destroyed but it
+        # is pending"，aiortc 的 UDP 句柄也要等进程退完才释放。
+        with contextlib.suppress(Exception):
+            await media_manager.close()
+        with contextlib.suppress(Exception):
+            await media_runtime.close()
         with contextlib.suppress(Exception):
             await channel_runner.cleanup()
         with contextlib.suppress(Exception):

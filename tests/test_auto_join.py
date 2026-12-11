@@ -185,12 +185,23 @@ class FirstContactTests(unittest.IsolatedAsyncioTestCase):
                 "time": 1, "groupId": "", "content": "hello"}
 
     async def test_first_message_prompts_then_pairs(self):
+        """v2.9.0 P0-2：未配对首触**不再静默丢弃**，但仍不算配对。
+
+        官方桌面端没有任何「接受配对」入口，旧实现的 403 让用户的消息凭空
+        消失（官方那侧还显示「已发送」）。现在：来源已在设备表同一地址上 →
+        文本落库并标记 unverified、回 `200 received bubble`、**照样**发配对
+        提示；信任升级仍然只能由配对批准完成（下面的 gate.approve）。
+        """
         async def fake_ping(*args, **kwargs):
             return {"fingerprint": "official-fp"}
 
         with mock.patch("flixcli.channel.ping_v2", fake_ping):
             resp = await self.client.post("/bubble", json=self._bubble())
-            self.assertEqual(resp.status, 403)
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(await resp.text(), "received bubble")
+            # 消息留下来了，但发送方**没有**因此变成已配对。
+            self.assertFalse(self.store.is_paired("official-fp"))
+            self.assertEqual([b["id"] for b in self.store.bubbles()], ["b-1"])
             for _ in range(50):
                 await asyncio.sleep(0.01)
                 if self.gate.pending():
