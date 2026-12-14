@@ -92,7 +92,8 @@ python -m flixcli.cli serve --device-port 28991 --api-port 28998 `
 cd relaydesk\flix-cli
 $env:PYTHONPATH="src"; $env:QT_QPA_PLATFORM="offscreen"
 
-# 全量（本机 2026-12-10：793 passed / 12 skipped / 0 failed）
+# 全量（本机 2026-12-11 最后一次：800 passed / 3 failed / 12 skipped，
+# 3 条失败均为本机终端防护 ztsm 导致的进程创建超时，见 docs/audit-v2.9.md §8）
 python -m pytest tests -q --ignore=tests/e2e.py
 
 # 官方互通（需官方 Flix 桌面端在跑；不在跑会打印 [ENV] 并 exit 3，不是回归）
@@ -105,6 +106,29 @@ python tests/integration/media_loopback.py               # 6/6 PASS
 # 仓库自检
 python scripts/check_markdown.py; python scripts/check_secrets.py; python scripts/check_checkers.py
 ```
+
+## 5.1 Windows 打包版自测（本机 2026-12-14 实测）
+
+```powershell
+python -m PyInstaller RelayDesk.spec --noconfirm     # 产物 dist\RelayDesk.exe（lite，54.1 MB）
+```
+
+自测结果（隔离 APPDATA + 端口 28991/28998 + `--no-announce --no-clip-sync`）：
+
+```
+flix self                      -> rc=0，打印 fingerprint / alias / appDir
+flix serve                     -> 8.2s 起来，/api/self 200
+/api/devices                   -> []            （隔离模式未发现任何设备，符合预期）
+/api/media/sessions            -> {"ok":true,"sessions":[],"audit":[]}   （v2.9 新路由）
+/api/overview                  -> version "2.9.0"，build "1796985065:54090925"
+/api/settings                  -> 200
+```
+
+> ⚠️ 本机踩到的坑（值得写下来）：把 exe 放在**仓库目录**（`Documents\...\dist\`）里运行时，
+> 一启动就返回 `-1`（PyInstaller bootloader 层失败，无事件日志、无异常框）；同一份文件
+> 复制到 `%LOCALAPPDATA%\RelayDesk29\` 或 `C:\rd29test\` 后**完全正常**（rc=0）。
+> 这是终端防护对「文档目录下的新可执行文件」的拦截，**不是构建缺陷**。
+> 所以本机自测一律先把 exe 复制到 `%LOCALAPPDATA%\<名字>\` 再跑。
 
 ## 6. 升级注意
 
