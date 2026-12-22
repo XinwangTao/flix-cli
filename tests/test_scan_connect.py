@@ -2,6 +2,7 @@
 wireless-ADB discovery parsers."""
 import os
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
@@ -76,7 +77,18 @@ class ShareInfoTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_enabled_gateway_returns_address_and_token(self):
+    def test_enabled_gateway_never_shares_loopback_url(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, enabled=True, port=18993)
+                with mock.patch("flixcli.model_gateway.lan_urls",
+                                return_value=["http://127.0.0.1:18993"]):
+                    info = share_info(store)
+                    self.assertEqual(info["base"], "")
+            finally:
+                store.close()
+
         with TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
             try:

@@ -31,6 +31,7 @@ from typing import Callable
 from aiohttp import web
 
 from . import DEVICE_PORT, model, presence
+from . import ratelimit
 from . import secure_channel
 from .console import safe_stream
 from .config import (SECRET_ORIGIN_HTTP, SECRET_ORIGIN_QR,
@@ -193,10 +194,25 @@ def _redact_headers(headers) -> dict:
 
 
 def _heal_peer_ip(store, fingerprint: str, ip: str) -> str:
-    """把**验签通过**的来源地址写回设备表，返回旧地址。
+    """把**已通过身份判定**的来源地址写回设备表，返回旧地址（无记录时为空串）。
 
-    与 `_record_peer_ip` 不同，这里**必须**覆盖旧值：地址漂移的语义就是旧地址
-    已经失效。调用点必须已经完成 HMAC 验签 —— 自报 fingerprint 不再算证明。
+    写入语义：表里有该 fingerprint 就覆盖 ``ip``（地址漂移的意思正是旧地址已经
+    失效，所以这里**必须**覆盖，与 ``_record_peer_ip`` 的「不覆盖」相反）；表里
+    没有就插入一行 ``(fingerprint, ip, port=DEVICE_PORT)``。
+
+    调用前提（由两个调用点各自保证，本函数不重复判定身份）：
+      * 基础通道（``/bubble``、``/file``、剪贴板、群同步等）：签名验过
+        （``secure_channel.OK``），或 ``_identify_peer`` 判定的「已配对 + 私有
+        来源漂移」；
+      * 特权通道（rdShell ``/intent``、``/shell/pty``、``/webrtc/*``）**永不**调用
+        本函数 —— 它们走 ``_identify_peer`` 的 ``sensitive`` 分支，地址漂移一律
+        403 且不写回。自报 fingerprint 从来不算身份证明。
+
+    限频（``ratelimit.HealLimiter``）在**调用点**、写库**之前**判定，只决定这一次
+    要不要刷新路由缓存；它**不参与也不影响验签 / 身份结论**。被限频时本函数根本
+    不会被调用，调用方按「地址没漂移」继续处理业务（绝不因此返回 403）。
+    额度按通道隔离（``CHANNEL_SIGNED`` / ``CHANNEL_PAIRED``），见
+    ``_refresh_peer_address``。
     """
     row = store.con.execute(
         "SELECT COALESCE(ip,'') FROM persistence_devices WHERE fingerprint=?",
@@ -210,6 +226,43 @@ def _heal_peer_ip(store, fingerprint: str, ip: str) -> str:
     else:
         store.upsert_device(fingerprint, ip=ip, port=DEVICE_PORT)
     return old
+
+
+def _refresh_peer_address(store, sender: str, remote: str, *,
+                          channel: str, source: str, note: str = "") -> None:
+    """按 ``channel`` 的**独立**配额决定这一次要不要把 ``remote`` 写回设备表。
+
+    ``channel`` 是自愈通道：``ratelimit.CHANNEL_SIGNED``（验签通过）与
+    ``ratelimit.CHANNEL_PAIRED``（仅配对 / 无签名兼容路径）各有自己的每小时额度
+    与失败退避。隔离的理由是攻击面不对称：兼容路径只凭「已配对 + 私有来源」就能
+    触发，而 fingerprint 在 announce / ``ping_v2`` 上公开，同网段任何主机都能反复
+    刷它；若两条路共用额度，攻击者刷光额度就能让真持密钥的对端在换地址时再也
+    修不回来（限频器成了针对修复能力的拒绝服务工具）。
+
+    本函数**只**决定写不写库：被限频 / 写库失败都只是「这次路由缓存没刷新」，
+    返回后调用方必须按已经成立的身份结论继续（绝不因此 403）。
+    被抑制 / 失败 / 成功的日志统一 ``[trust]`` 前缀，并带 ``channel=``，
+    抑制日志另带 ``reason=``（``cooldown`` / ``hourly_cap``）。
+    """
+    limiter = ratelimit.limiter_for(store, sender, channel=channel)
+    allowed, reason = limiter.allow()
+    if not allowed:
+        print(f"[trust] heal_suppressed channel={channel} reason={reason} "
+              f"fp={sender[:8]}", file=sys.stderr, flush=True)
+        return
+    try:
+        old = _heal_peer_ip(store, sender, remote)
+    except Exception as exc:  # noqa: BLE001 - 写库失败不该打死请求
+        # 设备表写不进去，下一次请求会再走一遍漂移判定；把失败记进退避，
+        # 免得库坏掉时每条消息都撞一次 IO。
+        limiter.record(False)
+        print(f"[trust] heal failed channel={channel} fp={sender[:8]} "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return
+    limiter.record(True)
+    print(f"[trust] address self-healed by {source} channel={channel} "
+          f"fp={sender} old={old or '?'} new={remote}{note}",
+          file=sys.stderr, flush=True)
 
 
 def _candidate_ports(ports) -> list[int]:
@@ -348,10 +401,10 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
             digest=await _body_digest_for(request), sender=sender)
         if state == secure_channel.OK:
             if remote and expected and expected != remote:
-                old = _heal_peer_ip(store, sender, remote)
-                print(f"[trust] address self-healed by signature fp={sender} "
-                      f"old={old or '?'} new={remote}", file=sys.stderr,
-                      flush=True)
+                # 限频只拦「写库」这一步：验签已经通过 = 身份成立，业务必须继续。
+                _refresh_peer_address(store, sender, remote,
+                                      channel=ratelimit.CHANNEL_SIGNED,
+                                      source="signature")
             return True, ""
         if state != secure_channel.MISSING_SIGNATURE:
             # 带了签名但过不了：绝不降级（否则坏签名 = 绕过签名层）
@@ -377,11 +430,14 @@ async def _identify_peer(store, request: web.Request, sender, *, ident: dict,
             f"{expected or '<none>'} "
             f"(expected={expected or '?'} remote={remote or '?'})")
     if remote and _is_private_remote(remote):
-        old = _heal_peer_ip(store, sender, remote)
-        print(f"[trust] address self-healed by pairing fp={sender} "
-              f"old={old or '?'} new={remote} (basic channel; privileged "
-              f"routes still require the recorded address)", file=sys.stderr,
-              flush=True)
+        # 基础通道的自愈同样受限频约束：被拦下时**仍然放行**（配对即身份，地址
+        # 只是缓存），只是这次不刷新路由缓存 —— 绝不能因为没写库就变成 403。
+        # 走兼容通道的额度：它与验签通道隔离，刷这条路刷不掉验签自愈里那份。
+        _refresh_peer_address(
+            store, sender, remote, channel=ratelimit.CHANNEL_PAIRED,
+            source="pairing",
+            note=(" (basic channel; privileged routes still require the "
+                  "recorded address)"))
         return True, ""
     print(f"[trust] address drift refused fp={sender} expected="
           f"{expected or '?'} remote={remote or '?'} route={request.path} "

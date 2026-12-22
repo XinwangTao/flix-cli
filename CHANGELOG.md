@@ -1,3 +1,115 @@
+## [v2.10.0] - 2026-12-22
+
+> 这一版把 `docs/audit-v2.9.md` 里挂着的技术债收掉，主题是**「出问题时能自己看出来」**：
+> 端口被谁占了、地址为什么没刷新、多网卡到底选了哪条、文档里的数字还算不算数。
+> 证据：`docs/audit/v2.10.0-audit.md`（含本轮实测数字）；发布就绪与已知阻塞：
+> `docs/release/v2.10.0-readiness.md`；计划：`docs/development-plan-v2.10.0.md`。
+>
+> **2026-12-22 提交前更新**：用户已授权 git commit + push（分支 `audit/v2.10.0`）；全量复跑
+> `1039 passed, 8 skipped, 96 warnings, 93 subtests passed in 370.03s (0:06:10)`（exit 0，
+> 隔离 APPDATA/TEMP、`QT_QPA_PLATFORM=offscreen`）。远端 CI 尚未观测（推 `audit/v2.10.0` 不触发 workflow）。
+
+### 新增
+
+- **设备通道端口占用可见化**（R3）。8891 是设备通道，被官方 Flix 或另一份 RelayDesk
+  占住时，我们只能「主动发现 + 发送」，**入站消息和文件全部不可达**；旧版只往 stderr
+  打一行，用户看到的现象是「设备时有时无」却查不出原因。现在三处可见：
+  - `GET /api/overview` 新增 `ports.device`：`state`（`ok`/`in_use_foreign`/`in_use_self`/`check_failed`）、
+    `owner_pid`、`owner_name`、`degraded`。带 10 秒 TTL 缓存 + **6 秒硬 deadline** + 同端口
+    single-flight，**不拖慢 GUI 心跳**（心跳 2.5 秒；TTL 内直接命中缓存，不重复探测）；探测超时时复用上次
+    结论并标 `stale`，不会把 `degraded` 洗成正常；缓存**按端口分槽**，隔离实例（28991/18991）
+    的徽标指向自己那个口，不再误报 8891。
+  - `flix self` 增补 `devicePort` 字段，并在降级时打印告警，区分「官方 Flix 占用」与
+    「另一个 RelayDesk 占用」。
+  - 桌面端状态栏常驻提示「仅发送模式」，端口恢复后自动消失。
+  - 探测口径只认 **TCP**（设备通道，绑定独占）。UDP 8891 是多播发现端口，`Discovery._open()`
+    刻意设了 `SO_REUSEADDR`/`SO_REUSEPORT` 与对端**共存**，被占并不构成降级——拿它当信号会误报。
+  - 判据不止「能不能 bind」：Windows 上别人只在 `127.0.0.1:port` 或 `[::1]:port` 上监听时，通配
+    bind 仍会成功，旧实现因此假报 `ok`。现在以 `netstat -ano` 的 `LISTENING` 行为**唯一权威**；
+    采不到 netstat 时报 `check_failed`（宁可报警，不给假绿）；我们与外人同时听同一端口判
+    `in_use_foreign`（受损的是我们的入站）。POSIX 不跑 netstat（具体地址与 wildcard 硬冲突）。
+- **地址自愈频率限制**（R1）。基础通道上「验签通过 + 来源地址漂移」会把新地址写回设备表，
+  这一步现在限频：**`signed`（验签）与 `paired`（配对兼容）两条通道各有独立额度**，
+  每指纹每滚动小时最多 3 次、两次之间至少 60 秒，写库连续失败按 60→120→240→480 秒退避、
+  **900 秒封顶**，成功一次即清零退避（小时窗口计数不清零）。两条路隔离的原因：指纹在
+  announce/ping_v2 上公开，同网段任何主机都能刷 `paired` 那条，共用额度会让攻击者把
+  验签修复的额度也烧掉。
+  被限频时**消息照常投递**，只是这一次不刷新地址缓存，绝不因此变成 403。
+  `GET /api/overview` 新增 `heal` 段，用来区分「被限频拦住」和「真的没发生漂移」。
+- **文档数字一致性检查器** `tools/check_docs.py`（CI step 已写好；2026-12-22 用户已授权
+  commit+push，脚本与这批文档随本轮提交纳入版本库；推送 `audit/v2.10.0` 不触发 workflow，
+  **远端 CI 尚未观测**，当前证据是本地 `python tools/check_docs.py` → exit 0）：
+  README/SECURITY/`docs/RELEASE-*.md`
+  里凡是绑定了代码常量的数字（当前 24 条、9 份文档），都会和 `src/` 里的真实默认值比对，
+  不一致就红并指出行号。本轮它**真的抓到一处**：README 自愈段丢了「两次写回至少隔 60 秒」
+  的正文。历史教训是 README 曾声称「每小时最多 3 次」而代码里根本没有这个限制。
+- **气泡历史轮询走索引**（P1 性能）。`bubble_entities_time` / `bubble_entities_group_time`
+  两条纯增量索引，加上「按不同来源批量算 trust」，把 `Store.bubbles()` 的成本从「随历史条数」
+  降到「随 LIMIT」（10 万条合成库 10 个用例证明查询计划与语句数，不断言绝对耗时）。
+- **GUI 启动预算（明确分阶段）**。闸门阶段：`PROBE_TIMEOUT` 1.5 秒/口、`PROBE_BUDGET` 2.5 秒封顶；
+  身份核对单独一段 `IDENTITY_TIMEOUT` 7 秒（必须大于端口探测的 6 秒，否则活着的 daemon 会被判成
+  离线），所以 `LocalApi.discover()` 的墙钟上界是 `discover_ceiling()` = **9.5 秒**，
+  **不是**「2.5 秒整轮」。`_stop_stale_daemons` 的 6 个端口改为并发读取。
+  **边界（本轮未异步化，别宣传成「全都不卡」）**：点「启动本机服务」仍在该 GUI 线程同步跑
+  `discover`，最坏 ≈ **7.8 秒**（`ATTACH_PROBE_BUDGET` 0.8 + `IDENTITY_TIMEOUT` 7）；
+  失败后的 stale cleanup 仍有**有界**等待。
+- **ADB 设备快照缓存**（`src/flixcli/adb_snapshot.py`）。`/api/overview` 不再每轮起一次
+  `adb devices`：5 秒 TTL，过期时先返回旧快照（带 `stale`/`age`）并后台 single-flight 刷新，
+  刷新失败保留旧数据并带 `error`（**不假报「无设备」**）；无快照时最多等 3 秒，超时如实返回
+  `devices: null`。阻塞调用移出事件循环，`deadline` 只结束等待、不取消共享刷新；
+  与端口探测在 overview 里并发，最坏耗时约 max(6s, 3s)。`/api/adb/devices` 仍实时查询。
+
+### 修复
+
+- **`flix self` 不再把本机 daemon 误报成外国占用**。它现在通过本机 `/api/overview`
+  扩展读取实际设备端口和 daemon PID，再传给 `bindcheck.check_port()`；独立 CLI 进程
+  只把 `os.getpid()` 当自己会让正常运行的 `flixd` 显示成 `in_use_foreign`。
+- **`model_gateway.lan_urls()` 保留 primary 地址**。非 Windows 上 `default_iface_ip()`
+  选中的粘滞网卡地址即使不在 hostname 解析列表里，也不会被静默丢掉；loopback 仍在
+  对外分享前过滤。
+- `gui.maybe_prompt_pair_requests()` 的 `_closing` guard 移到 docstring 之后，保留函数
+  `__doc__`，行为不变。
+- **多宿主主机选错网卡**（R4，与 issue #4 现象高度一致的**候选根因，未实证**）。三处真实缺口：
+  1. 默认路由网卡池是无序 `set`，且「OS 实际选中的源地址」排在它后面 → 两条默认路由并存时，
+     硬编码序（`192.168` > `10` > `172`）会盖掉 OS 自己的选择；
+  2. 多条默认路由之间没有按 route metric 排序；
+  3. **非 Windows 上候选列表恒为空**——只读 `_win_ipv4_table()`，导致 macOS/Linux 的
+     「粘滞」与「默认路由优先」全是死代码，每次调用都退化成裸的 routed IP。
+  现在选卡抽成纯函数（`_score_iface_candidates`）可离线验证：粘滞 → OS 实际源地址 →
+  默认路由按 metric → 其余可用网卡；非 Windows 走 `_linux_ipv4_table()` 补齐。
+  **本机没有「改完就选中了对的那条」的可推广证据**：历史记录里 `192.168.238.51`（以太网）
+  恰恰是**错出口**（对端在 `192.168.237.0/23` 的 WLAN 上），所以这里不写「已选中正确网卡」
+  的实例句。要证明有效，需要 `_default_route_rank()` 的实际输出 + 对端网段 + 对端在线验收。
+- `_heal_peer_ip` 的 docstring 与实现严格对齐（R2）：写清「表里有则覆盖、没有则插入」、
+  「特权通道永不调用本函数」、以及「限频只在调用点、写库之前判定，不影响验签结论」。
+- 移除 `remoteshell` 里 Job Object 改造后遗留的 `taskkill` 辅助函数（死代码，且它存在的
+  前提正是本轮修掉的那个「超时后被 taskkill 拖死」的问题）。
+
+### 升级注意
+
+1. 旧配对、旧密钥、旧数据目录照旧。**唯一的数据层变化是两条索引**（`bubble_entities_time`、
+   `bubble_entities_group_time`）：只增不删、不动历史行、无数据迁移；老库首次启动会原地补建一次
+   （历史越多耗时越久，一次性）。
+2. 地址自愈现在**真的**限频了，而且按通道隔离。如果你依赖「设备一换 IP 就立刻刷新」，注意同一设备
+   每小时最多 3 次写回；被限频不影响消息投递，只是路由缓存暂时可能指向旧地址。
+3. **限频的代价（写在明处）**：特权路由的 403 取决于**记录地址是否已等于来源地址**，不取决于
+   「第几次」。**无有效签名**的特权请求在漂移时**立刻** 403 `address-drift-needs-repair`，
+   只有在基础通道上成功写回新地址之后才消失；而那次写回受额度约束（滚动小时第 4 次起、距上次
+   不足 60 秒、或写库连续失败进入退避时会被拦），记录就停在旧值、**403 被拖长**（配额用尽可能
+   延长，直到窗口滚动或人工把地址改对）。基础通道（气泡/文件/剪贴板/群同步）不受影响；
+   **带有效签名的请求不受这个 403 影响**（验签通过即放行）。要立刻恢复「无签名」的敏感能力，
+   改用带密钥配对（`signed` 通道有独立额度）。
+4. 桌面端新增状态栏提示：看到「设备通道 8891 被 … 占用 · 仅发送模式」说明端口冲突，
+   腾出端口后重启 `serve` 才能恢复双向互通。徽标现在指向**本实例**的端口。
+5. 全量在隔离 APPDATA/TEMP、`QT_QPA_PLATFORM=offscreen` 下**已绿**（2026-12-22 复跑）：
+   `1039 passed, 8 skipped, 96 warnings, 93 subtests passed in 370.03s (0:06:10)`，exit 0。
+   8 个 skip 是「Windows 上无法验证的 POSIX/macOS 语义」或
+   「未装 media extra」，不是跳过的失败；**96 条 warning 未清零**，属明确边界。
+   **GUI 两项（预算叠加、retry 主线程 30 秒）已通过最终验收**（task-15 于 17:42 冻结）。
+   **官方 Flix 互通本轮未复跑**（N/A），不宣称零回归。**用户已于 2026-12-22 授权 commit+push**
+   （分支 `audit/v2.10.0`，提交/推送已获授权）；该分支推送不触发 workflow，**远端 CI 尚未观测（pending）**。
+   `.audit/`、`reports/` 是本机 gitignored 证据目录，不随仓库分发。
+
 ## [v2.9.0] - 2026-12-10
 
 > 这一版只做两件事：**和官方 Flix 桌面端真正双向通**，以及**远程会话出问题时能看懂、能收干净**。
@@ -86,7 +198,8 @@
 - **配对改为零交互**：私有网段收到 `askPairDevice`（`verifyDevice` 是本机）直接配对并回
   `{0: success}`，不再要求配对码；仍尊重 `autoPairLan` / `autoConnect` 两个开关。公网来源永不自动配对。
 - **身份回到「配对即身份」**：共享密钥降级为**可选增强**。基础通道（气泡/文件/剪贴板/群同步）
-  配对 + 私有网段即可地址自愈；**特权通道**（rdShell/PTY/WebRTC）地址漂移一律 403
+  配对 + 私有网段即可地址自愈；**特权通道**（rdShell/PTY/WebRTC）在**无有效签名**时地址漂移
+  一律 403
   `address-drift-needs-repair` 且不自愈；有密钥时仍验签，坏签名仍 403（不降级）。
 - **安全边界明确交给能力授权**：配对只授予 `message`，`exec`/`screen`/`control` 仍须本机显式授予
   （`flix trust` / 桌面「设备授权」）。配对 ≠ 授权不变。

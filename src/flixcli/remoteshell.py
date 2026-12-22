@@ -127,17 +127,6 @@ def _drain(pipe, cap: int) -> bytes:
     return bytes(buf)
 
 
-def _taskkill_quietly(pid: int) -> None:
-    """Legacy helper: tree kill via `taskkill`, but **never** on a timeout path.
-
-    rdShell 的超时已改走 Job Object（见 `_kill_tree`）。这个函数只在人工运维
-    场景里用来清残留进程，正常命令执行不应调用它。
-    """
-    from . import procutil
-
-    procutil.capture_text(["taskkill", "/F", "/T", "/PID", str(pid)], timeout=10.0)
-
-
 # --- Windows Job Object：杀进程树**不创建新进程** ---------------------------
 #
 # Windows 上没有轻量的「杀一棵进程树」API。`taskkill /T` 要另起一个进程，而这个

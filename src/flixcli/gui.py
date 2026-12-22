@@ -10,8 +10,11 @@ import contextlib
 import ctypes
 import json
 import os
+import queue
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -258,37 +261,224 @@ class LocalApi:
 
     CANDIDATE_PORTS = (8898, 18998, 19098, 19598, 18997, 18996)
 
+    # 启动空白期的预算。逐端口 30 秒超时是卡住的根因：端口被「只 accept 不
+    # 回复」的进程占着（防火墙丢包、假死守护、代理把 127.0.0.1 也接走）时，
+    # 串行一轮要等 6×30 秒，用户看到的就是一直空着的窗口。并发之后整轮只
+    # 等最慢的那一个。
+    #
+    # 两个窗口管两件事，别混：
+    # - PROBE_TIMEOUT/PROBE_BUDGET 是**闸门**（/api/self 有没有人答话）；
+    # - IDENTITY_TIMEOUT 是一次身份核对（/api/overview 的 version/build）
+    #   的上限，比闸门长得多，因为真 daemon 首次 overview 要先跑端口探测。
+    # 所以 `discover()` 的墙钟上界是 PROBE_BUDGET + IDENTITY_TIMEOUT
+    # （`discover_ceiling()`），不是 PROBE_BUDGET —— 后者只在「没人答话」
+    # 这条路上成立。
+    PROBE_TIMEOUT = 1.5   # 单个候选端口：闸门问答的上限
+    PROBE_BUDGET = 2.5    # 闸门阶段的墙钟上限
+
+    # 身份核对的上限。`/api/overview` 是唯一带 version/build 的身份来源，但它
+    # 首次被请求时要先跑一次「设备通道端口被谁占着」（desktop_api
+    # `_PORT_DEADLINE_S = 6.0`，本机终端防护下的 netstat 常常要好几秒）。
+    # 用 1.5 秒的探测窗口等它，就会把**活着的** daemon 判成离线 —— 升级后窗口
+    # 一直空着就是这么来的。所以身份核对分两步：先用轻量 /api/self 当闸门
+    # （静默端口在这一步就出局，官方 Flix 桌面端也答它，随后被 overview 的
+    # 404/身份不符挡掉），再给 overview 一个大于那个 deadline 的上限。
+    IDENTITY_TIMEOUT = 7.0
+
+    # 上一轮连通过的是哪个端口。只存端口号、不缓存客户端：每次都要重新核对
+    # version/build，daemon 换版本或换端口时缓存自然失效，不会连到旧服务。
+    _last_good_port: int | None = None
+
     def __init__(self, port: int = 8898):
         self.base = f"http://127.0.0.1:{port}"
 
     @classmethod
-    def discover(cls, first_port: int = 8898) -> "LocalApi | None":
-        """Return an API handle for the first port serving a flixcli overview."""
-        import os
+    def reset_discovery_cache(cls) -> None:
+        """忘掉上一轮探测结果（测试用，也用于用户显式重连）。"""
+        cls._last_good_port = None
+
+    @classmethod
+    def discover_ceiling(cls) -> float:
+        """`discover()` 用默认参数时的墙钟上界（秒）。
+
+        调用方都在 GUI 线程上，它们要能一眼算出「最坏会冻多久」。闸门阶段
+        最多 `PROBE_BUDGET`，之后一次身份核对最多 `IDENTITY_TIMEOUT`。
+        """
+        return cls.PROBE_BUDGET + cls.IDENTITY_TIMEOUT
+
+    @classmethod
+    def _candidate_ports(cls, first_port: int,
+                         cached: int | None = None) -> list[int]:
+        """探测顺序：环境变量指定 > 调用方端口 > 上一轮端口 > 内置候选。
+
+        缓存只是**排序提示**，不是短路：`discover` 从不让它跳过显式指定的
+        端口（用户在 FLIX_API_PORT 里选的口、调用方传进来的口），否则用户
+        换端口后窗口会一直连着旧的那个。
+        """
         candidates = [first_port]
         env = os.environ.get("FLIX_API_PORT")
         if env and is_port_text(env):
             candidates.insert(0, int(env))
+        if cached is not None and cached not in candidates:
+            candidates.append(cached)
         candidates += [p for p in cls.CANDIDATE_PORTS if p not in candidates]
-        for port in candidates:
-            api = cls(port)
-            try:
-                data = api.get("/api/overview")
-            except ApiError:
-                continue
-            if not isinstance(data, dict) or "self" not in data or "devices" not in data:
-                continue
-            # Version alone is not identity: a pre-fix and a post-fix build
-            # both answer 2.4.0. Reusing the old daemon silently disables the
-            # new endpoints (and this actually happened during an upgrade).
-            # Require both; the offline page offers to start a fresh one.
-            if (data.get("version") == APP_VERSION
-                    and data.get("build") == APP_BUILD):
-                return api
+        return candidates
+
+    @classmethod
+    def discover(cls, first_port: int = 8898, *, timeout: float | None = None,
+                 budget: float | None = None,
+                 identity: float | None = None) -> "LocalApi | None":
+        """Return an API handle for the first port serving a flixcli overview.
+
+        Ports are probed concurrently. Two budgets keep the blank window bounded:
+        a short per-port window for "does anything answer at all" (silent and
+        dead ports are out after one window, not one 30 s default), and a longer
+        identity window for `/api/overview`, which may be doing its first port
+        check. The cached port is probed inside the same sweep and only reorders
+        the candidates, so the whole call — cache stage included — shares one
+        wall-clock deadline.
+        """
+        per_port = (cls.PROBE_TIMEOUT if timeout is None
+                    else max(0.05, float(timeout)))
+        total = (cls.PROBE_BUDGET if budget is None
+                 else max(0.05, float(budget)))
+        identity_wait = (cls.IDENTITY_TIMEOUT if identity is None
+                         else max(0.05, float(identity)))
+        ports = cls._candidate_ports(first_port, cls._last_good_port)
+        found = cls._sweep(ports, per_port, total, identity_wait)
+        cls._last_good_port = (
+            int(found.base.rsplit(":", 1)[-1]) if found is not None else None)
+        return found
+
+    @classmethod
+    def _verified(cls, port: int, timeout: float,
+                  identity: float | None = None) -> "LocalApi | None":
+        """`port` 上跑的确实是本版本的 flixcli 时，返回可用客户端。
+
+        先问轻量 `/api/self` 当闸门：静默端口/死端口在这一步就出局，不会把
+        整轮探测拖到 overview 的长上限。闸门过了才核对 overview —— 官方 Flix
+        桌面端也答 /api/self（它没有 /api/overview），所以 version/build 这一步
+        一步都不能省。
+        """
+        api = cls(port)
+        try:
+            gate = api.get("/api/self", timeout=timeout)
+        except ApiError:
+            return None
+        if not isinstance(gate, dict) or not gate:
+            return None
+        verify = (cls.IDENTITY_TIMEOUT if identity is None
+                  else max(0.05, float(identity)))
+        try:
+            data = api.get("/api/overview", timeout=verify)
+        except ApiError:
+            return None
+        if not isinstance(data, dict) or "self" not in data or "devices" not in data:
+            return None
+        # Version alone is not identity: a pre-fix and a post-fix build
+        # both answer 2.4.0. Reusing the old daemon silently disables the
+        # new endpoints (and this actually happened during an upgrade).
+        # Require both; the offline page offers to start a fresh one.
+        if (data.get("version") == APP_VERSION
+                and data.get("build") == APP_BUILD):
+            return api
         return None
 
-    def get(self, path: str):
-        return self._request(path)
+    @classmethod
+    def overviews(cls, ports, *, timeout: float | None = None) -> "dict[int, dict]":
+        """并发读取多个端口的 `/api/overview`，只返回认得出的 JSON 对象。
+
+        `_stop_stale_daemons` 要逐个端口看身份：串行 + `_request` 默认 30 秒
+        超时意味着 6 个候选端口能把 GUI 线程按满三分钟。并发 + 一个上限把它
+        压成「最慢的那个端口」，调用方的判定逻辑一字不变。
+        """
+        wait = (cls.IDENTITY_TIMEOUT if timeout is None
+                else max(0.05, float(timeout)))
+        port_list = list(ports)
+        if not port_list:
+            return {}
+        found: "dict[int, dict]" = {}
+        results: "queue.Queue[tuple[int, dict | None]]" = queue.Queue()
+
+        def probe(port: int) -> None:
+            try:
+                data = cls(port).get("/api/overview", timeout=wait)
+            except ApiError:
+                data = None
+            except Exception:  # noqa: BLE001 - 探测线程不许把异常带回主线程
+                data = None
+            results.put((port, data if isinstance(data, dict) else None))
+
+        for port in port_list:
+            threading.Thread(target=probe, args=(port,),
+                             name=f"flix-overview-{port}", daemon=True).start()
+
+        # 多给半秒：线程在 socket 超时之后还要把结果塞进队列。
+        deadline = time.monotonic() + wait + 0.5
+        remaining = len(port_list)
+        while remaining:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                port, data = results.get(timeout=left)
+            except queue.Empty:
+                break
+            remaining -= 1
+            if data is not None:
+                found[port] = data
+        return found
+
+    @classmethod
+    def _sweep(cls, ports: list[int], per_port: float, budget: float,
+               identity: float | None = None) -> "LocalApi | None":
+        """并发探测 `ports`，按候选顺序返回第一个可用的客户端。
+
+        每个探测线程都是 daemon，闸门受 `window` 限制，身份核对受 `identity`
+        限制。调用方在「所有候选都有了结论」或总上限到点时立刻返回，即使还有
+        线程卡在 read 里也不会拖住界面（下一轮探测重新起线程，不会一直攒着）。
+        """
+        if not ports:
+            return None
+        window = max(0.05, min(per_port, budget))
+        identity_wait = (cls.IDENTITY_TIMEOUT if identity is None
+                         else max(0.05, float(identity)))
+        # 单个端口最坏情况 = 闸门（≤budget）+ 身份核对（≤identity）：上面的
+        # 提前退出保证「没有端口答话」时耗的是 window，而不是这个总和。
+        deadline = time.monotonic() + budget + identity_wait
+        results: "queue.Queue[tuple[int, LocalApi | None]]" = queue.Queue()
+        pending = set(range(len(ports)))
+
+        def probe(index: int, port: int) -> None:
+            try:
+                results.put((index, cls._verified(port, window, identity_wait)))
+            except Exception:  # noqa: BLE001 - 探测线程不许把异常带回主线程
+                results.put((index, None))
+
+        for index, port in enumerate(ports):
+            threading.Thread(target=probe, args=(index, port),
+                             name=f"flix-discover-{port}", daemon=True).start()
+
+        best: "LocalApi | None" = None
+        best_index = len(ports)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                index, api = results.get(timeout=remaining)
+            except queue.Empty:
+                break
+            pending.discard(index)
+            if api is not None and index < best_index:
+                best, best_index = api, index
+            # 更靠前的候选都还没有结论时才值得继续等。
+            if best is not None and all(i > best_index for i in pending):
+                break
+        return best
+
+    def get(self, path: str, timeout: float = 30):
+        return self._request(path, timeout=timeout)
 
     def post(self, path: str, payload: dict, timeout: int = 30):
         return self._request(path, payload, timeout)
@@ -332,6 +522,72 @@ class ApiThread(QThread):
             self.result.emit(self.fn())
         except Exception as exc:  # worker boundary; surface the exact message
             self.failed.emit(str(exc))
+
+
+# 关窗时还没退出的 QThread 必须留着 Python 引用，直到它自己 finished。
+#
+# `ApiThread.run()` 里跑的是一次阻塞 HTTP（`discover` / `get`），它没有事件
+# 循环，`quit()` 对它无效；`wait(1500)` 只会把**关窗**冻住 1.5 秒，然后照样
+# 留下一个 running 线程。窗口一析构、Python 引用一断，C++ 里的 QThread 就被
+# 回收，Qt 直接 abort —— 进程退出码 0xC0000409，日志只有一行
+# "QThread: Destroyed while thread is still running"。所以：只做有界等待，
+# 没退出就挂在这里等 finished，既不阻塞主线程，也不销毁还在跑的线程。
+_LINGERING_WORKERS: "list[ApiThread]" = []
+
+
+def _linger_worker(worker) -> None:
+    """把一个还没退出的 QThread 托管到自己结束（不阻塞，不 terminate）。"""
+    if worker is None or worker in _LINGERING_WORKERS:
+        return
+    _LINGERING_WORKERS.append(worker)
+
+    def forget(_=None, held=worker) -> None:
+        try:
+            _LINGERING_WORKERS.remove(held)
+        except ValueError:
+            pass
+
+    try:
+        worker.finished.connect(forget)
+    except (RuntimeError, TypeError):
+        # 连接不上就退化成「一直持有」：宁可多留一个对象，也不能让运行中的
+        # QThread 被回收。
+        pass
+
+
+def _forget_worker(worker) -> None:
+    """测试用：把一个托管中的 worker 移出登记表（不碰线程本身）。"""
+    try:
+        _LINGERING_WORKERS.remove(worker)
+    except ValueError:
+        pass
+
+
+def _join_threads_bounded(workers, budget: float = 2.0) -> None:
+    """在一个**共享**预算内尽力收线程，收不掉的交给托管表。
+
+    逐个 `wait(2000)` 串起来是 7×2 秒：界面退出能冻十几秒，比不做还糟。这里
+    所有线程共用一条 deadline，超时之后立刻转托管（对象留着、线程照跑），
+    绝不在 GUI 线程里无限 join，也不 terminate 一个正在读写的线程。
+    """
+    deadline = time.monotonic() + max(0.0, float(budget))
+    for worker in workers:
+        if worker is None:
+            continue
+        try:
+            worker.quit()
+        except (RuntimeError, AttributeError):
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _linger_worker(worker)
+            continue
+        try:
+            if worker.wait(int(min(remaining, 1.0) * 1000)):
+                continue
+        except (RuntimeError, AttributeError):
+            continue
+        _linger_worker(worker)
 
 
 def cli_command(args: list[str]) -> list[str]:
@@ -1138,6 +1394,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.api = LocalApi(api_port)
         self.api_port = api_port
+        # 关窗后到达的排队信号（failed/result）不许再把探测、对话框或后台
+        # 线程拉起来：那时窗口正在销毁，起线程=在自己的析构过程里重入。
+        self._closing = False
         self._snapshot = snapshot
         self.glass = self._load_glass()
         self.animations = self._load_animations()
@@ -1313,26 +1572,27 @@ class MainWindow(QMainWindow):
     def live_threads(self) -> list:
         """Workers that may still be running, for shutdown joins."""
         names = ("worker", "action_worker", "scan_worker", "_discovery_worker",
-                 "_update_worker", "_model_stats_thread", "_prefetch_worker")
+                 "_retry_worker", "_update_worker", "_model_stats_thread",
+                 "_model_copy_thread", "_prefetch_worker")
         return [getattr(self, name, None) for name in names
                 if getattr(self, name, None) is not None]
 
+    # 关窗时所有 worker 共用这么久。`run()` 里是阻塞 HTTP，拿不到事件循环，
+    # `quit()` 对它无效：等再久也只是把关窗冻住，线程照样在跑。所以是「总共」，
+    # 不是「每个」。
+    CLOSE_WAIT_MS = 200
+
     def closeEvent(self, event):
+        # 先立起「正在关」的闸门：队列里可能已经躺着一个 failed/result 信号，
+        # 它一旦在窗口析构过程中被派发，就会再起一次 discover 线程（正是
+        # "QThread: Destroyed while thread is still running" 的来路之一）。
+        self._closing = True
         self.timer.stop()
         if getattr(self, "_glass_timer", None) is not None:
             self._glass_timer.stop()
         self.offline_mode = True  # stop the refresh/discovery churn
-        for worker in (self.worker, self.action_worker,
-                       getattr(self, "_discovery_worker", None),
-                       getattr(self, "_update_worker", None),
-                       getattr(self, "_model_stats_thread", None),
-                       getattr(self, "_prefetch_worker", None)):
-            if worker is not None:
-                try:
-                    worker.quit()
-                    worker.wait(1500)
-                except Exception:
-                    pass
+        _join_threads_bounded(self.live_threads(),
+                              budget=self.CLOSE_WAIT_MS / 1000.0)
         super().closeEvent(event)
 
     # ---------- frameless plumbing ----------
@@ -1454,6 +1714,14 @@ class MainWindow(QMainWindow):
         status = QStatusBar()
         status.setSizeGripEnabled(False)
         self.setStatusBar(status)
+        # 设备通道端口被别人占着时，入站消息/文件全部不可达，但旧版只往 stderr
+        # 打一行，用户看到的现象是「设备时有时无」却查不出原因。这里放一个常驻
+        # 控件而不是 showMessage 临时消息：每 2.5 s 的「最后更新」和用户的任何
+        # 操作都会把临时消息冲掉，而降级状态恰恰需要一直看得见。
+        self.port_badge = QLabel("")
+        self.port_badge.setObjectName("portBadge")
+        self.port_badge.setVisible(False)
+        status.addPermanentWidget(self.port_badge)
         self.statusBar().showMessage("正在连接本机服务…")
         self.apply_theme(self.theme)
         # Windows 11 paints Mica/Acrylic behind the window itself. When DWM
@@ -1707,6 +1975,14 @@ class MainWindow(QMainWindow):
         box.addStretch()
         return page
 
+    # 点「启动本机服务」之后，等一个**刚起来**的 daemon 绑定 API 口的窗口。
+    # 早先是 30 次同步 discover（每次一整轮预算），界面能僵住几十秒；这里固定
+    # 一个秒级窗口，每次探测都带上限，窗口内没等到就交给 _stop_stale_daemons
+    # 判定（它会顺带认出本 build 的 daemon 并改为附着）。
+    ATTACH_WAIT = 3.0
+    ATTACH_PROBE_TIMEOUT = 0.5
+    ATTACH_PROBE_BUDGET = 0.8
+
     def start_local_daemon(self, force: bool = False):
         """Start the background service, preferring the official port 8891.
 
@@ -1716,14 +1992,23 @@ class MainWindow(QMainWindow):
         """
         force = force or getattr(self, "_force_start", False)
         self._force_start = False
+        if getattr(self, "_closing", False):
+            return  # 关窗后不许再拉起 daemon（排队信号可能刚好在这时到达）
         import subprocess
-        import time
         from .config import APP_DIR
         if not force:
             # A daemon launched moments ago may still be binding its API port.
             # Spawning a second one here used to park it on 18991 permanently.
-            for _ in range(30):
-                if LocalApi.discover(self.api_port) is not None:
+            # 闸门用短窗口（没人在听时就该立刻出局），**身份核对给足**
+            # IDENTITY_TIMEOUT：刚起来的 daemon 首次 overview 要跑端口探测
+            # （desktop_api 的 6 秒 deadline），拿闸门的窗口去等它会把活着的
+            # daemon 判成离线，反而多走一遍「停旧 daemon + 重连」。
+            deadline = time.monotonic() + self.ATTACH_WAIT
+            while time.monotonic() < deadline:
+                if LocalApi.discover(
+                        self.api_port, timeout=self.ATTACH_PROBE_TIMEOUT,
+                        budget=self.ATTACH_PROBE_BUDGET,
+                        identity=LocalApi.IDENTITY_TIMEOUT) is not None:
                     self.retry_connection()
                     return
                 time.sleep(0.1)
@@ -1772,13 +2057,14 @@ class MainWindow(QMainWindow):
         """
         import os
         import signal
-        import time
         stopped = False
+        # 逐个端口串行 + `_request` 默认 30 秒超时：6 个候选端口能把 GUI 线程
+        # 按满三分钟。改成一次并发读取、只有一个上限；判定逻辑（谁能停、按
+        # 什么顺序停）一字未动。
+        overviews = LocalApi.overviews(LocalApi.CANDIDATE_PORTS,
+                                       timeout=LocalApi.IDENTITY_TIMEOUT)
         for port in LocalApi.CANDIDATE_PORTS:
-            try:
-                data = LocalApi(port).get("/api/overview")
-            except ApiError:
-                continue
+            data = overviews.get(port)
             if not isinstance(data, dict):
                 continue
             if (data.get("version") == APP_VERSION
@@ -1861,6 +2147,8 @@ class MainWindow(QMainWindow):
 
     def _heal_device_port(self, self_port: int) -> bool:
         """Move a daemon parked off 8891 back to the official port once."""
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         # Only the known fallback port is healed. A user who chose a custom
         # --device-port intentionally must not be moved, and test payloads
         # (e.g. an API port in self.port) must not trigger a restart.
@@ -1885,21 +2173,56 @@ class MainWindow(QMainWindow):
         return True
 
     def retry_connection(self):
-        found = LocalApi.discover(self.api_port)
+        """重新发现并附着本机服务。**网络部分全部在 worker 线程里跑。**
+
+        这段以前整个在 GUI 线程上：一次 `discover`（闸门预算 2.5s + 身份窗口
+        7s，最坏 9.5s）+ 一次 `/api/overview`（`_request` 默认 30 秒）。慢端口
+        或冷 overview 就把界面冻住半分钟，而它恰好是按钮、`QTimer(3500)` 和
+        `_discovery_done` 都会走到的常路。现在主线程只负责派发和贴结果。
+        """
+        if getattr(self, "_closing", False):
+            return  # 关窗后不许再起一次探测
+        worker = getattr(self, "_retry_worker", None)
+        if worker is not None and worker.isRunning():
+            return  # 已经有一次在跑，别叠（QTimer 与按钮会同时到）
+        worker = ApiThread(lambda: self._probe_local_service(self.api_port))
+        self._retry_worker = worker
+        worker.result.connect(self._retry_done)
+        worker.failed.connect(self._retry_failed)
+        worker.start()
+
+    @staticmethod
+    def _probe_local_service(first_port: int) -> dict:
+        """worker 体：快速筛选 → 一次身份核对 → 取一次业务 overview。
+
+        只做一次身份核对（`discover` 内部就是「闸门 + overview 的 version/build」），
+        过了之后才读业务 overview，两个阶段各自有上限。
+        """
+        found = LocalApi.discover(first_port, budget=LocalApi.PROBE_BUDGET,
+                                  identity=LocalApi.IDENTITY_TIMEOUT)
+        if found is None:
+            return {"found": None, "overview": {}}
+        try:
+            overview = found.get("/api/overview", timeout=LocalApi.IDENTITY_TIMEOUT)
+        except ApiError:
+            overview = {}
+        return {"found": found, "overview": overview if isinstance(overview, dict) else {}}
+
+    def _retry_done(self, result):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的结果：不许停 daemon、不许改界面
+        found = (result or {}).get("found")
         if found is None:
             self.offline_detail.setText("仍未发现 flixcli 服务。确认 flixd 已启动后重试。")
             self.start_daemon_button.setEnabled(True)
             return
-        # A daemon parked on 18991 while 8891 is free cannot receive official
-        # Flix traffic (that client is hard-wired to 8891). Move it back once
-        # per GUI session; if 8891 stays busy, keep the working daemon.
-        try:
-            overview = found.get("/api/overview")
-        except ApiError:
-            overview = {}
+        overview = (result or {}).get("overview") or {}
         device_port = 0
         if isinstance(overview, dict):
             device_port = int((overview.get("self") or {}).get("port") or 0)
+        # A daemon parked on 18991 while 8891 is free cannot receive official
+        # Flix traffic (that client is hard-wired to 8891). Move it back once
+        # per GUI session; if 8891 stays busy, keep the working daemon.
         if self._heal_device_port(device_port):
             return
         self.api = found
@@ -1916,6 +2239,12 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage(f"已连接本机服务 :{self.api_port}")
         self.refresh()
+
+    def _retry_failed(self, detail):
+        if getattr(self, "_closing", False):
+            return
+        self.offline_detail.setText(f"连接本机服务失败：{detail}（可重试）")
+        self.start_daemon_button.setEnabled(True)
 
     def _build_header(self):
         header = QFrame()
@@ -2340,7 +2669,7 @@ class MainWindow(QMainWindow):
             return load_config(store)
 
     def _refresh_model_status(self, live: bool = True):
-        from .model_gateway import lan_urls_named, port_open
+        from .model_gateway import phone_urls_named, port_open
         running_thread = getattr(self, "_model_stats_thread", None)
         if live and running_thread is not None and running_thread.isRunning():
             # Replacing a running QThread drops its last Python reference and
@@ -2348,8 +2677,9 @@ class MainWindow(QMainWindow):
             return
         cfg = self._model_cfg()
         token = cfg.get("token") or "（未生成，开启后生成）"
-        named = lan_urls_named(cfg["port"])
-        primary = named[0] if named else {"url": "", "interface": ""}
+        named = phone_urls_named(cfg["port"])
+        primary = named[0] if named else {
+            "url": "没有手机可访问的局域网地址", "interface": ""}
         urls = primary["url"]
         if primary.get("interface"):
             urls += f"（{primary['interface']}）"
@@ -2519,9 +2849,13 @@ class MainWindow(QMainWindow):
         phone told to use them answered 503. Short names are what a person
         types, full ids are what the wire needs, so both stay available.
         """
-        from .model_gateway import cached_models, lan_urls
+        from .model_gateway import cached_models, phone_urls
         cfg = self._model_cfg()
-        url = lan_urls(cfg["port"])[0]
+        urls = phone_urls(cfg["port"])
+        if not urls:
+            self.model_status.setText("没有可供手机访问的局域网地址")
+            return
+        url = urls[0]
         try:
             with self._model_store() as store:
                 rows = cached_models(store)
@@ -2547,6 +2881,8 @@ class MainWindow(QMainWindow):
         thread.start()
 
     def _copy_model_text(self, url: str, token: str, rows: list) -> None:
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         lines = ["协议：Anthropic Messages，或 OpenAI（只支持 OpenAI 的客户端选它，"
                  "Base URL 填同一个地址）",
                  f"Base URL：{url}",
@@ -2925,6 +3261,8 @@ class MainWindow(QMainWindow):
         self._update_worker.start()
 
     def apply_update_check(self, info: dict, *, silent: bool = False):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         self._update_info = info
         self.check_update_button.setEnabled(True)
         latest = info.get("latest") or "未知"
@@ -2993,6 +3331,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"新版本 {latest} 已就绪", 6000)
 
     def fail_update_prefetch(self, detail: str):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         self._update_ready = False
         # Keep the action available: install_update downloads again and
         # reports the real failure on the settings page.
@@ -3285,6 +3625,8 @@ class MainWindow(QMainWindow):
         self.scan_worker.start()
 
     def _scan_done(self, result) -> None:
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         found = result.get("found") if isinstance(result, dict) else None
         if found:
             self.statusBar().showMessage(f"扫描发现 {len(found)} 台设备", 5000)
@@ -3294,6 +3636,8 @@ class MainWindow(QMainWindow):
 
     def refresh(self):
         self._sync_contrast_state()
+        if getattr(self, "_closing", False):
+            return  # 正在关窗：排队的结果/失败不许再拉一次轮询
         if getattr(self, "offline_mode", False):
             return  # offline page waits for an explicit retry
         if self.worker and self.worker.isRunning():
@@ -3304,6 +3648,8 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def apply_overview(self, payload: dict):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         self.payload = payload
         self.self_id = (payload.get("self") or {}).get("id", "")
         self_port = int((payload.get("self") or {}).get("port") or 0)
@@ -3329,6 +3675,7 @@ class MainWindow(QMainWindow):
         if (payload.get("self") or {}).get("port") not in (None, 8891):
             self.settings_text.setText(
                 self.settings_text.text() + "\n⚠ 未占用 8891，官方 Flix 互通不可用")
+        self._apply_port_state(payload.get("ports"))
         self.populate_sidebar()
         self.populate_transfers()
         self.populate_adb()
@@ -3340,12 +3687,82 @@ class MainWindow(QMainWindow):
             self.render_current(activate=False)
         self.statusBar().showMessage("最后更新 " + datetime.now().strftime("%H:%M:%S"))
 
+    def _apply_port_state(self, ports) -> None:
+        """把 `/api/overview` 的 `ports.device` 反映到状态栏常驻提示上。
+
+        三态，缺一不可：
+
+        1. 降级（`in_use_foreign` / `check_failed`，即 `degraded=True`）：端口
+           被占，入站不可达，必须一直看得见；
+        2. 诊断未知（非降级，但带 `probe_error` / `diagnostic="refresh-pending"`）：
+           最后一次真实结论可能是好的，但**这次的数据是旧的、刷新还在失败**。
+           daemon 侧（`desktop_api._stale_port_block`）已经明确把这种情形叫
+           「假绿」：只清徽标等于告诉用户「一切正常」，而实情是「不知道」；
+        3. 其余（有正常结论、无诊断）：必须**清掉** —— 只加不清的话，用户一旦
+           见过提示，就再也分不清现在到底还坏不坏。
+
+        第 2 态**不**置 `degraded`、**不**提占用者：诊断坏了和端口被占是两件事。
+        文案与 `flix self`（`cli.cmd_self`）保持一致，只加「仅发送模式」这个结果，
+        因为 GUI 用户不需要读 daemon 日志才知道自己能干什么。
+        旧版 daemon 的 overview 里没有 `ports`，按「无降级信息」处理，不报警。
+        """
+        badge = getattr(self, "port_badge", None)
+        if badge is None:
+            return
+        state = (ports or {}).get("device") if isinstance(ports, dict) else None
+        if not isinstance(state, dict):
+            state = {}
+        try:
+            port = int(state.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not port:
+            from . import DEVICE_PORT
+            port = DEVICE_PORT
+        probe_error = str(state.get("probe_error") or "").strip()
+        if not state.get("degraded"):
+            if probe_error or state.get("diagnostic") == "refresh-pending":
+                # 「不知道」也是要说的状态：沿用同一个徽标，靠文案区分。
+                if probe_error:
+                    badge.setText(f"设备通道 {port} 诊断失败")
+                    badge.setToolTip(
+                        f"上次探测失败：{probe_error}\n"
+                        '端口当前状态未知（不是"可用"，也不是"被占用"）。')
+                else:
+                    badge.setText(f"设备通道 {port} 核对中")
+                    badge.setToolTip(
+                        f"正在重新核对设备通道 {port}，稍后自动更新。")
+                badge.setVisible(True)
+                return
+            badge.clear()
+            badge.setToolTip("")
+            badge.setVisible(False)
+            return
+        name = str(state.get("owner_name") or "").strip().lower()
+        # 占用者像谁决定提示怎么写：只说「被占用」用户不知道该关哪个窗口。
+        if "flix" in name and "relaydesk" not in name:
+            text = f"设备通道 {port} 被官方 Flix 占用 · 仅发送模式"
+        elif "relaydesk" in name:
+            text = f"设备通道 {port} 被另一个 RelayDesk 占用 · 仅发送模式"
+        else:
+            text = f"设备通道 {port} 被占用 · 仅发送模式"
+        owner = str(state.get("owner_name") or "").strip()
+        pid = state.get("owner_pid")
+        badge.setText(text)
+        badge.setToolTip(
+            f"占用者：{owner or '未知进程'}(pid {pid or '?'})\n"
+            "入站消息/文件不可达，只能主动发现与发送。\n"
+            "腾出端口后重启 serve 才能恢复双向互通。")
+        badge.setVisible(True)
+
     def maybe_prompt_pair_requests(self, pending: list) -> None:
         """Operator confirmation for a phone-initiated pair (one tap on phone).
 
         The daemon holds the peer's /intent until this dialog answers; the
         poll interval is shorter than the 30 s server-side timeout.
         """
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         if not pending:
             self._pair_dialog_fp = None
             return
@@ -4332,12 +4749,17 @@ class MainWindow(QMainWindow):
             data = self.api.get("/api/pair-link") or {}
             link = data.get("link") or ""
             model = data.get("model")
+            token_in_qr = bool(model and model.get("base"))
         except ApiError:
             data = {}
         if not link:
             # An older daemon has no /api/pair-link. Still show something
             # scannable instead of an error, and say why it is different.
             link = pair_text(self._model_cfg())
+            token_in_qr = "?token=" in link
+            if not link:
+                toast_hint(self, "没有可用的配对链接或手机可访问的局域网地址")
+                return
             fallback_note = ("当前连接的本机服务版本较旧：这是模型网关地址码，"
                              "不是配对码。退出并重开 RelayDesk 后再生成即可。")
         try:
@@ -4356,6 +4778,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(image)
         if fallback_note:
             model_text = fallback_note
+        elif model and not model.get("base"):
+            model_text = "模型共享已开启，但没有检测到手机可访问的局域网地址"
         elif model and not model.get("listening"):
             model_text = f"模型网关已开启但未监听：{model['base']}（先启动模型共享）"
         elif model:
@@ -4364,7 +4788,7 @@ class MainWindow(QMainWindow):
             model_text = "模型共享未开启：这次只配对；开启模型共享后重新扫码即可下发地址与令牌"
         tip = QLabel("手机打开 RelayDesk → 扫码添加设备\n" + model_text +
                      ("\n⚠ 这张码含模型令牌，等同密码：勿拍照、勿转发；泄露后点「重置令牌」"
-                      if model else ""))
+                      if token_in_qr else ""))
         tip.setWordWrap(True)
         layout.addWidget(tip)
         done = QPushButton("完成")
@@ -4598,6 +5022,8 @@ class MainWindow(QMainWindow):
         self.action_worker.start()
 
     def action_done(self, result, on_success):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的排队结果：不许再弹框/停 daemon/改界面
         if isinstance(result, dict) and result.get("ok") is False:
             self.statusBar().showMessage(result.get("detail") or result.get("error", "操作失败"))
             return
@@ -4607,6 +5033,10 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def fail(self, detail):
+        # 关窗之后到达的失败信号（排队连接 + 慢请求）不许再起探测线程：
+        # 那时窗口正在销毁，新线程一起来就没人收了。
+        if getattr(self, "_closing", False):
+            return
         self.connection_dot.setProperty("online", False)
         self.connection_dot.style().unpolish(self.connection_dot)
         self.connection_dot.style().polish(self.connection_dot)
@@ -4620,6 +5050,8 @@ class MainWindow(QMainWindow):
         self._discovery_worker.start()
 
     def _discovery_done(self, found):
+        if getattr(self, "_closing", False):
+            return  # 关窗后才到的探测结果：既不复用也不自动拉起 daemon
         if found is not None:
             self.api = found
             self.api_port = int(found.base.rsplit(":", 1)[-1])
@@ -4769,13 +5201,10 @@ def main(argv: list[str] | None = None, *, api_port: int = 8898) -> int:
     # Qt aborts (SIGABRT "QThread: Destroyed while thread is still running")
     # when an interpreter-teardown destroys a QThread wrapper that is still
     # alive — quitting during the launch update check hit exactly that.
-    # Join what we can, then leave without running those destructors.
-    for worker in window.live_threads():
-        try:
-            worker.quit()
-            worker.wait(2000)
-        except Exception:  # noqa: BLE001 - teardown must not throw
-            pass
+    # Join what we can within ONE shared deadline (per-thread waits used to add
+    # up to tens of seconds), then leave without running those destructors.
+    _join_threads_bounded(window.live_threads(), budget=2.0)
+    _join_threads_bounded(list(_LINGERING_WORKERS), budget=1.0)
     # 无控制台启动（pythonw / --noconsole）时 sys.stdout 是 None，
     # 这里以前只吞 OSError，于是退出时抛 AttributeError 崩在最后一帧。
     # flush_quietly 同时容忍 None 与任意异常（退出路径绝不能再抛）。

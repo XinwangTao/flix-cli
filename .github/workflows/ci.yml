@@ -12,6 +12,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # 护栏：跑飞/挂死的用例不许把 runner 拖到 GitHub 的 6 小时上限。
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -35,3 +37,54 @@ jobs:
       # GUI 单测在未装 PySide6 时会自行 SkipTest。
       - name: Unit tests
         run: pytest tests -q --ignore=tests/e2e.py
+
+      # 文档里写的数字必须和代码默认值一致（v2.10.0）。
+      # 这里只接 check_docs：它纯读 README + ast 解析 src，平台无关，本机与
+      # CI 同一条命令。其余 scripts/check_*.py 校验的是 Windows 风格的路径与
+      # 命令引用（虽然带 SKIP_HINTS 会跳过 C:\ 之类），但**没有在 Linux runner
+      # 上实测过**，先不接，避免把未验证的东西变成红的门禁。
+      - name: Docs match code defaults
+        run: python tools/check_docs.py
+
+  # GUI 是本项目的 Windows 一等公民，而上面那个 job 跑在 Linux 上、只装基础
+  # 依赖：`tests/test_gui_*.py` 在没装 PySide6 时会整模块 SkipTest，等于 GUI
+  # 一行都没覆盖。这里补一条真正会执行 GUI 单测的 Windows job。
+  #
+  # 边界：
+  # - offscreen 平台，不创建真实窗口、不连本机 daemon、不碰 8891：GUI 单测
+  #   自己在模块里 scoped patch 掉 discover/守护进程启动。
+  # - 用目录 glob 收集全部 `tests/test_gui_*.py`，不写死清单：新增模块自动进闸。
+  #   2026-12-15 本机（Windows / Py3.13 / PySide6 6.9.1）13 个文件联合跑
+  #   181 passed, exit 0；此前 adaptive/copy/navigation/theme 各自在解释器退出
+  #   阶段 abort（"QThread: Destroyed while thread is still running"，exit
+  #   0xC0000409），已由各自的 worker join 收尾修好，不是靠排除文件换来的绿。
+  gui:
+    name: gui-offscreen (windows, py3.12)
+    runs-on: windows-latest
+    # 护栏用 job timeout，不引入 pytest-timeout 依赖（没有计时断言需要它）。
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install (GUI extra)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[gui]"
+          pip install pytest
+
+      - name: GUI tests (offscreen)
+        shell: pwsh
+        run: |
+          # 目录 glob 而不是写死文件名：以后新增 test_gui_*.py 自动纳入门禁。
+          $files = @(Get-ChildItem -Path tests -Filter 'test_gui_*.py' |
+                     ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw '没有找到任何 tests/test_gui_*.py' }
+          Write-Host ("收集到 {0} 个 GUI 测试文件" -f $files.Count)
+          python -m pytest -q $files

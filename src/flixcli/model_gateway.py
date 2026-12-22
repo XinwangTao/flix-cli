@@ -892,6 +892,84 @@ def _cached_adapter_ipv4s() -> list[str]:
     return ips
 
 
+_PRIVATE_PROFILE_CACHE: dict[str, object] = {"at": 0.0, "ips": []}
+_PRIVATE_PROFILE_REFRESHING = False
+
+
+def _query_private_profile_ipv4s() -> None:
+    global _PRIVATE_PROFILE_REFRESHING
+    try:
+        script = (
+            "Get-NetConnectionProfile -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.NetworkCategory -eq 'Private' } | "
+            "ForEach-Object { Get-NetIPAddress -InterfaceIndex $_.InterfaceIndex "
+            "-AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+            "Select-Object -ExpandProperty IPAddress }"
+        )
+        text = procutil.capture_text(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            timeout=3.0)
+        import ipaddress
+
+        ips = []
+        for value in text.splitlines():
+            ip = value.strip()
+            try:
+                address = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if (address.version == 4 and not address.is_loopback
+                    and not address.is_link_local and ip not in ips):
+                ips.append(ip)
+        _PRIVATE_PROFILE_CACHE["at"] = time.monotonic()
+        _PRIVATE_PROFILE_CACHE["ips"] = ips
+    finally:
+        _PRIVATE_PROFILE_REFRESHING = False
+
+
+def _private_profile_ipv4s() -> list[str]:
+    """Cached Windows IPv4s on Private networks, refreshed off the caller."""
+    global _PRIVATE_PROFILE_REFRESHING
+    if not sys.platform.startswith("win"):
+        return []
+    now = time.monotonic()
+    cached = list(_PRIVATE_PROFILE_CACHE["ips"])
+    if now - float(_PRIVATE_PROFILE_CACHE["at"] or 0) < _URL_TTL:
+        return cached
+    if not _PRIVATE_PROFILE_REFRESHING:
+        _PRIVATE_PROFILE_REFRESHING = True
+        import threading
+        threading.Thread(target=_query_private_profile_ipv4s,
+                         name="flix-private-profile", daemon=True).start()
+    return cached
+
+
+def _is_phone_url(url: str) -> bool:
+    """A phone endpoint must not resolve to the host's loopback interface."""
+    host = (urlsplit(url).hostname or "").strip("[]")
+    if not host or host.lower() == "localhost":
+        return False
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (address.version == 4 and not address.is_loopback
+            and not address.is_link_local and not address.is_unspecified
+            and not address.is_multicast and not address.is_reserved)
+
+
+def phone_urls(port: int) -> list[str]:
+    """Usable non-loopback gateway URLs to share with phones."""
+    return [url for url in lan_urls(port) if _is_phone_url(url)]
+
+
+def phone_urls_named(port: int) -> list[dict]:
+    """Phone-usable LAN URLs with their adapter names."""
+    return [row for row in lan_urls_named(port) if _is_phone_url(row["url"])]
+
+
 def lan_urls(port: int, fresh: bool = False) -> list[str]:
     """Every private IPv4 this host could answer on, primary interface first.
 
@@ -901,10 +979,18 @@ def lan_urls(port: int, fresh: bool = False) -> list[str]:
     from . import default_iface_ip
 
     ordered: list[str] = []
-    primary = default_iface_ip()
-    if primary:
-        ordered.append(primary)
     ips = _adapter_ipv4s() if fresh else _cached_adapter_ipv4s()
+    # The multicast interface and phone reachability are different concerns.
+    # In particular, the multicast route can point at a Public Ethernet NIC
+    # while the phone is on a Private Wi-Fi network whose firewall allows the
+    # model-gateway port.
+    if sys.platform.startswith("win"):
+        available = set(ips)
+        ordered.extend(ip for ip in _private_profile_ipv4s()
+                       if ip in available)
+    primary = default_iface_ip()
+    if primary and primary not in ordered:
+        ordered.append(primary)
     for ip in ips:
         if ip not in ordered:
             ordered.append(ip)
@@ -932,7 +1018,8 @@ def share_info(store) -> dict | None:
     cfg = load_config(store)
     if not cfg.get("enabled"):
         return None
-    info = {"base": lan_urls(cfg["port"])[0], "token": cfg["token"],
+    urls = phone_urls(cfg["port"])
+    info = {"base": urls[0] if urls else "", "token": cfg["token"],
             "port": cfg["port"]}
     # Enabled but not listening is a real state (crashed or still starting);
     # say so instead of handing out a dead endpoint. A connection check first
@@ -3115,8 +3202,12 @@ def qr_png(text: str, scale: int = 6) -> bytes:
 
 def pair_text(cfg: dict) -> str:
     """What the QR encodes: open the usage card, token included."""
-    base = lan_urls(cfg["port"])[0]
-    return f"{base}/?token={quote(cfg['token'])}"
+    if not cfg.get("enabled"):
+        return ""
+    urls = phone_urls(cfg["port"])
+    if not urls:
+        return ""
+    return f"{urls[0]}/?token={quote(cfg['token'])}"
 
 
 def _catalog_for(cfg: dict) -> dict:
@@ -3189,6 +3280,9 @@ def status_payload(store) -> dict:
         models = len(catalog.get("ids") or [])
     routes = live.get("routes") if listening else None
     prefixes = live.get("relay_prefixes") if listening else None
+    urls = phone_urls(cfg["port"])
+    named = [row for row in lan_urls_named(cfg["port"])
+             if _is_phone_url(row["url"])]
     return {"ok": True, "enabled": bool(cfg["enabled"]), "port": cfg["port"],
             "upstream": cfg["upstream"], "token": cfg["token"],
             "max_body_mb": cfg["max_body_mb"],
@@ -3199,8 +3293,8 @@ def status_payload(store) -> dict:
             "queue_wait_s": cfg.get("queue_wait_s"),
             "unauthorized": bool(live.get("unauthorized")),
             "allow_remote_upstream": cfg["allow_remote_upstream"],
-            "urls": lan_urls(cfg["port"]), "pair": pair_text(cfg),
-            "urls_named": lan_urls_named(cfg["port"]),
+            "urls": urls, "pair": pair_text(cfg),
+            "urls_named": named,
             "models": models,
             "model_ids": (catalog.get("ids") or [])[:40],
             "routes": routes if routes is not None else route_health(),

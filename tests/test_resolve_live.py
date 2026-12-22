@@ -194,6 +194,24 @@ class AdvertisedPortTests(unittest.TestCase):
         self.assertTrue(urls and urls[0].endswith("/api/overview"),
                         f"探测必须打 /api/overview，不能打 /api/self: {urls}")
 
+    def test_runtime_info_carries_our_daemon_pid_in_cli_process(self):
+        """``flix self`` 是另一进程；本机 daemon 的 pid 要随真实设备端口返回。"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLIX_DEVICE_PORT", None)
+            with mock.patch.object(
+                    routing, "_local_api_identity",
+                    side_effect=lambda port, timeout=0.25:
+                    (28991, 4321) if port == 18998 else (0, 0)):
+                self.assertEqual(routing.local_runtime_info(), (28991, 4321))
+
+    def test_runtime_info_falls_back_when_no_daemon_answers(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLIX_DEVICE_PORT", None)
+            with mock.patch.object(routing, "_local_api_identity",
+                                   return_value=(0, 0)):
+                self.assertEqual(routing.local_runtime_info(),
+                                 (routing.DEVICE_PORT, 0))
+
     def test_resolve_live_reports_the_real_port_to_the_peer(self):
         self.store.upsert_device(OLD_FP, alias="peer", port=8891,
                                  ip="10.0.0.9")

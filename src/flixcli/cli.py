@@ -854,11 +854,14 @@ def cmd_qrcode(args) -> int:
             if args.with_model:
                 from .model_gateway import share_info
                 model = share_info(store)
-                if model and model.get("listening"):
+                if model and model.get("base") and model.get("listening"):
                     out["note"] = "扫码即配对并写入模型网关地址与令牌"
-                elif model:
-                    out["note"] = ("模型共享已开启但未在监听：二维码仍带上地址与令牌，"
+                elif model and model.get("base"):
+                    out["note"] = ("模型共享已开启但未在监听：二维码带上地址与令牌，"
                                    "请先在本机启动模型共享再让手机使用")
+                elif model:
+                    out["note"] = ("模型共享已开启但未检测到手机可访问的局域网地址；"
+                                   "二维码只含配对信息")
                 else:
                     out["note"] = ("模型共享未开启：二维码只含配对信息；"
                                    "先运行 flix models start 再生成")
@@ -876,9 +879,13 @@ def cmd_qrcode(args) -> int:
                 f"rd_secret={qr_secret}"
             out["secretOrigin"] = "qr"
             if model:
-                out["model"] = model
-                out["warning"] = ("二维码含配对密钥与模型令牌，等同密码：勿截图转发；"
-                                  "泄露后运行 flix models token --reset 并重新配对")
+                out["model"] = {
+                    key: value for key, value in model.items()
+                    if key != "token" or model.get("base")
+                }
+                if model.get("base"):
+                    out["warning"] = ("二维码含配对密钥与模型令牌，等同密码：勿截图转发；"
+                                      "泄露后运行 flix models token --reset 并重新配对")
         emit(out, args.json)
         return 0
     finally:
@@ -886,14 +893,46 @@ def cmd_qrcode(args) -> int:
 
 
 def cmd_self(args) -> int:
+    from .bindcheck import check_port
+    from .routing import local_runtime_info
+
     store = Store()
     try:
         ident = load_or_create_identity(store)
-        emit({"fingerprint": ident["fingerprint"], "alias": ident["alias"],
-              "deviceModel": ident.get("deviceModel"), "os": ident.get("os"),
-              "appDir": str(APP_DIR),
-              "identitySource": ident.get("adopted_from") or "canonical",
-              "version": __version__}, args.json)
+        # v2.10.0 (R3)：设备通道端口被谁占着，必须一眼看得见。
+        # 8891 被官方 Flix 或另一份 RelayDesk 拿走时，我们只能「只发 announce +
+        # 主动扫描」，入站 /bubble、/file、/intent 全不可达 —— 旧版只往 stderr
+        # 打一行，用户看到的现象是「设备时有时无」却查不出原因。
+        # CLI 是独立进程：监听者是另一个 PID 的 serve/flixd 时，它仍是**本机
+        # 自己的 daemon**。从 /api/overview 取真实端口和 pid，不能只把
+        # os.getpid() 当自己，否则正常运行的 daemon 会被误报成外国占用。
+        port, own_pid = local_runtime_info()
+        port_state = check_port(port, self_pids={own_pid} if own_pid else None)
+        payload = {"fingerprint": ident["fingerprint"], "alias": ident["alias"],
+                   "deviceModel": ident.get("deviceModel"), "os": ident.get("os"),
+                   "appDir": str(APP_DIR),
+                   "identitySource": ident.get("adopted_from") or "canonical",
+                   "version": __version__,
+                   "devicePort": port_state}
+        emit(payload, args.json)
+        if not args.json and port_state.get("degraded"):
+            owner = (f"{port_state.get('owner_name') or '未知进程'}"
+                     f"(pid {port_state.get('owner_pid') or '?'})")
+            # 最常见的两种情况都给出可操作提示：官方 Flix 客户端，或用户自己
+            # 另一个 RelayDesk 实例（GUI 自启的 serve / 旧版本目录里的 exe）。
+            # 只说「被占用」没用 —— 用户根本不知道该去关哪个窗口。
+            name = str(port_state.get("owner_name") or "").lower()
+            if "flix" in name and "relaydesk" not in name:
+                hint = "这是官方 Flix 客户端；两者不能同时占用设备通道端口。"
+            elif "relaydesk" in name:
+                hint = "这是另一个 RelayDesk 实例（可能是已运行的 GUI 或旧版本目录里的 exe）。"
+            else:
+                hint = ""
+            print(f"\n⚠ 设备通道端口 {port_state.get('port', port)} 被 {owner} 占用："
+                  f"入站消息/文件不可达，只能主动发现与发送。")
+            if hint:
+                print(f"  {hint}")
+            print("  腾出该端口后重启 serve 才能恢复双向互通。")
     finally:
         store.close()
     return 0
@@ -1461,7 +1500,7 @@ async def cmd_serve(args) -> int:
 
 def cmd_models(args) -> int:
     """LAN model gateway: phones talk Anthropic Messages, cc-switch does the rest."""
-    from .model_gateway import (lan_urls, load_config, models_list,
+    from .model_gateway import (phone_urls, load_config, models_list,
                                 reset_token, run_gateway, save_config,
                                 status_payload)
     action = getattr(args, "action", None) or "status"
@@ -1511,7 +1550,7 @@ def cmd_models(args) -> int:
             print(json.dumps({"ok": True, "port": cfg["port"],
                               "upstream": cfg["upstream"],
                               "token": cfg["token"],
-                              "urls": lan_urls(cfg["port"])},
+                              "urls": phone_urls(cfg["port"])},
                              ensure_ascii=False, indent=1), flush=True)
         # `models start` 是**前台常驻**（Ctrl+C 结束），不是卡住。用户第一次跑
         # 很容易以为它挂了：先明确说一句，并给出「想要后台托管该走哪条路」。
@@ -1563,8 +1602,10 @@ def cmd_models(args) -> int:
                     f"{row['url']}"
                     + (f"（{row['interface']}）" if row.get("interface") else "")
                     for row in named))
-            else:
+            elif payload["urls"]:
                 print(f"地址: {', '.join(payload['urls'])}")
+            else:
+                print("地址: 没有手机可访问的局域网地址")
             print(f"令牌: {payload['token']}")
             print("协议: Anthropic Messages（/v1/messages）+ OpenAI 兼容"
                   "（/v1/chat/completions，手机端多数客户端用这个）")
@@ -1818,7 +1859,7 @@ def _models_doctor(store, args) -> int:
     import socket
     import time
 
-    from .model_gateway import (lan_urls_named, load_config, probe,
+    from .model_gateway import (phone_urls_named, load_config, probe,
                                 route_health, relay_prefix_health)
 
     checks: list[dict] = []
@@ -2034,11 +2075,12 @@ def _models_doctor(store, args) -> int:
         add("OpenAI 补全", None, "跳过（网关未运行或没有可用模型）")
 
     # 6. 手机侧：给一段可以直接照抄进手机 App 的配置
-    named = lan_urls_named(port)
-    base = named[0]["url"] if named else f"http://127.0.0.1:{port}"
+    named = phone_urls_named(port)
+    base = named[0]["url"] if named else ""
     add("手机地址", bool(named),
         "、".join(f"{r['url']}" + (f"（{r['interface']}）"
-                                  if r.get("interface") else "") for r in named))
+                                  if r.get("interface") else "") for r in named),
+        "确认网卡已连接到允许手机访问的局域网")
     hint_model = model or "glm-5.3-flash"
     phone_config = {
         "protocol_anthropic": "Anthropic Messages",
@@ -2048,9 +2090,11 @@ def _models_doctor(store, args) -> int:
         "model": hint_model,
         "chat_path": "/v1/messages",
         "openai_path": "/v1/chat/completions",
-        "self_test": f"{base}/?token={cfg['token']}",
+        "self_test": f"{base}/?token={cfg['token']}" if base else "",
     }
-    add("手机配置", True, f"{base}（{hint_model}）")
+    add("手机配置", bool(base), f"{base}（{hint_model}）" if base
+        else "没有可供手机访问的地址",
+        "确认网卡已连接到允许手机访问的局域网" if not base else "")
 
     failed = [c for c in checks if c["ok"] is False]
     if getattr(args, "json", False):
@@ -2063,12 +2107,14 @@ def _models_doctor(store, args) -> int:
             if check["hint"] and check["ok"] is not True:
                 print(f"         建议: {check['hint']}")
         print()
-        if live.get("listening") and cfg.get("enabled"):
+        if live.get("listening") and cfg.get("enabled") and base:
             print("手机端照抄这段（协议选 Anthropic；只支持 OpenAI 的 App 选 OpenAI 兼容）：")
             print(f"  Base URL : {phone_config['base_url']}")
             print(f"  API Key  : {phone_config['api_key']}")
             print(f"  模型      : {phone_config['model']}")
             print(f"  自检页    : {phone_config['self_test']}")
+        elif not base:
+            print("手机端配置暂不可用：没有检测到可供手机访问的局域网地址。")
         else:
             # 别把用不了的令牌递给用户照抄：网关没跑或共享关着时，这些配置用不上。
             why = "共享已关闭" if not cfg.get("enabled") else "网关没在跑"

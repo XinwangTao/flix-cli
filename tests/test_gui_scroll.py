@@ -5,9 +5,12 @@ where the reader put it (new messages only raise the "new messages" pill).
 """
 from __future__ import annotations
 
+import contextlib
+import inspect
 import os
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -24,11 +27,68 @@ import flixcli.gui as gui  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
 
-# Isolate the window from any daemon running on the host: discovery would find
-# it and asynchronously replace the fake payload in the middle of an assertion.
-gui.LocalApi.discover = staticmethod(lambda port=0: None)
-gui.MainWindow.start_local_daemon = lambda self: None
-gui.MainWindow._discovery_done = lambda self, found: None
+
+@contextlib.contextmanager
+def isolated_daemon():
+    """Isolate the window from any daemon on the host, for one test only.
+
+    Discovery would find it and asynchronously replace the fake payload in the
+    middle of an assertion. Installed at import time this stub outlived the
+    module (pytest imports every test module during collection), so the real
+    `LocalApi.discover` unit tests got a lambda without their keywords.
+    """
+    with mock.patch.object(gui.LocalApi, "discover",
+                           mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "start_local_daemon",
+                              mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "_discovery_done",
+                              mock.Mock(return_value=None)):
+        yield
+
+
+def _hooked_attributes():
+    return ((gui.LocalApi, "discover"),
+            (gui.MainWindow, "start_local_daemon"),
+            (gui.MainWindow, "_discovery_done"))
+
+
+_REAL_HOOKS: dict[tuple, object] = {}
+
+
+def setUpModule():
+    """Snapshot the real hooks as *descriptors*, before anything can stub them."""
+    for owner, name in _hooked_attributes():
+        _REAL_HOOKS[(owner, name)] = owner.__dict__.get(name)
+
+
+def tearDownModule():
+    """Put every hook back exactly as it was declared, whatever a test did.
+
+    The per-test context manager already restores on its own; this is the
+    safety net for a test that dies mid-`setUp` (then no context exits) and it
+    deliberately re-uses the raw `__dict__` entry: assigning the *unwrapped*
+    function would demote `classmethod` to an instance method, so the next
+    module's `discover(port, timeout=...)` would get `cls` as `port`.
+    """
+    for (owner, name), original in _REAL_HOOKS.items():
+        if original is not None:
+            setattr(owner, name, original)
+
+
+def join_workers(window) -> None:
+    """Join the workers this test owns before Qt tears its wrappers down.
+
+    A QThread wrapper destroyed while `run()` is still alive is SIGABRT
+    ("QThread: Destroyed while thread is still running"), so close-then-join,
+    bounded so a wedged worker cannot hang the suite forever.
+    """
+    for worker in window.live_threads():
+        try:
+            if worker.isRunning():
+                worker.quit()
+                worker.wait(5000)
+        except RuntimeError:  # already deleted by Qt
+            pass
 
 ME = "fp-me"
 PEER = "fp-peer"
@@ -96,11 +156,13 @@ def make_window() -> gui.MainWindow:
 
 class ScrollPolicyTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_daemon())
         self.window = make_window()
         self.bar = self.window.timeline.verticalScrollBar()
 
     def tearDown(self):
         self.window.close()
+        join_workers(self.window)
 
     def assert_at_tail(self):
         self.assertGreater(self.bar.maximum(), 0)
@@ -265,6 +327,31 @@ class ScrollPolicyTests(unittest.TestCase):
             f"anchor={anchor_key} y={widget.y()} value={self.bar.value()} "
             f"max={self.bar.maximum()} follow={self.window._follow_tail} "
             f"user={self.window._user_scrolled}")
+
+
+class IsolationHygieneTests(unittest.TestCase):
+    """The stub must not outlive a test: collection order is not a contract."""
+
+    def test_stub_restores_the_real_discovery_descriptor(self):
+        original = _REAL_HOOKS[(gui.LocalApi, "discover")]
+        with isolated_daemon():
+            self.assertIsNot(gui.LocalApi.__dict__["discover"], original)
+        self.assertIs(gui.LocalApi.__dict__["discover"], original)
+        self.assertIsInstance(gui.LocalApi.__dict__["discover"], classmethod)
+        self.assertTrue(inspect.ismethod(gui.LocalApi.discover))
+        params = inspect.signature(gui.LocalApi.discover).parameters
+        for name in ("first_port", "timeout", "budget", "identity"):
+            self.assertIn(name, params,
+                          f"real discover lost {name!r}: {params}")
+
+    def test_stub_restores_the_daemon_hooks(self):
+        with isolated_daemon():
+            self.assertIsNot(gui.MainWindow.__dict__["start_local_daemon"],
+                             _REAL_HOOKS[(gui.MainWindow, "start_local_daemon")])
+        for owner, name in ((gui.MainWindow, "start_local_daemon"),
+                            (gui.MainWindow, "_discovery_done")):
+            self.assertIs(owner.__dict__.get(name),
+                          _REAL_HOOKS[(owner, name)], name)
 
 
 if __name__ == "__main__":

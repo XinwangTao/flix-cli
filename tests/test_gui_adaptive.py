@@ -7,6 +7,7 @@ able to suspend the translucent material.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import tempfile
 import unittest
@@ -28,9 +29,71 @@ from flixcli import gui
 
 APP = QApplication.instance() or QApplication([])
 
-gui.LocalApi.discover = staticmethod(lambda port=0: None)
-gui.MainWindow.start_local_daemon = lambda self: None
-gui.MainWindow._discovery_done = lambda self, found: None
+
+@contextlib.contextmanager
+def isolated_daemon():
+    """Replace the host's daemon/discovery hooks for one test only.
+
+    Assigning these on the module at import time used to leak into every other
+    GUI test: pytest imports all test modules during collection, so the stub
+    stayed installed and `test_gui_api_discover` (which drives the real
+    `LocalApi.discover`) got a lambda that rejects its keyword arguments.
+    """
+    with mock.patch.object(gui.LocalApi, "discover",
+                           mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "start_local_daemon",
+                              mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "_discovery_done",
+                              mock.Mock(return_value=None)):
+        yield
+
+
+def live_windows() -> list:
+    return [widget for widget in QApplication.allWidgets()
+            if isinstance(widget, gui.MainWindow)]
+
+
+def join_workers(window) -> None:
+    """等本窗口的 API 线程真正退出（与 test_gui_remote 同一套收尾模式）。
+
+    ``closeEvent`` 只给每个 worker 1500ms，而 Windows 上连一个没人监听的
+    端口要先等完 connection-refused（实测 ~2.0s）：那一个 QThread 于是活到
+    解释器退出时才被回收，Qt 直接 abort（"QThread: Destroyed while thread is
+    still running"，exit 0xC0000409）。``run()`` 里没有事件循环，``quit()``
+    不会让它提前结束，只能老实 wait。
+    """
+    for worker in window.live_threads():
+        if worker.isRunning():
+            worker.wait(10_000)
+
+
+def settle_windows(windows=None) -> None:
+    """关窗 → 排空排队信号 → 再把（信号里可能新起的）worker 等掉。
+
+    关窗只是让 closeEvent 停表；排队中的 ``failed`` 信号要到 processEvents
+    才投递，而 ``fail()`` 自己会再起一个 discovery worker。所以不能"关一次
+    就 join 一次"，得循环到没有活着的 worker 为止。
+    """
+    for _ in range(3):
+        windows = live_windows() if windows is None else windows
+        for window in windows:
+            if window.isVisible():
+                window.close()
+        QApplication.processEvents()
+        pending = [worker for window in windows
+                   for worker in window.live_threads() if worker.isRunning()]
+        if not pending:
+            return
+        for worker in pending:
+            worker.wait(10_000)
+
+
+def tearDownModule() -> None:
+    """模块收尾：别把活线程留给解释器退出阶段。"""
+    settle_windows()
+    for window in live_windows():
+        window.deleteLater()
+    QApplication.processEvents()
 
 
 def snapshot():
@@ -41,6 +104,7 @@ def snapshot():
 
 class AdaptiveTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_daemon())
         self._tmp = tempfile.TemporaryDirectory()
         self._patch = mock.patch.object(
             gui, "PREFS_FILE", Path(self._tmp.name) / "prefs.json")
@@ -51,7 +115,7 @@ class AdaptiveTests(unittest.TestCase):
         self.window.show()
 
     def tearDown(self):
-        self.window.close()
+        settle_windows([self.window])
         self.window.deleteLater()
         APP.processEvents()
         self._patch.stop()

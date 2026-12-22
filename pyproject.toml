@@ -1,6 +1,6 @@
 [project]
 name = "flixcli"
-version = "2.9.0"
+version = "2.10.0"
 description = "flixd + flix CLI: interoperable reimplementation of the Flix LAN transport protocol"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -48,3 +48,14 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# 有些用例断言的是绝对墙钟上限（"这次 discover 不超过 0.6s"），在负载高的
+# runner 上会抖。用 marker 标出来即可，断言本身不许放宽：
+#   @pytest.mark.timing   → 本机、空闲机器照跑；CI 若要降噪用 -m "not timing"
+# 已识别、待各自文件 owner 打标：tests/test_scan_connect.py、
+# tests/test_adb_snapshot.py、tests/test_gui_api_discover.py、
+# tests/test_gui_startup_budget.py、tests/test_model_gateway.py 的 timeout 用例。
+markers = [
+    "timing: 断言绝对耗时上限，机器负载敏感；默认执行，可用 -m 'not timing' 排除",
+]

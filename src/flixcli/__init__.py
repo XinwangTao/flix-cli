@@ -289,17 +289,20 @@ def virtual_interfaces() -> list[tuple[str, str]]:
     return out
 
 
-def _gateway_ifindexes() -> set[int]:
-    """Interfaces that own a real default route (nextHop != 0.0.0.0).
+def _default_route_rank() -> list[int]:
+    """ifIndex of every real default route, best route first (metric ascending).
 
-    On a multi-NIC Windows box the first "10." address is not necessarily the
-    LAN: Ethernet 3 here is 10.10.200.41 with no gateway, while the usable LAN
-    is 10.37.73.198/24 behind 10.37.73.254. Pick the one that can actually
-    route off-link. Point-to-point TUN routes usually carry nextHop 0 and are
-    excluded (they are also filtered by _usable).
+    ``_gateway_ifindexes`` can only answer *whether* an interface owns a default
+    route, not *which one is better*: a docked laptop with both Ethernet and
+    Wi-Fi has two of them, and picking the wrong one puts every multicast
+    datagram on a link the peer is not on (issue #4). The route metric is the
+    OS's own answer to that question, so it is the tie-break here.
+
+    Point-to-point TUN routes usually carry nextHop 0 and are excluded (they are
+    also filtered by _usable).
     """
     if sys.platform != "win32":
-        return set()
+        return []
     try:
         import ctypes
         from ctypes import wintypes
@@ -325,17 +328,25 @@ def _gateway_ifindexes() -> set[int]:
         fn = ctypes.windll.iphlpapi.GetIpForwardTable
         size = wintypes.ULONG(0)
         if fn(None, ctypes.byref(size), False) not in (0, 122):
-            return set()
+            return []
         buf = ctypes.create_string_buffer(size.value)
         if fn(buf, ctypes.byref(size), False) != 0:
-            return set()
+            return []
         count = ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD)).contents.value
         rows = ctypes.cast(ctypes.byref(buf, 4), ctypes.POINTER(_Fwd))
-        return {int(rows[i].dwForwardIfIndex) for i in range(count)
-                if rows[i].dwForwardDest == 0
-                and rows[i].dwForwardNextHop != 0}
+        routes = sorted((int(rows[i].dwForwardMetric1),
+                         int(rows[i].dwForwardIfIndex))
+                        for i in range(count)
+                        if rows[i].dwForwardDest == 0
+                        and rows[i].dwForwardNextHop != 0)
     except Exception:  # noqa: BLE001
-        return set()
+        return []
+    return [idx for _metric, idx in routes]
+
+
+def _gateway_ifindexes() -> set[int]:
+    """Interfaces that own a real default route (nextHop != 0.0.0.0)."""
+    return set(_default_route_rank())
 
 
 def _routed_ip() -> str:
@@ -466,14 +477,107 @@ def _pinned_iface_pref() -> str:
 
 _last_iface = ""
 
+# RFC1918 私有网段的「常见度」，只用作路由 metric 相同时的最后一道 tie-break。
+# 顺序即偏好：192.168/16 > 10/8 > 172.16/12；不在 RFC1918 之内的地址排最后。
+# 必须按网段判定：字符串前缀 "172." 会把 172.5.1.1、172.32.0.1 这类非私网地址
+# 误当私网，tie-break 时反而把真正的 172.16/12 挤下去。
+_RFC1918_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+))
+
+
+def _rfc1918_rank(ip: str) -> int:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:  # 非 IPv4 文本：既不是私网，也不能让排序崩掉
+        return len(_RFC1918_NETWORKS)
+    for pos, net in enumerate(_RFC1918_NETWORKS):
+        if addr in net:
+            return pos
+    return len(_RFC1918_NETWORKS)
+
+
+def _iface_rows() -> list[tuple[str, str | None, int | None]]:
+    """[(address, netmask, ifIndex|None)] for every interface, enumeration order.
+
+    Addresses come from one table (``_win_ipv4_table`` / ``_linux_ipv4_table``)
+    while the ifIndex is aligned by address from ``_win_ipv4_rows``: two Win32
+    probes can disagree when an adapter appears or disappears between them, and
+    resolving by address keeps that disagreement down to "no ifIndex" instead of
+    "selected a different address".
+    """
+    index_by_ip: dict[str, int] = {}
+    for ip, _mask, idx in _win_ipv4_rows():
+        index_by_ip.setdefault(ip, idx)
+    rows: list[tuple[str, str | None, int | None]] = [
+        (ip, mask, index_by_ip.get(ip)) for ip, mask in _win_ipv4_table()]
+    if not rows:
+        # Linux/macOS: without this branch non-Windows hosts never had a
+        # candidate list at all, so hysteresis and default-route preference
+        # were dead code there and every call fell back to a bare routed IP.
+        rows = [(ip, mask, None) for ip, mask in _linux_ipv4_table()]
+    return rows
+
+
+def _score_iface_candidates(
+    rows: list[tuple[str, str | None, int | None]],
+    gateways: set[int],
+    virtual_ips: set[str],
+    routed: str,
+    last: str,
+    route_rank: list[int] | tuple[int, ...] = (),
+) -> list[str]:
+    """Rank candidate addresses by "who can actually reach the peer", best first.
+
+    Pure function: it touches no system call and never writes ``_last_iface``,
+    so the selection rules can be pinned offline. Priority, strongest first:
+
+    1. ``last`` - the interface we already announce on, for as long as it is
+       still routable. Re-picking on every poll is what let a Wi-Fi blink hand
+       announce duty to VMware's VMnet1;
+    2. ``routed`` - the source address the OS itself picks for outbound traffic.
+       It comes *from* the default route table, so it outranks "this interface
+       owns some default route";
+    3. interfaces owning a default route, ordered by route metric (``route_rank``);
+    4. everything else usable, in enumeration order.
+    """
+    usable: list[str] = []
+    index_of: dict[str, int | None] = {}
+    for ip, mask, idx in rows:
+        if ip in index_of:  # 同一地址只认第一次出现，避免重复候选
+            continue
+        if not ip or ip in virtual_ips or not _usable(ip, mask):
+            continue
+        index_of[ip] = idx
+        usable.append(ip)
+    if not usable:
+        return []
+    ranked: list[str] = [last] if last in index_of else []
+    if routed in index_of and routed not in ranked:
+        ranked.append(routed)
+    rank: dict[int, int] = {}
+    for pos, idx in enumerate(route_rank):
+        # 同一 ifIndex 可能持有多条默认路由（不同 nextHop/协议），
+        # _default_route_rank 会把它重复列出；只认最好的（最靠前的）位置。
+        rank.setdefault(idx, pos)
+    gateway_ips = [ip for ip in usable
+                   if ip not in ranked and index_of[ip] in gateways]
+    gateway_ips.sort(key=lambda ip: (rank.get(index_of[ip], len(rank)),
+                                     _rfc1918_rank(ip)))
+    ranked.extend(gateway_ips)
+    ranked.extend(ip for ip in usable if ip not in ranked)
+    return ranked
+
 
 def default_iface_ip() -> str:
     """LAN IPv4 to use for multicast join + send, best effort.
 
     ``set_local_ip_override`` / FLIX_MULTICAST_IF / the "multicast_if" pref
-    win. Otherwise prefer an interface that owns a real default route, skipping
-    virtual adapters, and stay there: re-picking on every poll is what let a
-    Wi-Fi blink hand announce duty to VMware's VMnet1.
+    win; otherwise the interface is whatever ``_score_iface_candidates`` ranks
+    first. Keeping the choice sticky is deliberate: a momentary default-route
+    change must not move our announces onto a link no peer shares.
     """
     global _last_iface
     if _local_ip_override:
@@ -484,34 +588,18 @@ def default_iface_ip() -> str:
     pinned = _pinned_iface_pref()
     if pinned:
         return pinned
-    rows = dict(_win_ipv4_table())
-    virtual_ips = {ip for ip, _name in virtual_interfaces()}
-    candidates = [ip for ip, mask in rows.items()
-                  if ip not in virtual_ips and _usable(ip, mask)]
-    # Hysteresis: keep the interface we already announced on for as long as it
-    # still exists, so a momentary default-route change does not move our
-    # announces onto a link no peer shares.
-    if _last_iface in candidates:
-        return _last_iface
-    # Prefer an interface that owns a real default route: on multi-NIC hosts
-    # the first "10." address may sit on an isolated switch with no gateway.
-    gateways = _gateway_ifindexes()
-    gateway_ips = [ip for ip, mask, idx in _win_ipv4_rows()
-                   if idx in gateways and ip in candidates]
     routed = _routed_ip()
-    pick = ""
-    for pool in (gateway_ips, [routed], candidates):
-        for prefix in ("192.168.", "10.", "172."):
-            for ip in pool:
-                if ip and ip.startswith(prefix):
-                    pick = ip
-                    break
-            if pick:
-                break
-        if pick:
-            break
-    if not pick:
-        pick = candidates[0] if candidates else (routed if _usable(routed, None) else "")
+    rows = _iface_rows()
+    # routed is the only "preferred egress" signal the OS gives us; keep it in
+    # the pool even when it is missing from the interface table (unreadable
+    # table, address from another probe), or this would collapse to "".
+    if routed and all(ip != routed for ip, _mask, _idx in rows):
+        rows = [*rows, (routed, None, None)]
+    virtual_ips = {ip for ip, _name in virtual_interfaces()}
+    ranked = _score_iface_candidates(
+        rows, _gateway_ifindexes(), virtual_ips, routed, _last_iface,
+        route_rank=_default_route_rank())
+    pick = ranked[0] if ranked else ""
     _last_iface = pick
     return pick
 

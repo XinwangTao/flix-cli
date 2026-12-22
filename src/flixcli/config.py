@@ -214,6 +214,20 @@ CREATE TABLE IF NOT EXISTS group_members (
 """
 
 
+# 气泡轮询用的索引（v2.10 P1 审计项）。
+# `bubbles()` / `group_history()` 都是「按 time 倒序取最近 N 条」，而且被 GUI、
+# desktop API、agent 轮询。没有索引时 SQLite 只能全表扫描 + 临时 B 树排序，
+# **排完整个历史**才 LIMIT：10 万条历史实测 44.5 ms/次，纯烧 CPU；补上单列
+# time 索引后 ORDER BY time DESC 直接反向走索引，取够 LIMIT 就停（同数据集
+# 0.5 ms）。群历史额外要 (group_id, time)：只有 time 索引时稀疏分组得沿时间
+# 倒序扫很多行才凑够 LIMIT，复合索引把它变成定长区间扫描。
+# 两个索引都只是新增，CREATE INDEX IF NOT EXISTS 让老库原地补建，不动历史行。
+BUBBLE_INDEXES = """
+CREATE INDEX IF NOT EXISTS bubble_entities_time ON bubble_entities(time);
+CREATE INDEX IF NOT EXISTS bubble_entities_group_time ON bubble_entities(group_id, time);
+"""
+
+
 class Store:
     def __init__(self, path: Path | None = None):
         ensure_dirs()
@@ -242,6 +256,15 @@ class Store:
         with contextlib.suppress(Exception):
             self.con.execute("ALTER TABLE pair_secrets ADD COLUMN origin TEXT"
                              " NOT NULL DEFAULT 'http'")
+        # 索引补建是纯性能项，但老库第一次打开要在**已有历史行**上建索引，会用到
+        # 排序临时空间；临时目录不可写时 SQLite 报 "unable to open database file"。
+        # 那种情况下只该降级成「轮询慢」，不能让 Store 起不来（= 整个应用起不来），
+        # 下次启动会再试一次。
+        try:
+            self.con.executescript(BUBBLE_INDEXES)
+        except Exception:  # noqa: BLE001 - see comment above
+            print("[flixcli] 无法创建气泡索引，历史轮询将退化为全表扫描",
+                  file=sys.stderr)
         self.con.commit()
         # 出站请求签名要知道「本机是谁、对端密钥是什么」，而 channel 的每个调用点
         # 都只拿到 ip:port（那些文件不在本次改造的写范围里）。把最近创建的 Store
@@ -597,6 +620,37 @@ class Store:
             (bubble_id, content))
         self.con.commit()
 
+    def trust_levels(self, fingerprints) -> dict[str, str]:
+        """一批来源的可信级：`bubbles()` 的**批量**读侧派生。
+
+        `presence.trust_level()` 每条气泡各查两次库（`is_paired` +
+        `persistence_devices`），LIMIT=200 的轮询就是 400 次 SQL 往返 —— 而这两
+        张表的大小与消息历史无关。这里先把两张小表读成集合、再在内存里判定，
+        每轮轮询固定 2 条查询，结果与逐条调用**完全等价**
+        （tests/test_bubble_query_perf.py 有等价性用例）。
+
+        绝不抛异常：读侧派生跑在 GUI 渲染路径上，数据库瞬时锁住只能让角标退化
+        （`presence.trust_level()` 自己也是 never-raise 的），不能把聊天列表打断。
+        """
+        wanted = {str(fp or "") for fp in fingerprints or ()}
+        out = {fp: presence.TRUST_UNKNOWN for fp in wanted}
+        live = [fp for fp in wanted if fp]
+        if not live:
+            return out
+        try:
+            paired = {row[0] for row in self.con.execute(
+                "SELECT fingerprint FROM pair_devices")}
+            known = {row[0] for row in self.con.execute(
+                "SELECT fingerprint FROM persistence_devices")}
+        except Exception:  # noqa: BLE001 - a read-side helper must never throw
+            return {fp: presence.trust_level(self, fp) for fp in wanted}
+        for fp in live:
+            if fp in paired:
+                out[fp] = presence.TRUST_PAIRED
+            elif fp in known:
+                out[fp] = presence.TRUST_UNVERIFIED
+        return out
+
     def bubbles(self, limit: int = 50) -> list[dict]:
         cur = self.con.execute(
             "SELECT b.id, b.from_device, b.to_device, b.type, b.time, b.group_id,"
@@ -604,9 +658,12 @@ class Store:
             " FROM bubble_entities b LEFT JOIN text_contents t ON t.id=b.id"
             " LEFT JOIN file_contents f ON f.id=b.id"
             " ORDER BY b.time DESC LIMIT ?", (limit,))
+        rows = cur.fetchall()
+        # 可信级按「不同来源」批量算一次：逐条派生是 N+1（见 trust_levels）。
+        trusts = self.trust_levels([row[1] for row in rows])
         out = []
         for (bid, frm, to, typ, ts, gid, text, fname, fsize, fstate, fprog,
-             fpath, forigin) in cur.fetchall():
+             fpath, forigin) in rows:
             item = {"id": bid, "from": frm, "to": to, "type": typ, "time": ts, "groupId": gid}
             # 来源可信级（v2.9.0 P0-2）：**读侧派生**，不是入库事实。
             #
@@ -614,7 +671,7 @@ class Store:
             # ——官方桌面端没有配对入口，403 只会让消息在用户眼前消失，所以收下
             # 并打标。派生而非落库的好处：设备后来配对了，历史消息的 trust 会
             # 随之升级为 `paired`，不会留下永久错误的旧标记（也就不用 schema 迁移）。
-            item["trust"] = presence.trust_level(self, str(frm or ""))
+            item["trust"] = trusts.get(str(frm or ""), presence.TRUST_UNKNOWN)
             if text is not None:
                 item["content"] = text
             elif fname is not None:

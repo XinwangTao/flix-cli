@@ -6,8 +6,9 @@
 [![Release](https://img.shields.io/github/v/release/XinwangTao/flix-cli?label=release)](https://github.com/XinwangTao/flix-cli/releases)
 
 Flix 2.4.0+127（com.ifreedomer 江河智连）局域网互操作复刻：`flixd` 守护进程 + `flix` CLI +
-`flix mcp`（AI 插件接口）。以 IDA MCP 静态逆向 + 线上 verbatim 取证为基准实现
-（协议规格与证据标注见 `reverse/protocol.md`），与官方 Flix 客户端实测互通。
+`flix mcp`（AI 插件接口）。协议实现以逆向规格和线上 verbatim 取证为依据
+（见 `reverse/protocol.md`）；已实测互通的官方客户端版本为 **2.4.0+127**，官方公开最新版本
+为 **2.5.0**，尚未复测该版本。能力范围与差异见 [`docs/competitive-matrix-v2.10.md`](docs/competitive-matrix-v2.10.md)。
 
 > **English** — An independent, interoperable reimplementation of the Flix LAN transport
 > (discovery, pairing, text/file bubbles, groups, clipboard sync), shipped as a Python CLI and
@@ -60,10 +61,26 @@ autoPairLan 开着时，**同一私有网段里任何主机都能与本机配对
 - **基础通道**（`/bubble`、`/file`、`/intent` 的剪贴板/rdAgent/群同步/接收确认）：已配对且
   来源在私有网段就**写回新地址并继续**，不会直接报 not-paired（官方客户端没有共享密钥，不自愈
   就永远连不上）。公网来源永不写回。
-- **特权通道**（`/intent action=rdShell`、`/shell/pty`、`/webrtc/*`）：来源地址必须与记录
-  **严格一致**，漂移一律 403 `address-drift-needs-repair` 且**不写回**，要重新配对——否则
-  「先把记录改到攻击者地址、再让本机执行命令」这条路就打开了。特权能力本身还要另有
-  `exec`/`screen`/`control` 授权（见 [SECURITY.md](SECURITY.md)「能力授权」）。
+- **特权通道**（`/intent action=rdShell`、`/shell/pty`、`/webrtc/*`）：**没有有效签名时**，
+  来源地址必须与记录**严格一致**，漂移**立刻** 403 `address-drift-needs-repair` 且**不写回**，
+  要重新配对——否则「先把记录改到攻击者地址、再让本机执行命令」这条路就打开了。**带有效签名
+  的请求不走这条分支**：验签通过即身份成立，特权路由照常放行（只受限频影响「写回」，不影响
+  放行）。特权能力本身还要另有 `exec`/`screen`/`control` 授权
+  （见 [SECURITY.md](SECURITY.md)「能力授权」）。
+- **自愈限频（v2.10.0 起）**：验签通过的地址漂移仍会把新地址写回设备表，但**同一个指纹的每条通道**
+  （`signed` 验签通道 / `paired` 配对兼容通道）每滚动 1 小时窗口最多 3 次、且两次写回至少间隔 **60 秒**<!--doc: flixcli.ratelimit.WINDOW_S=1 小时; flixcli.ratelimit.HealLimiter.max_per_hour=3; flixcli.ratelimit.HealLimiter.min_interval_s=60-->；
+  写库连续失败时按 60s→120s→240s→480s 指数退避、**900 秒封顶**<!--doc: flixcli.ratelimit.HealLimiter.backoff_cap_s=900-->，成功写回一次即清零退避（小时窗口计数不跟着清零）。
+  被限频时**消息照常投递**，只是这一次不刷新地址缓存（路由缓存暂时不准），绝不会因此
+  变成 403。限频只减少写库，不改变验签结论；状态是内存态、按指纹与通道隔离，进程重启即清零，
+  `GET /api/overview` 的 `heal` 段能区分「被限频拦住」和「真的没发生漂移」。
+  **代价（写在明处）**：特权路由的 403 取决于**记录地址是否已等于来源地址**，不取决于「第几次」。
+  无有效签名 + 特权路由 + 漂移 → **立刻** 403，只有在**基础通道**上成功写回新地址后才消失；
+  而那次写回受额度约束（滚动小时第 4 次起、距上次不足 60 秒、或写库退避中会被拦），于是记录地址
+  停在旧值，该对端的**特权通道（rdShell/PTY/WebRTC）403 会一直拖到额度释放**（配额用尽会
+  **延长** 403 的持续时间）。基础通道（气泡/文件/剪贴板/群同步）不受影响，**带有效签名的请求
+  也不受这个 403 影响**。**窗口内换址失败是预期行为，不是配置错误**
+  —— 恢复只有三条路：等窗口滚动、确认地址后重试、或改用带密钥配对（`signed` 通道有独立额度），
+  不要为此调大配额或绕过限频。
 
 CLI 区分 `not-paired` / `address-drift` / `unreachable` 三种失败——看报错就知道该 `flix pair`
 还是查网络。
@@ -90,9 +107,11 @@ daemon 没有命令行参数，靠这一项）。对端设备通道不通时，�
 
 ## 功能矩阵
 
-| 功能 | CLI | MCP 工具 | 官方互通 |
+> 下表的 ✅ 互通证据基于 Windows 官方 Flix 2.4.0+127（2026-12-10）；官方公开当前版本为 2.5.0，尚未复测。对照与未验证能力见 [`docs/competitive-matrix-v2.10.md`](docs/competitive-matrix-v2.10.md)。
+
+| 功能 | CLI | MCP 工具 | 官方互通（2.4.0+127） |
 |---|---|---|---|
-| 发现（UDP 224.0.0.168:8891，启动突发 11 包） | `flix discover [--announce]` | flix_discover | ✅ |
+| 发现（UDP 224.0.0.168:8891，启动突发 11 包） | `flix discover [--announce]` | flix_discover | ✅<!--doc: flixcli.MULTICAST_GROUP="224.0.0.168"; flixcli.DEVICE_PORT=8891; flixcli.ANNOUNCE_BURST=11--> |
 | 探测 | `flix probe <ip[:port]>` | flix_probe | ✅ 404 "Route not found" |
 | 局域网诊断（网卡/组播/防火墙/端口可达） | `flix netcheck [--json]` | — | — |
 | 手动添加（ping_v2 握手） | `flix ping <ip[:port]>` | — | ✅ 官方 UI 添加成功 |
@@ -105,10 +124,10 @@ daemon 没有命令行参数，靠这一项）。对端设备通道不通时，�
 | 群组（本地群表 + bubble+groupId 逐发） | `flix group create/add/join/leave/list/send/history` | flix_group_* | ✅ 官方可收 |
 | 配对二维码 | `flix qrcode [--decode]`（flix2:// payload） | — | flixcli 间 |
 | 自动应答（轮询收件 → `--cmd` → 回发，带防自激护栏） | `flix agent --cmd "…"` | — | — |
-| 远程执行（rdShell，exec-only，配对即可执行） | `flix shell <设备> -- <命令>` | flix_shell | flixcli 间 |
+| 远程执行（rdShell，exec-only，需本机显式授权） | `flix shell <设备> -- <命令>` | flix_shell | flixcli 间 |
 | Web 界面（PIN 登录 → 发送页 + **群聊实时视图**：历史+3s 轮询） | `flixd --web-port 18992`（`flix serve` 同） | — | 群视图为 flixcli 附加 |
 | WebRTC 信令面（offer/answer/ice/hangup） | REST `/webrtc/signal`、`/api/webrtc/*` | — | flixcli 间 [compat] |
-| Desktop API（self/devices/settings/events SSE/send-text） | `http://127.0.0.1:8898` | flix_status | 形状对齐 |
+| Desktop API（self/devices/settings/events SSE/send-text） | `http://127.0.0.1:8898` | flix_status | 形状对齐<!--doc: flixcli.DESKTOP_API_PORT=8898--> |
 | Windows 桌面控制台 | `flix gui`（PySide6 Essentials） | — | 自有 GUI |
 | Android ADB 设备/报告 | `flix adb devices` / `flix adb report` | flix_adb_devices / flix_adb_report | 本机 USB/无线 ADB |
 | ADB 文件往返 | `flix adb push` / `flix adb pull` | flix_adb_push / flix_adb_pull | 本机授权设备 |
@@ -186,7 +205,7 @@ GUI 通过 `127.0.0.1:8898` Desktop API 工作，CLI/MCP 与 GUI 读取同一状
 ## 手机共享模型（局域网网关）
 
 把本机 cc-switch 的模型共享给同网段的手机：`flix models start` 起一个
-Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1:15721`，
+Anthropic Messages 端点（默认 `18993`）<!--doc: flixcli.model_gateway.DEFAULT_PORT=18993-->，请求转发到本机 `127.0.0.1:15721`，
 模型映射、账号分流和计费仍由 cc-switch 负责，RelayDesk 只保存一个访问令牌。
 同一端口同时提供 **OpenAI 兼容**的 `POST /v1/chat/completions`（含 SSE 流式），
 上游仍是同一条 Anthropic 路由，只多一层协议翻译。
@@ -218,8 +237,8 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   短名会解析到实际可用的那条路由。目录里没有的名字会**直接 400 并列出可用模型**
   （避免 cc-switch 静默兜底成别的模型）；目录暂时拉不到时保持透传。
 - 列表会自动收敛：某个 LAN 中继前缀不通时，它名下的模型默认**不出现在
-  /v1/models**、手机下拉和 `flix models list` 里（hide_dead_relays，默认开），
-  网关每 90 秒复探一次，恢复后模型立刻回来。置为 false 可恢复「显示并标注
+  /v1/models**、手机下拉和 `flix models list` 里（hide_dead_relays，默认开）<!--doc: flixcli.model_gateway.CONFIG_TEMPLATE["hide_dead_relays"]=开-->，
+  网关每 90 秒复探一次<!--doc: flixcli.model_gateway.CATALOG_REFRESH_S=90-->，恢复后模型立刻回来。置为 false 可恢复「显示并标注
   当前不通」的诊断视图。
 - 路由回退：同一模型常有多条路由（本机直连 / 经另一台机器的中继）。某条路由 5xx 时
   自动换下一条再回给手机；失败路由记住 10 分钟，期间短名优先走好的那条，
@@ -228,9 +247,9 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   排序规则是**本机直连优先**（已知好/未知都排在中继前），中继只作补充；
   若某个中继前缀（如 `ccs-claude-cn222--`）失败过，同前缀的兄弟路由直接视为不可用，
   下次请求立即 503，不再让手机等满超时；中继成功一次即恢复。
-  没验证过的中继路由会先做一次 **1-token 探测**（8s 上限、结果缓存 10 分钟）再决定
+  没验证过的中继路由会先做一次 **1-token 探测**（8s 上限、结果缓存 10 分钟）<!--doc: flixcli.model_gateway.RELAY_PROBE_TIMEOUT=8; flixcli.model_gateway.ROUTE_HEALTH_TTL=10 分钟-->再决定
   是否转发，实测坏中继从 180s 降到 ~18s、再次请求 6ms。
-- 超时预算：`upstream_timeout_s`（默认 180s，范围 10–900）是一次非流式请求的**总**预算，
+- 超时预算：`upstream_timeout_s`（默认 180s，范围 10–900）<!--doc: flixcli.model_gateway.DEFAULT_UPSTREAM_TIMEOUT_S=180; flixcli.model_gateway.UPSTREAM_TIMEOUT_MIN=10; flixcli.model_gateway.UPSTREAM_TIMEOUT_MAX=900-->是一次非流式请求的**总**预算，
   多条路由共用，不会每条各等一次；流式请求只按读取空闲时间计。
 - **级联中继（LAN cascade）**：如果本机的上游是**另一台 RelayDesk 网关**（典型场景：
   这台机器没登录 VPN / 没有 cc-switch，而局域网另一台有），用
@@ -248,7 +267,7 @@ Anthropic Messages 端点（默认 `18993`），请求转发到本机 `127.0.0.1
   CORS 预检与 `Access-Control-Allow-*` 已放行，手机浏览器/WebView 可直接调用。
 - **并发不设上限（默认）**：网关照单全收，不再回 429；上游 cc-switch 自己排队。需要给
   单个令牌限流时显式设 `--max-concurrent 1..32`（`flix models start --max-concurrent N`）。
-- **请求体**：上限 `max_body_mb`（默认 32 MiB，可配 1–128）；读取按块+空闲超时
+- **请求体**：上限 `max_body_mb`（默认 32 MiB，可配 1–128）<!--doc: flixcli.model_gateway.DEFAULT_MAX_BODY_MB=32; flixcli.model_gateway.MAX_BODY_MB_CAP=128-->；读取按块+空闲超时
   （20s 没数据才算停滞），慢速链路传大图不会被总超时误杀；超过上限立即回 413
   （带 Content-Length 的直接拒，不先缓冲）。
 - GUI：设置页「模型共享」开关 + 扫码/复制配置（复制内容含实时模型短名）；
@@ -328,7 +347,7 @@ flix shell <设备> --timeout 120 -- "ping -n 5 127.0.0.1"
 ```
 
 - **返回**：`stdout` / `stderr` / `exit` / `truncated` / `durationMs`；CLI 的退出码就是远端命令的退出码。
-- **上限**：输出超过 256 KB 截断并置 `truncated`；超时默认 30 s、最大 300 s，到点杀整个进程树。
+- **上限**：输出超过 256 KB 截断并置 `truncated`；超时默认 30 s、最大 300 s，到点杀整个进程树。<!--doc: flixcli.remoteshell.MAX_OUTPUT_BYTES=256 KB; flixcli.remoteshell.DEFAULT_TIMEOUT_S=30; flixcli.remoteshell.MAX_TIMEOUT_S=300-->
 - **授权**：配对即授权（两端都查 `pair_devices`），未配对一律 403，不执行、不落库。
 - **失败可诊断**：目标端起不来进程或执行器抛异常时，不再回裸 aiohttp 500，而是
   `{ok:false, error:"shell-failed", detail:"<异常类型>: <信息>"}`，同时 daemon 的 stderr
@@ -362,8 +381,8 @@ flix shell --pty --shell powershell 4c4ca286
 
 - **配对是信任边界**：`/bubble`、`/file`、`/intent`（剪贴板、rdShell、rdAgent、群快照）只接受
   `pair_devices` 里已配对的发送方，未配对一律 403。来源地址与记录不一致时按通道区分（见
-  「身份与地址漂移」）：基础通道在私有网段内写回新地址，特权通道 403
-  `address-drift-needs-repair` 且不写回。
+  「身份与地址漂移」）：基础通道在私有网段内写回新地址，**无有效签名**的特权请求在漂移时
+  立刻 403 `address-drift-needs-repair` 且不写回（带有效签名的请求验签通过即放行）。
 - **配对 ≠ 授权（v2.7.1 起分级）**：`exec`（rdShell / PTY）、`screen`（看屏幕）、`control`
   （远程控制）**默认全拒**，必须在本机显式授予（`flix trust <fp> --allow exec,screen,control`，
   或桌面「设备 → 授权」）；配对只自动授予 `message`。详见 [SECURITY.md](SECURITY.md)。

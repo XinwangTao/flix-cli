@@ -6,6 +6,7 @@ v2.9 验收点：GUI 远程会话视图在 offscreen 下能显示 frames/bytes �
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -23,10 +24,79 @@ import flixcli.gui as gui  # noqa: E402
 APP = QApplication.instance() or QApplication([])
 
 # 窗口起来时会探测本机服务、自动拉起 daemon —— 单测里全部短路。
-gui.LocalApi.discover = staticmethod(lambda port=0: None)
-gui.MainWindow.start_local_daemon = lambda self: None
-gui.MainWindow._discovery_done = lambda self, found: None
-gui.MainWindow.load_snapshot = lambda self, call_id: None
+#
+# 但**不能**在 import 期直接赋值：pytest 先把同批模块全部 import 完再跑用例，
+# 模块级 `gui.LocalApi.discover = staticmethod(...)` 会把生产实现从类上真的
+# 删掉，同批任何调用 `discover(...)` 的用例于是 TypeError。所以改成
+# setUpModule 装、tearDownModule 原样还回去（见 _stub / _ORIGINALS）。
+_ORIGINALS: dict = {}
+_MISSING = object()
+
+
+def _stub(obj, name, replacement) -> None:
+    """装上 stub，并记住原属性，收尾时逐字节还原。"""
+    _ORIGINALS[(obj, name)] = obj.__dict__.get(name, _MISSING)
+    setattr(obj, name, replacement)
+
+
+def join_workers(window) -> None:
+    """等本窗口的 API 线程真正退出。
+
+    ``closeEvent`` 只给 worker 1500ms，而 Windows 上连一个没人监听的端口
+    要先等完 connection-refused（实测 ~2.0s）：最后一个 QThread 于是在解释器
+    退出时才被回收，Qt 直接 abort（"QThread: Destroyed while thread is still
+    running"，exit 0xC0000409）。``run()`` 里没有事件循环，``quit()`` 不会让
+    它提前结束，只能老实 wait。
+    """
+    for worker in window.live_threads():
+        if worker.isRunning():
+            worker.wait(10_000)
+
+
+def setUpModule() -> None:
+    _stub(gui.LocalApi, "discover",
+          staticmethod(lambda first_port=8898, **_: None))
+    _stub(gui.MainWindow, "start_local_daemon", lambda self, *a, **k: None)
+    _stub(gui.MainWindow, "_discovery_done", lambda self, found: None)
+    _stub(gui.MainWindow, "load_snapshot", lambda self, call_id: None)
+
+
+def _settle_windows() -> None:
+    """关窗 → 排空排队信号 → 再把（信号里可能新起的）worker 等掉。
+
+    关窗只是让 closeEvent 停表；排队中的 ``failed`` 信号要到 processEvents
+    才投递，而 ``fail()`` 自己会再起一个 discovery worker。所以不能"关一次
+    就 join 一次"，得循环到没有活着的 worker 为止。
+    """
+    for _ in range(3):
+        for widget in QApplication.allWidgets():
+            if isinstance(widget, gui.MainWindow):
+                widget.close()
+        QApplication.processEvents()
+        pending = [worker
+                   for widget in QApplication.allWidgets()
+                   if isinstance(widget, gui.MainWindow)
+                   for worker in widget.live_threads() if worker.isRunning()]
+        if not pending:
+            return
+        for worker in pending:
+            worker.wait(10_000)
+
+
+def tearDownModule() -> None:
+    """先收干净窗口，再把 stub 换回生产实现（别把污染留给同批后面的文件）。"""
+    _settle_windows()
+    for widget in QApplication.allWidgets():
+        if isinstance(widget, gui.MainWindow):
+            widget.deleteLater()
+    QApplication.processEvents()
+    for (obj, name), original in _ORIGINALS.items():
+        if original is _MISSING:
+            delattr(obj, name)
+        else:
+            setattr(obj, name, original)
+    _ORIGINALS.clear()
+
 
 ME = "fp-me"
 PEER = "fp-peer"
@@ -108,6 +178,7 @@ class RemoteSessionViewTests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+        join_workers(self.window)
 
     def test_list_row_carries_live_metrics(self):
         row = self.window.remote_sessions.item(0).text()
@@ -151,6 +222,22 @@ class RemoteSessionViewTests(unittest.TestCase):
         self.window.remote_sessions.setCurrentRow(0)
         self.assertEqual(
             self.window.remote_sessions.currentItem().data(Qt.UserRole), "c1")
+
+
+class WorkerJoinTests(unittest.TestCase):
+    """关窗时 worker 必须等它真的结束，否则解释器退出阶段 Qt 会 abort。"""
+
+    def test_join_waits_for_a_running_worker(self):
+        window = make_window([session()])
+        join_workers(window)  # 构造时 refresh() 起的那个先收掉再替换
+        gate = threading.Event()
+        window.worker = gui.ApiThread(lambda: gate.wait(10))
+        window.worker.start()
+        threading.Timer(0.2, gate.set).start()
+        join_workers(window)
+        self.assertFalse(window.worker.isRunning())
+        window.close()
+        window.deleteLater()
 
 
 if __name__ == "__main__":

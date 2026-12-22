@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import json
 import os
+import threading
 import time
 from typing import Callable
 
@@ -23,11 +24,17 @@ from aiohttp import web
 
 from . import __version__, build_id, local_ip
 from .adb import AdbClient, AdbError
+from .adb_snapshot import AdbSnapshotCache, AdbSnapshot
 from .channel import PeerError, post_intent, post_json
 from .media_session import SessionError, SessionManager
 from .model import clipboard_intent
 from .routing import resolve_live
 from . import presence
+from . import ratelimit
+
+# 本实例的 ADB 快照缓存（``None`` = 没有 adb_client）。用 AppKey 而不是字符串键：
+# 与 model_gateway 的写法一致，也不会触发 aiohttp 的 NotAppKeyWarning。
+ADB_SNAPSHOT_KEY = web.AppKey("adb_snapshot", AdbSnapshotCache)
 
 
 def _record_sent_file(store, ident: dict, result: dict, path: str) -> None:
@@ -47,6 +54,284 @@ def _record_sent_file(store, ident: dict, result: dict, path: str) -> None:
     store.con.commit()
 
 
+_PORT_STATE: dict = {"at": 0.0, "value": None}
+_PORT_TTL_S = 10.0
+# GUI 每 2.5 秒拉一次 overview（gui.py: ``self.timer.start(2500)``）。2.5 秒的硬
+# deadline 正好卡在边缘：本机 netstat 在终端防护下常要好几秒，于是每次都超时、状态
+# 永远 stale。留约两个轮询周期，让慢探测有一次跑完的机会（超时也只是这次回答用旧值，
+# 见 ``_device_port_state`` 的 single-flight）。
+_PORT_DEADLINE_S = 6.0
+
+# 端口缓存的读写锁。``_probe_and_cache`` 在 ``run_in_executor`` 的线程里回填，
+# 事件循环线程同时会读缓存 / 登记新探测 —— 两边都不持锁就会互相看见半截状态：
+# 「at 已经更新、value 还是上一次」会让旧结论被当成刚测过的（v2.10 F2）。
+# 用 ``threading.Lock``（写者是真线程），且只在同步临界区里持有，绝不跨 await。
+_PORT_LOCK = threading.Lock()
+
+
+def _port_slot(port: int, default_port: int) -> dict:
+    """端口自己的缓存槽（``at`` / ``value``）：缓存必须按端口隔离。
+
+    默认口沿用顶层 ``at`` / ``value`` —— 既有的 overview 用例与重置助手
+    （``_PORT_STATE.clear(); update({"at": 0.0, "value": None})``）都按这个形状读写；
+    其它口放在 ``_PORT_STATE["ports"][port]`` 里，两个端口不许互相顶掉结论
+    （隔离实例 28991/18991 与默认 8891 会同时被问）。
+    """
+    if port == default_port:
+        return _PORT_STATE
+    return (_PORT_STATE.setdefault("ports", {})
+            .setdefault(port, {"at": 0.0, "value": None}))
+
+
+def _read_port_slot(port: int, default_port: int) -> tuple[float, dict | None]:
+    """一次读出 ``(at, value)``：两段必须在同一临界区里取，否则会拿到撕裂对。
+
+    读顺序如果和写顺序相反（写 at→value、读 value→at），读者就可能把**上一次**
+    的结论配上**这一次**的 at，也就是把旧结论当成刚测过的（v2.10 F2）。
+    """
+    with _PORT_LOCK:
+        slot = _port_slot(port, default_port)
+        return float(slot["at"] or 0.0), slot["value"]
+
+
+def _write_port_value_locked(port: int, default_port: int, value: dict) -> None:
+    """回填一次结论，**调用方必须已持有 ``_PORT_LOCK``**。
+
+    先 value 后 at：即使有读者漏了锁，也只会看到「新 value + 旧 at」（保守，
+    最多多探一次），不会看到「旧 value + 新 at」（把旧结论冒充成新鲜结论）。
+    """
+    slot = _port_slot(port, default_port)
+    slot["value"] = value
+    slot["at"] = time.monotonic()
+
+
+def _read_port_error(port: int) -> dict | None:
+    """该端口上**最近一次失败**的探测（``{"kind", "detail"}``），成功即清空。
+
+    单独记账而不是塞进缓存槽：缓存槽只放「最后一次成功的结论」，失败不该顶掉
+    它（顶掉就等于用「不知道」覆盖了真实状态）。
+    """
+    with _PORT_LOCK:
+        row = (_PORT_STATE.get("errors") or {}).get(port)
+        return dict(row) if isinstance(row, dict) else None
+
+
+def _write_port_error_locked(port: int, error: BaseException | None) -> None:
+    """记账/清账，**调用方必须已持有 ``_PORT_LOCK``**。"""
+    errors = _PORT_STATE.setdefault("errors", {})
+    if error is None:
+        errors.pop(port, None)
+        return
+    errors[port] = {"kind": type(error).__name__, "detail": str(error)}
+
+
+def _port_probe_error_text(row: dict) -> str:
+    return f"{row.get('kind', 'probe-error')}: {row.get('detail', '')}"
+
+
+def _fresh_port_block(port: int, cached: dict) -> dict:
+    """新鲜命中（TTL 内）的返回块。
+
+    正常情况下就是 ``dict(cached)`` 原样透传。但**上一次探测失败**的记账如果
+    还没被一次成功探测清掉，就要一并报出来：缓存「没过 TTL」不等于「探测健康」
+    （与 adb 快照的 TTL 快路径同理，v2.10 review P3）。
+    """
+    block = dict(cached)
+    last = _read_port_error(port)
+    if last is not None:
+        block["probe_error"] = _port_probe_error_text(last)
+    return block
+
+
+def _stale_port_block(port: int, cached: dict, *, pending: bool,
+                      error: BaseException | None = None) -> dict:
+    """复用过期结论时的元数据：``stale`` + 这次为什么旧。
+
+    GUI 徽标只看 ``degraded``，而「数据过期 + 刷新一直在失败」不会改变
+    ``degraded``（最后一次真实结论可能仍然正常）。只给 ``stale=True`` 等于让
+    UI 看起来一切正常 —— 假绿（v2.10 review）。所以这里显式补上诊断：
+    ``probe_error``（最近一次探测失败）或 ``diagnostic="refresh-pending"``
+    （旧值先回、刷新在路上）。**不**把已有正常结论强行标成 ``degraded``：
+    「诊断在坏」和「端口被占」是两件事。
+    """
+    block = dict(cached, stale=True)
+    if error is not None:
+        block["probe_error"] = f"{type(error).__name__}: {error}"
+        return block
+    last = _read_port_error(port)
+    if last is not None:
+        block["probe_error"] = _port_probe_error_text(last)
+        return block
+    if pending:
+        block["diagnostic"] = "refresh-pending"
+    return block
+
+
+def _probe_and_cache(port: int, default_port: int,
+                     token: object) -> tuple[dict | None, BaseException | None]:
+    """线程里跑的探测体：把结论回填缓存，异常原样交回调用方判定。
+
+    **只有在「登记在册的仍是我这一次探测」时才回填**：缓存被重置过、或同一端口
+    已经换了一次新探测时，迟到的旧结论不许覆盖新状态（等价于 epoch 校验）。
+    """
+    from . import bindcheck
+    value = None
+    try:
+        # 不传 self_pids：bindcheck 已经把当前进程的 pid 永远算作「自己」，
+        # 调用形状保持 ``check_port(port)``（既有 mock 都只接受一个位置参数）。
+        value = bindcheck.check_port(port)
+    except BaseException as exc:  # noqa: BLE001 - 诊断失败不许打死 GUI 线程
+        error = exc
+    else:
+        error = None
+    # 校验 token、撤登记、回填快照是**一次**更新：中间不释放锁，避免「旧探测
+    # 已经 pop 掉登记、还没写 value」的窗口里被新探测插进来并反被旧值覆盖。
+    with _PORT_LOCK:
+        registry = _PORT_STATE.get("inflight") or {}
+        entry = registry.get(port)
+        if isinstance(entry, dict) and entry.get("token") is token:
+            registry.pop(port, None)
+            if error is None:
+                _write_port_value_locked(port, default_port, value)
+                _write_port_error_locked(port, None)
+            else:
+                # 失败只记账，不动缓存槽：旧结论仍是最后一次真实观测。
+                _write_port_error_locked(port, error)
+    return value, error
+
+
+def _start_or_join_probe(port: int, default_port: int):
+    """同一端口 single-flight：已经有一次探测在跑就直接加入，不再开第二条。
+
+    为什么必须有：``asyncio.wait_for`` 超时只取消「等待」，``to_thread`` 里那条
+    线程和它起的 ``netstat`` 子进程还在跑。2.5 秒一轮的 GUI 心跳如果每次都开新的，
+    子进程就会一直堆；共享同一次探测则「超时只影响这次回答用不用旧值」。
+    """
+    loop = asyncio.get_running_loop()
+    with _PORT_LOCK:
+        entry = (_PORT_STATE.get("inflight") or {}).get(port)
+        if isinstance(entry, dict):
+            future = entry.get("future")
+            # 只复用属于当前事件循环的那次探测：常驻 daemon 只有一个 loop，但测试里
+            # 每个用例一个新 loop，跨 loop 等 future 会直接炸（不同的 loop 绑不上）。
+            if (future is not None and not future.done()
+                    and future.get_loop() is loop):
+                return future
+        # 先登记再提交：探测体可能在 run_in_executor 返回之前就跑完（fake 很快），
+        # 它要靠「登记在册的 token 是不是我」决定回不回填缓存，顺序反了就会漏回填。
+        token = object()
+        entry = {"token": token, "future": None}
+        registry = _PORT_STATE.setdefault("inflight", {})
+        registry[port] = entry
+        try:
+            future = loop.run_in_executor(
+                None, _probe_and_cache, port, default_port, token)
+        except BaseException:
+            registry.pop(port, None)
+            raise
+        entry["future"] = future
+    return future
+
+
+async def _device_port_state(channel_port: int | None = None, *,
+                             reuse_expired: bool = False) -> dict:
+    """设备通道端口状态，**绝不阻塞** GUI 轮询（``/api/overview`` 被 2.5 秒一拉）。
+
+    ``bindcheck.check_port`` 里有一次 ``netstat``（子进程）。这台机器上装了终端
+    防护，子进程可能要好几秒，而 overview 是 GUI 心跳 —— 同步调用会把界面拖成
+    幻灯片。所以：按端口隔离的 TTL 缓存 + 线程里跑 + 同一端口 single-flight +
+    硬 deadline；超时就返回上一次的结论（没有就 ``check_failed``，宁可说「不知道」
+    也不假装 ``ok``）。探测本身不会因为超时被放弃，跑完会回填缓存，下一次轮询
+    直接命中。
+
+    ``reuse_expired=True`` 是 GUI 心跳用的模式（v2.10 F6）：TTL 过期但**有**
+    旧结论时立即返回它（``stale=True``），刷新丢给后台 single-flight 跑完回填，
+    这样一次慢探测不会把 overview 拖到 ``_PORT_DEADLINE_S``；没有旧结论时仍按
+    deadline 有限等待（首次只能如实等或如实报「不知道」）。默认 ``False``：
+    直接调用方（诊断/测试）拿到的要么是新鲜结论，要么是这次探测的明确结果，
+    不会被一条过期数据糊弄过去。
+
+    ``channel_port=None`` 表示「本实例的设备通道默认口」；``make_desktop_app`` 会
+    把真实的 ``channel_port`` 传进来 —— 隔离实例（28991/18991）的徽标必须指向自己
+    那个口，而不是写死的 8891。
+    """
+    from . import DEVICE_PORT
+
+    port = int(DEVICE_PORT if channel_port is None else channel_port)
+    now = time.monotonic()
+    cached_at, cached = _read_port_slot(port, DEVICE_PORT)
+    if cached is not None and now - cached_at < _PORT_TTL_S:
+        return _fresh_port_block(port, cached)
+
+    # 先登记/加入：即使这次回答立刻用旧值，后台也一定有一次刷新在跑。
+    future = _start_or_join_probe(port, DEVICE_PORT)
+    if reuse_expired and cached is not None:
+        # 旧结论先用，刷新后台跑完回填；``stale`` + 诊断（probe_error /
+        # refresh-pending）说明「这是旧值、刷新在跑/在坏」，但不动 degraded ——
+        # 不能因为数据旧就把一个原本正常的端口降级占用。
+        return _stale_port_block(port, cached, pending=not future.done())
+    # asyncio.wait（不是 wait_for）：超时只结束等待，不会取消共享的探测 future。
+    done, _pending = await asyncio.wait({future}, timeout=_PORT_DEADLINE_S)
+    if future in done:
+        try:
+            value, error = future.result()
+        except Exception as exc:  # noqa: BLE001 - 探测体自己炸了也不许打死 overview
+            value, error = None, exc
+        if error is not None:
+            return {"state": "check_failed", "port": port, "owner_pid": None,
+                    "owner_name": "", "degraded": True,
+                    "detail": f"{type(error).__name__}: {error}"}
+        return dict(value)
+    if cached is not None:
+        # 用旧结论但标 stale：不因为「这次探测超时」就把 degraded 洗成正常。
+        return _stale_port_block(
+            port, cached, pending=True,
+            error=TimeoutError(f"port probe exceeded {_PORT_DEADLINE_S:g}s"))
+    return {"state": "check_failed", "port": port, "owner_pid": None,
+            "owner_name": "", "degraded": True, "stale": True,
+            "detail": "port probe timed out"}
+
+
+def _adb_error_kind(error: BaseException | None) -> str:
+    """``adb`` 区块的错误码：沿用适配器 ``AdbError.kind``，其它按类型归一。"""
+    kind = getattr(error, "kind", None)
+    if kind:
+        return str(kind)
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    return "adb-error"
+
+
+def _adb_error_detail(error: BaseException | None) -> str:
+    detail = getattr(error, "detail", None)
+    if detail:
+        return str(detail)
+    text = str(error or "").strip()
+    return text or "adb device snapshot unavailable"
+
+
+def _adb_overview_block(snapshot: AdbSnapshot) -> dict:
+    """把快照翻成 overview 里 ``adb`` 的既有形状（只加元数据，不改旧键）。
+
+    旧字段 ``ok`` / ``devices`` / ``error`` / ``detail`` 一个不少：GUI 只读
+    ``devices``，旧版 GUI 也不会因为多出来的键坏掉。``stale=True`` 表示这次
+    用的是上一次成功的快照（TTL 过期但刷新还在后台跑，或刷新失败/超时）；
+    这种情况下 ``ok`` 仍是 True（设备列表是真的），``error``/``detail`` 只在
+    刷新确实失败时出现，运维能看出「有列表但刷新在坏」。
+    """
+    if snapshot.devices is None:
+        return {"ok": False, "error": _adb_error_kind(snapshot.error),
+                "detail": _adb_error_detail(snapshot.error),
+                "devices": [], "stale": snapshot.stale}
+    block = {"ok": True,
+             "devices": [device.as_dict() for device in snapshot.devices],
+             "stale": snapshot.stale, "age": round(snapshot.age, 3)}
+    if snapshot.error is not None:
+        block["error"] = _adb_error_kind(snapshot.error)
+        block["detail"] = _adb_error_detail(snapshot.error)
+    return block
+
+
 def make_desktop_app(store, ident: dict, send_text_fn: Callable,
                      api_port: int = 8898,
                      channel_port: int = 8891,
@@ -58,6 +343,11 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
     events_q: asyncio.Queue = asyncio.Queue(maxsize=256)
     shutdown_ev = asyncio.Event()
     from .pairgate import GATE as pair_gate
+    # ADB 设备列表是 app 级缓存（每实例一份，见 adb_snapshot 模块）：/api/overview
+    # 是 GUI 心跳，没必要每 2.5 秒跑一次 ``adb devices -l``。app 级而不是模块级，
+    # 多实例/多事件循环（测试里每个用例一个新 loop）不会互相污染。
+    adb_cache = (AdbSnapshotCache(adb_client.devices)
+                 if adb_client is not None else None)
 
     def publish(evt: dict) -> None:
         with contextlib.suppress(asyncio.QueueFull):
@@ -65,6 +355,8 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
 
     async def on_shutdown(app: web.Application) -> None:
         shutdown_ev.set()
+        if adb_cache is not None:
+            adb_cache.close()
 
     async def self_get(request: web.Request) -> web.Response:
         return web.json_response({
@@ -370,16 +662,20 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
 
     async def overview_get(request: web.Request) -> web.Response:
         settings = store.prefs()
+        # 端口探测与 ADB 快照互不依赖，并发跑：GUI 首轮身份核对只给 overview
+        # 7 秒（gui.py: LocalApi.IDENTITY_TIMEOUT），串行会把两个 deadline 相加。
+        # 端口状态走 reuse_expired：GUI 心跳拿过期结论也先回（stale），刷新在
+        # 后台 single-flight 跑完回填 —— 一次慢 netstat 不拖住整个 overview。
+        jobs = [_device_port_state(channel_port, reuse_expired=True)]
+        if adb_cache is not None:
+            jobs.append(adb_cache.snapshot())
+        probed = await asyncio.gather(*jobs)
+        port_state = probed[0]
         media = {"sessions": media_manager.list(), "audit": media_manager.audit[-50:]} \
             if media_manager is not None else {"sessions": [], "audit": []}
-        adb = {"ok": False, "error": "adb-disabled", "devices": []}
-        if adb_client is not None:
-            try:
-                adb = {"ok": True, "devices": [device.as_dict()
-                                                for device in await adb_client.devices()]}
-            except AdbError as error:
-                adb = {"ok": False, "error": error.kind, "detail": error.detail,
-                       "devices": []}
+        # 没有 adb_client 时保持原样（旧 GUI/旧契约里 ``adb-disabled`` 是稳定形状）。
+        adb = ({"ok": False, "error": "adb-disabled", "devices": []}
+               if len(probed) == 1 else _adb_overview_block(probed[1]))
         return web.json_response({
             "version": __version__,
             "build": build_id(),
@@ -390,6 +686,10 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
             "devices": store.visible_devices(own=ident["fingerprint"]),
             "bubbles": store.bubbles(100),
             "groups": store.groups(), "media": media, "adb": adb,
+            # v2.10.0：设备通道端口被谁占着（R3）+ 地址自愈限频状态（R1 的可观测面）。
+            # 两者都是「用户报『设备时有时无 / 换了 IP 不更新』时最先要看的东西」。
+            "ports": {"device": port_state},
+            "heal": ratelimit.summary(store),
             "paired": [row[0] for row in store.con.execute(
                 "SELECT fingerprint FROM pair_devices")],
             "pendingPairs": _pending_with_alias(store, pair_gate),
@@ -844,6 +1144,9 @@ def make_desktop_app(store, ident: dict, send_text_fn: Callable,
     for route in ("/api/webrtc/offer", "/api/webrtc/answer",
                   "/api/webrtc/ice", "/api/webrtc/hangup"):
         app.router.add_post(route, webrtc_post)
+    # 测试/运维可以拿到本实例的 ADB 快照（改 ttl/deadline、看缓存），
+    # 而不会误用别的实例的缓存。
+    app[ADB_SNAPSHOT_KEY] = adb_cache
     return app, publish
 
 

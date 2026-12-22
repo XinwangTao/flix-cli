@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,6 +21,30 @@ except ImportError:
 
 import flixcli.gui as gui  # noqa: E402
 from flixcli import config  # noqa: E402
+
+
+class ConnectQrFallbackTests(unittest.TestCase):
+    def test_empty_fallback_link_returns_before_qr_rendering(self):
+        from types import SimpleNamespace
+
+        fake = SimpleNamespace(
+            api=SimpleNamespace(get=lambda _path: {"link": "", "model": None}),
+            _model_cfg=lambda: {"enabled": True, "port": 18993,
+                                "token": "secret-token"},
+        )
+        with mock.patch("flixcli.model_gateway.pair_text", return_value=""), \
+                mock.patch("flixcli.model_gateway.qr_png") as qr_png, \
+                mock.patch.object(gui, "toast_hint") as toast:
+            gui.MainWindow.show_connect_qr(fake)
+        toast.assert_called_once()
+        qr_png.assert_not_called()
+
+    def test_source_marks_legacy_fallback_token_qr(self):
+        import inspect
+
+        source = inspect.getsource(gui.MainWindow.show_connect_qr)
+        self.assertIn('token_in_qr = "?token=" in link', source)
+        self.assertIn("if token_in_qr", source)
 
 
 class ModelGatewayConfigSourceTests(unittest.TestCase):

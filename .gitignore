@@ -76,3 +76,14 @@ Library/Logs/
 # 手机界面截图（真机联调产物）
 /.ui-shots/
 
+# 本地审计隔离状态与原始基准（摘要保留在 docs）
+/.audit/
+/reports/
+
+# 根目录临时/构建残留（只忽略，不清理目录）
+/tmp*/
+/pip-build-tracker-*/
+/pip-install-*/
+/pip-ephem-wheel-cache-*/
+/relaydesk-ui/
+

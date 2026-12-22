@@ -259,7 +259,23 @@ class DoctorSeverityTests(unittest.TestCase):
         self.assertEqual(dead_relay.count("--") > 1, True)
         self.assertEqual(dead_direct.count("--") <= 1, True)
 
-    def test_phone_config_block_is_present_in_json(self):
+    def test_phone_config_rejects_loopback_only_addresses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, upstream="http://127.0.0.1:1",
+                            port=RD_TEST_PORT, enabled=True)
+                args = mock.Mock(json=True, model=None)
+                buffer = io.StringIO()
+                with mock.patch("flixcli.model_gateway.phone_urls_named",
+                                return_value=[]), redirect_stdout(buffer):
+                    cli._models_doctor(store, args)
+            finally:
+                store.close()
+        payload = json.loads(buffer.getvalue())
+        self.assertFalse(payload["phone"]["base_url"])
+        self.assertFalse(payload["checks"][-1]["ok"])
+
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp) / "db.sqlite")
             try:

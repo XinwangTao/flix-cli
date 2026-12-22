@@ -9,12 +9,14 @@ import subprocess
 import time
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+import flixcli
 from flixcli.config import Store
 from flixcli import model_gateway
 from flixcli.model_gateway import (CONFIG_TEMPLATE, load_config, make_model_app,
@@ -2978,6 +2980,106 @@ class ContentTypeTests(unittest.TestCase):
 
 class LanAddressTests(unittest.TestCase):
     """The phone must be told *which* NIC each address belongs to."""
+
+    def test_lan_urls_prioritize_private_profile_over_multicast_interface(self):
+        public_ip = "192.168.238.51"
+        private_ip = "192.168.237.200"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                model_gateway.sys, "platform", "win32"))
+            stack.enter_context(mock.patch.object(
+                flixcli, "default_iface_ip", return_value=public_ip))
+            stack.enter_context(mock.patch.object(
+                model_gateway, "_adapter_ipv4s",
+                return_value=[public_ip, private_ip]))
+            stack.enter_context(mock.patch.object(
+                model_gateway, "_private_profile_ipv4s",
+                return_value=[private_ip], create=True))
+            self.assertEqual(model_gateway.lan_urls(18993, fresh=True), [
+                f"http://{private_ip}:18993",
+                f"http://{public_ip}:18993",
+            ])
+
+    def test_lan_urls_keeps_sticky_primary_absent_from_hostname_ips(self):
+        """Linux 上 hostname 解析可能不含粘滞网卡；primary 不能被静默丢掉。"""
+        sticky = "10.12.34.56"
+        other = "192.168.50.2"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                model_gateway.sys, "platform", "linux"))
+            stack.enter_context(mock.patch.object(
+                flixcli, "default_iface_ip", return_value=sticky))
+            stack.enter_context(mock.patch.object(
+                model_gateway, "_adapter_ipv4s", return_value=[other]))
+            self.assertEqual(model_gateway.lan_urls(18993, fresh=True), [
+                f"http://{sticky}:18993",
+                f"http://{other}:18993",
+            ])
+
+    def test_pair_text_includes_token_for_enabled_phone_url(self):
+        with mock.patch.object(model_gateway, "phone_urls",
+                               return_value=["http://192.168.1.20:18993"]):
+            text = model_gateway.pair_text({
+                "enabled": True, "port": 18993, "token": "secret-token",
+            })
+        self.assertEqual(text, "http://192.168.1.20:18993/?token=secret-token")
+
+    def test_pair_text_omits_gateway_token_when_sharing_is_disabled(self):
+        self.assertEqual(model_gateway.pair_text({
+            "enabled": False, "port": 18993, "token": "secret-token",
+        }), "")
+
+    def test_status_payload_phone_fields_exclude_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "db.sqlite")
+            try:
+                save_config(store, enabled=True, port=18993)
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "probe", return_value={"listening": False}))
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "_cached_catalog", return_value={}))
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "route_health", return_value={}))
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "relay_prefix_health", return_value={}))
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "lan_urls",
+                        return_value=["http://127.0.0.1:18993"]))
+                    stack.enter_context(mock.patch.object(
+                        model_gateway, "lan_urls_named",
+                        return_value=[{"url": "http://127.0.0.1:18993",
+                                       "interface": "loopback"}]))
+                    payload = model_gateway.status_payload(store)
+                self.assertEqual(payload["urls"], [])
+                self.assertEqual(payload["urls_named"], [])
+                self.assertEqual(payload["pair"], "")
+            finally:
+                store.close()
+
+    def test_phone_url_predicate_rejects_non_routable_hosts(self):
+        self.assertFalse(model_gateway._is_phone_url("http://127.0.0.1:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://localhost:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://169.254.1.2:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://gateway.local:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://0.0.0.0:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://255.255.255.255:18993"))
+        self.assertFalse(model_gateway._is_phone_url("http://224.0.0.1:18993"))
+        self.assertTrue(model_gateway._is_phone_url("http://192.168.1.20:18993"))
+
+    def test_phone_urls_named_excludes_loopback_rows(self):
+        rows = [
+            {"url": "http://127.0.0.1:18993", "interface": "loopback"},
+            {"url": "http://192.168.1.20:18993", "interface": "Wi-Fi"},
+        ]
+        with mock.patch.object(model_gateway, "lan_urls_named", return_value=rows):
+            self.assertEqual(model_gateway.phone_urls_named(18993), [rows[1]])
+
+    def test_phone_urls_never_advertise_loopback(self):
+        with mock.patch.object(
+                model_gateway, "lan_urls",
+                return_value=["http://127.0.0.1:18993"]):
+            self.assertEqual(model_gateway.phone_urls(18993), [])
 
     def test_lan_urls_named_shape_and_iface_shortening(self):
         rows = model_gateway.lan_urls_named(18993)

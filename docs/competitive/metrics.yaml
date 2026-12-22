@@ -1,0 +1,393 @@
+# competitive/metrics.yaml — 量化指标与口径（competitive 单一真源 · 3/3）
+#
+# 对象与版本基线见 filix-identity.md；能力证据见 capability-matrix.md。
+# 写法约定（2026-12-15 修订）：
+#   1. evidence 只写**符号名**（常量/函数/表/索引），不写行号 —— 行号会随并行改动漂移。
+#   2. 唯一的行号集中在本文件末尾的 evidence_snapshot，并标明快照时间。
+#   3. 收不到证据就写 null，并在 evidence 里写明为什么没有；禁止估算。
+#   4. 不同跑次的回归结果**分条记录**，不合成一个「基线」。
+
+schema_version: 2
+updated: "2026-12-22"
+timezone: "Asia/Shanghai"
+
+schema:
+  fields:
+    method: "测量/取证方法（命令、文件、样本构造方式）"
+    samples: "有效样本数；非测量类（配置常量/计数）写 null"
+    statistic: "统计量名称，例如 mean / count / configured-constant / derived"
+    unit: "单位（ms / s / MB/s / tools / tests / null）"
+    as_of: "该取值的观测时间；测量类必填"
+    relaydesk_value: "RelayDesk 侧取值；无可指证据写 null"
+    official_value: "官方同条件取值；官方未公开或未取证一律 null，并在 evidence 标注 unverified"
+    target: "目标阈值；没有正式目标的写 null，禁止编造"
+    evidence: "证据定位，以符号名为主（file 只作定位辅助，不写行号）"
+    gate: "这个数能用来干什么、明确不能用来干什么"
+
+sources:
+  c1: {url: "https://flix.center/download", fetched_at: "2026-12-15", version: "2.5.0 (2026-12-04)"}
+  c2: {url: "https://flix.center/changelog", fetched_at: "2026-12-15", version: "2.5.0 及历史条目"}
+  c3: {url: "https://api.github.com/repos/flix-pro/flix-mcp", fetched_at: "2026-12-15", version: "仓库元数据（README 未取）"}
+  i9: {url: "docs/interop-v2.9.md", fetched_at: "2026-12-10", version: "官方 Windows Flix 2.4.0+127"}
+
+discipline:
+  - id: withdrawn_number_not_adopted
+    rule: >-
+      本轮的 1002 passed / 8 skipped / 93 subtests 早于 task-18 新增的 9 条用例，不是最终数，
+      已从发布材料撤下；本文件**不采用**该数字，也不据此更新任何基线。
+  - id: no_baseline_synthesis
+    rule: >-
+      2026-12-10（793/12/0）与 2026-12-11（800/3/12）是两次不同跑次，分别成条；
+      不得合并、取优或拼成「一个基线」。
+  - id: current_round_frozen
+    rule: >-
+      本轮(v2.10)以 2026-12-22 隔离 APPDATA/TEMP 的全量复跑为当前验收依据
+      （1039/8/96w/93sub/370.03s，exit 0；Lead 本机汇总）。原始日志在 gitignored 的
+      .audit/、reports/ 本地目录，不随仓库分发；引用时附 as_of，不得与历史两笔合并。
+  - id: pytest_cache_is_not_a_signal
+    rule: >-
+      .pytest_cache 的 nodeids / lastfailed 会跨运行累积（含已改名/已删除的 nodeid，
+      例如 test_unknown_code_keeps_official_404_shape 在 v2.9.0 §5.4 已改名为 _envelope）。
+      缓存内容**不能**当作某次运行通过或失败的证据。
+
+metrics:
+  # ── 1. 唯一一个有数字的本地微基准（历史报告，未复验） ───────────────────
+  - id: bubble_recent_query_100k
+    capability: "消息历史轮询（最近 N 条气泡查询）"
+    method: >-
+      10 万条同 schema 合成记录的临时 SQLite 库，跑 tests/test_bubble_query_perf.py 的查询路径；
+      该用例本身只断言「查询计划用得上时间索引」与「每轮 SQL 语句数为常数」，明确不断言墙钟耗时。
+      下面这对数字来自历史 worker 的一次运行报告（45.84 → 0.37），报告未归档进本仓库。
+    samples: 1
+    statistic: "mean per round（单次报告，非重复采样）"
+    unit: "ms"
+    as_of: "2026-12（历史 worker 报告，日期未归档）"
+    relaydesk_value: 0.37
+    official_value: null
+    target: null
+    evidence: >-
+      tests/test_bubble_query_perf.py（用例口径与不断言绝对耗时的声明）；
+      Store.bubbles（config.py）；索引 bubble_entities_time / bubble_entities_group_time（config.py 建表处）；
+      历史 worker 报告 45.84 → 0.37（未归档，Lead 未复验）
+    gate: >-
+      只能说明该查询路径有索引可用、成本不随历史条数增长；
+      不能当作产品 A/B、稳定 p50、跨机器性能结论或对外宣传数字。
+
+  # ── 2. 桌面端 / GUI 的配置常量（不是测量值） ─────────────────────────────
+  - id: desktop_port_state_ttl
+    capability: "Desktop API 设备端口状态缓存 TTL"
+    method: "读源码常量"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 10.0
+    official_value: null
+    target: null
+    evidence: "desktop_api._PORT_TTL_S"
+    gate: "缓存有效期；不是探测耗时，也不是状态新鲜度的实测值。"
+
+  - id: desktop_port_state_deadline
+    capability: "Desktop API 端口占用探测的硬 deadline"
+    method: "读源码常量；超时则复用上一次结论"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 6.0
+    official_value: null
+    target: null
+    evidence: "desktop_api._PORT_DEADLINE_S（注释与 GUI 每 2.5 s 一次的 overview 轮询对齐）"
+    gate: '配置上限，不是实测探测耗时；不得写成「我们的探测只要 6 秒」。'
+
+  - id: gui_probe_timeout
+    capability: "GUI 发现时单候选端口的闸门问答上限"
+    method: "读源码常量"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 1.5
+    official_value: null
+    target: null
+    evidence: "gui.LocalApi.PROBE_TIMEOUT"
+    gate: "单口闸门上限；不是启动耗时。"
+
+  - id: gui_probe_budget
+    capability: "GUI 发现闸门阶段的墙钟预算"
+    method: "读源码常量"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 2.5
+    official_value: null
+    target: null
+    evidence: "gui.LocalApi.PROBE_BUDGET"
+    gate: '仅在「没人答话」这条路径上成立；不得当作 discover() 的总上界。'
+
+  - id: gui_identity_timeout
+    capability: "GUI 一次身份核对（/api/overview 的 version/build）上限"
+    method: "读源码常量；该上限刻意大于 _PORT_DEADLINE_S，避免把活着的 daemon 判成离线"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 7.0
+    official_value: null
+    target: null
+    evidence: "gui.LocalApi.IDENTITY_TIMEOUT"
+    gate: '配置上限；静默端口在更早的 /api/self 闸门处就已出局，不会走满 7 s。'
+
+  - id: gui_discover_ceiling
+    capability: "GUI discover() 用默认参数时的墙钟上界"
+    method: "派生：PROBE_BUDGET + IDENTITY_TIMEOUT（discover_ceiling() 的定义）"
+    samples: null
+    statistic: "derived"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 9.5
+    official_value: null
+    target: null
+    evidence: "gui.LocalApi.discover_ceiling = PROBE_BUDGET(2.5) + IDENTITY_TIMEOUT(7.0)"
+    gate: "最坏冻结上界（便于判断 GUI 线程最长阻塞）；不是启动耗时，也不是典型等待时间。"
+
+  # ── 3. ADB 快照缓存 ──────────────────────────────────────────────────────
+  - id: adb_snapshot_ttl
+    capability: "ADB 设备快照缓存 TTL"
+    method: "读源码常量（单调时钟）"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 5.0
+    official_value: null
+    target: null
+    evidence: "adb_snapshot.SNAPSHOT_TTL_S"
+    gate: "缓存有效期（约两个 GUI 轮询周期）；不是 ADB 命令的实测延迟。"
+
+  - id: adb_snapshot_deadline
+    capability: "ADB 快照首次拉取的 deadline"
+    method: "读源码常量"
+    samples: null
+    statistic: "configured-constant"
+    unit: "s"
+    as_of: "2026-12-15"
+    relaydesk_value: 3.0
+    official_value: null
+    target: null
+    evidence: "adb_snapshot.SNAPSHOT_DEADLINE_S"
+    gate: '超时后的行为是「保留上一次结论」而非阻塞；不得写成「ADB 检索要 3 秒」。'
+
+  # ── 4. 源码可数指标 ────────────────────────────────────────────────────
+  - id: mcp_tools_exposed
+    capability: "MCP stdio server 暴露的工具数量"
+    method: "统计 mcp_server.TOOLS 的条目数"
+    samples: 1
+    statistic: "count"
+    unit: "tools"
+    as_of: "2026-12-15"
+    relaydesk_value: 23
+    official_value: null
+    target: null
+    evidence: "mcp_server.TOOLS（23 个工具定义），mcp_server.serve()"
+    gate: >-
+      只证明「声明了 23 个工具」；官方 MCP 工具清单未取（C3 README 拉取超时）→ 覆盖度不可比，
+      不得用数量暗示更强。
+
+  # ── 5. 回归基线：冻结日志 + 两笔历史，分条不合成 ──────────────────────────
+  - id: regression_suite_2026_12_22_v210
+    capability: "回归测试规模（全量 pytest，不含 e2e）— 本轮 v2.10 当前复跑值"
+    method: "Lead 2026-12-22 全量复跑：同一仓，隔离 APPDATA/TEMP/LOCALAPPDATA，PYTHONPATH=src，QT_QPA_PLATFORM=offscreen，pytest tests -q --ignore=tests/e2e.py"
+    samples: 1
+    statistic: "passed / skipped / warnings / subtests 计数"
+    unit: "tests"
+    as_of: "2026-12-22"
+    relaydesk_value: "1039 passed / 8 skipped / 96 warnings / 93 subtests（370.03 s，pytest_exit=0）"
+    official_value: null
+    target: null
+    evidence: >-
+      Lead 2026-12-22 本机汇总：1039 passed, 8 skipped, 96 warnings, 93 subtests passed in 370.03s (0:06:10)，exit 0；
+      原始日志在 gitignored 的 .audit/、reports/ 本地目录，不随仓库分发。2026-12-15 的旧冻结值
+      （1026/8/96/93，336.02 s）已被本次复跑取代，仅作历史。
+    gate: >-
+      本轮 v2.10 的**当前复跑验收值**，可引用（附 as_of）。与 12-10（793/12/0）、
+      12-11（800/3/12）两笔历史基线并列但**不可合并、不可取优**。本机证据不随仓库分发；
+      远端 CI 尚未观测。中间快照 1011/8/93 见文末 intermediate_snapshots，**不用于任何结论**。
+
+  - id: regression_suite_2026_12_10
+    capability: "回归测试规模（全量 pytest，不含 e2e）"
+    method: "python -m pytest tests -q --ignore=tests/e2e.py（PYTHONPATH=src、QT_QPA_PLATFORM=offscreen）"
+    samples: 1
+    statistic: "passed / skipped / failed 计数"
+    unit: "tests"
+    as_of: "2026-12-10"
+    relaydesk_value: "793 passed / 12 skipped / 0 failed"
+    official_value: null
+    target: null
+    evidence: "docs/interop-v2.9.md §7 全量代码块（300.12 s，exit 0）"
+    gate: >-
+      **历史基线，非本轮**。v2.9.0 互通收口当日的跑次；不能当作 v2.10 现状，
+      也不能与本文件里 2026-12-11 那一笔合并。
+
+  - id: regression_suite_2026_12_11
+    capability: "回归测试规模（全量 pytest，不含 e2e）"
+    method: "同一条 pytest 命令（v2.9.0 发布前最后一次本机全量）"
+    samples: 1
+    statistic: "passed / failed / skipped 计数"
+    unit: "tests"
+    as_of: "2026-12-11"
+    relaydesk_value: "800 passed / 3 failed / 12 skipped"
+    official_value: null
+    target: null
+    evidence: "docs/RELEASE-v2.9.0.md 全量命令行注释"
+    gate: >-
+      **历史基线，非本轮**，且**带 3 个 failed**（该文件未记录是否已收敛）。
+      与 2026-12-10 那一笔不是同一跑次；不得取优、不得合并成一个基线。
+
+  # ── 6. 没有同条件数据：全部 null，禁止填估算 ────────────────────────────
+  - id: lan_file_throughput
+    capability: "局域网文件传输吞吐"
+    method: "需要同设备、同网络、同文件集的双向 A/B（本轮未做）"
+    samples: null
+    statistic: null
+    unit: "MB/s"
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "无：官方公开资料 C1/C2 不含任何吞吐数值；本仓库无归档的吞吐报告"
+    gate: "unknown / unverified；不得凭单次手工体验填数"
+
+  - id: pairing_latency
+    capability: "配对（发现→双方落库）耗时"
+    method: "需要受控双机重复采样（本轮未做）"
+    samples: null
+    statistic: null
+    unit: "s"
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "docs/interop-v2.9.md 只记录功能结果（22 项 PASS），无耗时序列"
+    gate: 'unknown / unverified；不得用「感觉很快」替代'
+
+  - id: file_resume_success_rate
+    capability: "文件断点续传 / 预发送成功率"
+    method: "需要断网-恢复的可重复实验；RelayDesk 侧无 Range/续传实现证据"
+    samples: null
+    statistic: null
+    unit: "ratio"
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "capability-matrix.md 第 8 行：官方 1.5.1/0.5.2 有条目；server.py / files.py 未见续传实现"
+    gate: 'unverified；不得写「没测过但应该差不多」'
+
+  - id: cast_frame_latency_fps
+    capability: "投屏 / 屏幕共享的端到端时延与帧率"
+    method: "需要双机同分辨率、同编码参数的受控测量（本轮未做）"
+    samples: null
+    statistic: null
+    unit: "ms / fps"
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "media_session 有会话与快照路由，但无性能采集；官方 C2 只有「优化清晰度」类表述"
+    gate: 'unknown / unverified；官方「优化」字样不能转成数值'
+
+  - id: remote_control_rtt
+    capability: "远程控制（鼠标/键盘注入）往返时延"
+    method: "需要注入事件到画面回传的闭环测量（本轮未做）"
+    samples: null
+    statistic: null
+    unit: "ms"
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "control.validate_event / control.apply_event 有白名单与注入实现，无时延采集"
+    gate: "unknown / unverified"
+
+  - id: av_call_quality
+    capability: "音视频通话质量（丢帧 / 卡顿 / 音频连续性）"
+    method: "需要长时间通话 + 质量指标采集（本轮未做）"
+    samples: null
+    statistic: null
+    unit: null
+    as_of: null
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "media_session.VALID_CAPABILITIES / MEDIA_CAPABILITY_GRANTS 只定义能力与授权，无质量采样"
+    gate: 'unknown / unverified；官方 2.4.0 的「群组会议」是功能条目，不是质量数据'
+
+  - id: official_mcp_tool_coverage
+    capability: "官方 MCP 工具覆盖度"
+    method: "取官方 README 与工具清单（拉取超时，未取到）"
+    samples: null
+    statistic: null
+    unit: "tools"
+    as_of: "2026-12-15"
+    relaydesk_value: null
+    official_value: null
+    target: null
+    evidence: "C3 仅确认 private=false、archived=false、TypeScript、建仓 2026-04-01；README 未取"
+    gate: 'unverified；不得用「官方仓库 0 星」推断成熟度'
+
+gates:
+  - id: no_fabricated_thresholds
+    rule: "target 只允许来自正式发布目标或既有契约；没有就写 null。"
+  - id: no_p50_from_single_run
+    rule: "一次运行的均值不得标注为 p50 或稳定基线。"
+  - id: no_ab_without_pairs
+    rule: '没有同设备 / 同网络 / 同版本的成对采样，不得产出「更快 / 更稳」的结论。'
+  - id: official_null_is_not_zero
+    rule: 'official_value: null 表示「没有数据」，不表示「官方为 0 或更差」。'
+  - id: symbol_over_line
+    rule: "引用源码用符号名；行号只出现在 evidence_snapshot 并带时间戳。"
+
+# 中间快照 —— 不是指标、不参与结论。保留只为可追溯，避免「数字凭空出现/消失」。
+intermediate_snapshots:
+  - id: regression_suite_2026_12_15_1011
+    note: >-
+      本轮进行中的一次 job 报告值，早于最终冻结日志：1011 passed / 8 skipped / 93 subtests（324.80 s，exit 0，
+      隔离 APPDATA .audit/lead-final-suite，其 17:05–17:10 落盘副作用可查；汇总输出当时未归档）。
+      已被 regression_suite_2026_12_22_v210 的复跑值取代。**不得用于任何结论、验收或对外表述。**
+    superseded_by: regression_suite_2026_12_22_v210
+    as_of: "2026-12-15T17:21+08:00"
+
+# 行号快照 —— 唯一允许出现行号的位置。
+# 这些数字会随并发改动漂移；核对时以符号名为准，本快照只用于「当时长什么样」。
+evidence_snapshot:
+  as_of: "2026-12-15T17:30+08:00"
+  note: "由 evidence-competitive 在 task-21 修订中重取；文件长度同时记录，便于判断漂移幅度。"
+  file_lengths:
+    src/flixcli/desktop_api.py: 1167
+    src/flixcli/gui.py: 5632
+    src/flixcli/bindcheck.py: 282
+    src/flixcli/config.py: 1172
+    src/flixcli/server.py: 1816
+  refs:
+    - {symbol: "_PORT_TTL_S", file: "src/flixcli/desktop_api.py", line: 58}
+    - {symbol: "_PORT_DEADLINE_S", file: "src/flixcli/desktop_api.py", line: 63}
+    - {symbol: "LocalApi.PROBE_TIMEOUT", file: "src/flixcli/gui.py", line: 276}
+    - {symbol: "LocalApi.PROBE_BUDGET", file: "src/flixcli/gui.py", line: 277}
+    - {symbol: "LocalApi.IDENTITY_TIMEOUT", file: "src/flixcli/gui.py", line: 286}
+    - {symbol: "LocalApi.discover_ceiling", file: "src/flixcli/gui.py", line: 301}
+    - {symbol: "MainWindow.ATTACH_PROBE_TIMEOUT", file: "src/flixcli/gui.py", line: 1983}
+    - {symbol: "MainWindow.ATTACH_PROBE_BUDGET", file: "src/flixcli/gui.py", line: 1984}
+    - {symbol: "SNAPSHOT_TTL_S", file: "src/flixcli/adb_snapshot.py", line: 51}
+    - {symbol: "SNAPSHOT_DEADLINE_S", file: "src/flixcli/adb_snapshot.py", line: 58}
+    - {symbol: "_NETSTAT_TIMEOUT", file: "src/flixcli/bindcheck.py", line: 92}
+    - {symbol: "_TASKLIST_TIMEOUT", file: "src/flixcli/bindcheck.py", line: 93}
+    - {symbol: "check_port", file: "src/flixcli/bindcheck.py", line: 206}
+    - {symbol: "TOOLS", file: "src/flixcli/mcp_server.py", line: 26}
+    - {symbol: "serve", file: "src/flixcli/mcp_server.py", line: 459}
+    - {symbol: "Store.bubbles", file: "src/flixcli/config.py", line: 654}
+    - {symbol: "bubble_entities_time", file: "src/flixcli/config.py", line: 226}
+    - {symbol: "bubble_entities_group_time", file: "src/flixcli/config.py", line: 227}
+    - {symbol: "make_app", file: "src/flixcli/server.py", line: 657}
+    - {symbol: "make_desktop_app", file: "src/flixcli/desktop_api.py", line: 335}

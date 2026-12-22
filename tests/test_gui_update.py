@@ -5,6 +5,8 @@ behind a button, and the transcript search is per conversation.
 """
 from __future__ import annotations
 
+import contextlib
+import inspect
 import os
 import time
 import unittest
@@ -23,9 +25,84 @@ import flixcli.gui as gui  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
 
-gui.LocalApi.discover = staticmethod(lambda port=0: None)
-gui.MainWindow.start_local_daemon = lambda self: None
-gui.MainWindow._discovery_done = lambda self, found: None
+
+@contextlib.contextmanager
+def isolated_daemon():
+    """Stub discovery/daemon startup for one test, then restore it exactly.
+
+    Module-level assignment leaked into the whole pytest session (test modules
+    are imported at collection), so `LocalApi.discover`'s own tests were
+    driving a lambda that rejects `timeout=`/`budget=`.
+    """
+    with mock.patch.object(gui.LocalApi, "discover",
+                           mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "start_local_daemon",
+                              mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "_discovery_done",
+                              mock.Mock(return_value=None)):
+        yield
+
+
+def live_windows() -> list:
+    return [widget for widget in QApplication.allWidgets()
+            if isinstance(widget, gui.MainWindow)]
+
+
+def join_workers(window) -> None:
+    """等本窗口的 API 线程真正退出（与 test_gui_remote 同一套收尾模式）。
+
+    ``closeEvent`` 只给每个 worker 1500ms，而 Windows 上连一个没人监听的
+    端口要先等完 connection-refused（实测 ~2.0s）：那一个 QThread 于是活到
+    解释器退出时才被回收，Qt 直接 abort（"QThread: Destroyed while thread is
+    still running"，exit 0xC0000409）。``run()`` 里没有事件循环，``quit()``
+    不会让它提前结束，只能老实 wait。
+    """
+    for worker in window.live_threads():
+        if worker.isRunning():
+            worker.wait(10_000)
+
+
+def settle_windows(windows=None) -> None:
+    """关窗 → 排空排队信号 → 再把（信号里可能新起的）worker 等掉。"""
+    for _ in range(3):
+        windows = live_windows() if windows is None else windows
+        for window in windows:
+            if window.isVisible():
+                window.close()
+        QApplication.processEvents()
+        pending = [worker for window in windows
+                   for worker in window.live_threads() if worker.isRunning()]
+        if not pending:
+            return
+        for window in windows:
+            join_workers(window)
+
+
+_REAL_HOOKS: dict[tuple, object] = {}
+
+
+def setUpModule() -> None:
+    """Snapshot the real hooks as raw *descriptors*, before anything stubs them.
+
+    `classmethod` lives in `__dict__` as a `classmethod` object; assigning the
+    unwrapped function back would silently demote it to an instance method.
+    """
+    for owner, name in ((gui.LocalApi, "discover"),
+                        (gui.MainWindow, "start_local_daemon"),
+                        (gui.MainWindow, "_discovery_done")):
+        _REAL_HOOKS[(owner, name)] = owner.__dict__.get(name)
+
+
+def tearDownModule() -> None:
+    """模块收尾：别把活线程留给解释器退出阶段，也别把桩留给后面的模块。"""
+    settle_windows()
+    for window in live_windows():
+        window.deleteLater()
+    QApplication.processEvents()
+    for (owner, name), original in _REAL_HOOKS.items():
+        if original is not None:
+            setattr(owner, name, original)
+
 
 ME = "fp-me"
 PEER = "fp-peer"
@@ -83,10 +160,13 @@ def wait_worker(window) -> None:
 
 class SearchScopeTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_daemon())
         self.window = make_window()
 
     def tearDown(self):
-        self.window.close()
+        settle_windows([self.window])
+        self.window.deleteLater()
+        APP.processEvents()
 
     def test_search_does_not_leak_into_the_next_conversation(self):
         self.window.session_search.setText("alpha")
@@ -107,11 +187,14 @@ class SearchScopeTests(unittest.TestCase):
 
 class UpdateFlowTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_daemon())
         self.window = make_window()
         self.window.set_mode("settings")
 
     def tearDown(self):
-        self.window.close()
+        settle_windows([self.window])
+        self.window.deleteLater()
+        APP.processEvents()
 
     def test_settings_page_shows_the_client_version(self):
         self.assertIn(gui.APP_VERSION, self.window.version_label.text())
@@ -243,6 +326,22 @@ class CliJsonParsingTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:
                 gui.run_cli_json(["update", "--check"])
         self.assertIn("network", str(caught.exception))
+
+
+class IsolationHygieneTests(unittest.TestCase):
+    """The stub must not outlive a test: collection order is not a contract."""
+
+    def test_stub_restores_the_real_discovery_descriptor(self):
+        original = _REAL_HOOKS[(gui.LocalApi, "discover")]
+        with isolated_daemon():
+            self.assertIsNot(gui.LocalApi.__dict__["discover"], original)
+        self.assertIs(gui.LocalApi.__dict__["discover"], original)
+        self.assertIsInstance(gui.LocalApi.__dict__["discover"], classmethod)
+        self.assertTrue(inspect.ismethod(gui.LocalApi.discover))
+        params = inspect.signature(gui.LocalApi.discover).parameters
+        for name in ("first_port", "timeout", "budget", "identity"):
+            self.assertIn(name, params,
+                          f"real discover lost {name!r}: {params}")
 
 
 if __name__ == "__main__":

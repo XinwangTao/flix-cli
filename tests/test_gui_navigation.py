@@ -6,8 +6,10 @@ back to the chat page, so settings/transfers/ADB were unreadable.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -23,9 +25,64 @@ import flixcli.gui as gui  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
 
-gui.LocalApi.discover = staticmethod(lambda port=0: None)
-gui.MainWindow.start_local_daemon = lambda self: None
-gui.MainWindow._discovery_done = lambda self, found: None
+
+@contextlib.contextmanager
+def isolated_daemon():
+    """Stub discovery/daemon startup for one test, then restore it exactly.
+
+    The stub used to be installed at import time, which pytest's collection
+    phase makes permanent: every later GUI test module saw the fake
+    `LocalApi.discover` — including the ones that call it with `timeout=`.
+    """
+    with mock.patch.object(gui.LocalApi, "discover",
+                           mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "start_local_daemon",
+                              mock.Mock(return_value=None)), \
+            mock.patch.object(gui.MainWindow, "_discovery_done",
+                              mock.Mock(return_value=None)):
+        yield
+
+
+def join_workers(window) -> None:
+    """等本窗口的 API 线程真正退出。
+
+    ``closeEvent`` 只给 worker 1500ms，而 Windows 上连一个没人监听的端口要先
+    等完 connection-refused：最后一个 QThread 于是在解释器退出时才被回收，
+    Qt 直接 abort（"QThread: Destroyed while thread is still running"，
+    exit 0xC0000409）。``run()`` 里没有事件循环，``quit()`` 不会让它提前结束，
+    只能老实 wait。
+    """
+    for worker in window.live_threads():
+        if worker.isRunning():
+            worker.wait(10_000)
+
+
+def settle(window) -> None:
+    """关窗 → 排空排队信号 → 再把信号里新起的 worker 等掉。
+
+    关窗只是让 closeEvent 停表；排队中的 ``failed`` 信号要到 processEvents
+    才投递，而 ``fail()`` 自己会再起一个 discovery worker。所以不能"关一次
+    就 join 一次"，得循环到没有活着的 worker 为止。
+    """
+    for _ in range(3):
+        window.close()
+        APP.processEvents()
+        pending = [worker for worker in window.live_threads()
+                   if worker.isRunning()]
+        if not pending:
+            return
+        for worker in pending:
+            worker.wait(10_000)
+
+
+def tearDownModule() -> None:
+    """收干净窗口，别把「线程还没死」的坑留给解释器退出阶段。"""
+    for widget in QApplication.allWidgets():
+        if isinstance(widget, gui.MainWindow):
+            settle(widget)
+            widget.deleteLater()
+    APP.processEvents()
+
 
 ME = "fp-me"
 PEER = "fp-peer"
@@ -82,10 +139,14 @@ def make_window() -> gui.MainWindow:
 
 class NavigationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(isolated_daemon())
         self.window = make_window()
 
     def tearDown(self):
         self.window.close()
+        join_workers(self.window)
+        self.window.deleteLater()
+        APP.processEvents()
 
     def test_open_conversation_shows_transcript(self):
         self.assertEqual(self.window.workspace_stack.currentIndex(), CHAT_PAGE)

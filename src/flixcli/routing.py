@@ -25,8 +25,8 @@ _local_port_cache: tuple[float, int] = (0.0, 0)
 _LOCAL_PORT_TTL_S = 10.0
 
 
-def _local_api_device_port(port: int, timeout: float = 0.25) -> int:
-    """Ask a loopback Desktop API which device port it serves.
+def _local_api_identity(port: int, timeout: float = 0.25) -> tuple[int, int]:
+    """Ask a loopback Desktop API for ``(device_port, pid)`` of our daemon.
 
     Uses ``/api/overview`` on purpose: the **official** desktop app answers
     ``/api/self`` too (and reports its *API* port there), so probing
@@ -40,12 +40,37 @@ def _local_api_device_port(port: int, timeout: float = 0.25) -> int:
                                    timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except (OSError, ValueError, urllib.error.URLError):
-        return 0
+        return 0, 0
     me = (data or {}).get("self") if isinstance(data, dict) else None
+    if not isinstance(me, dict):
+        return 0, 0
     try:
-        return int((me or {}).get("port") or 0)
+        return int(me.get("port") or 0), int(me.get("pid") or 0)
     except (TypeError, ValueError):
-        return 0
+        return 0, 0
+
+
+def _local_api_device_port(port: int, timeout: float = 0.25) -> int:
+    """Ask a loopback Desktop API which device port it serves."""
+    return _local_api_identity(port, timeout)[0]
+
+
+def local_runtime_info() -> tuple[int, int]:
+    """Return ``(device_port, pid)`` of our loopback daemon, if one answers.
+
+    ``flix self`` runs in its own process; treating only ``os.getpid()`` as
+    "self" makes the healthy ``flix serve``/``flixd`` listener look foreign.
+    The PID comes from our ``/api/overview`` extension, never from the
+    official client's ``/api/self``.  With no daemon (or an old build without
+    ``pid``) return the advertised fallback port and PID ``0``.
+    """
+    env = os.environ.get("FLIX_DEVICE_PORT", "").strip()
+    env_port = int(env) if env.isdigit() else 0
+    for candidate in LOCAL_API_PORTS:
+        device_port, pid = _local_api_identity(candidate)
+        if 0 < device_port < 65536:
+            return (env_port or device_port), pid
+    return (env_port or DEVICE_PORT), 0
 
 
 def local_advertised_port() -> int:
